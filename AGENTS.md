@@ -65,3 +65,13 @@ All agents and workflows must place any feature plans, design proposals, researc
 - **Always use `plans/` for planning**: Never create plan documents in the workspace root or other source directories.
 - **Never commit plan documents**: The `plans/` directory is gitignored to keep the repository history clean. Ensure no plan or review markdown files are staged or committed.
 
+
+## 5. GPT-6-Sol → Gemini Implementation Workflow
+
+For delegated feature or bug-fix work, keep the GPT-6-Sol session as the integration owner:
+
+1. GPT-6-Sol investigates and writes an executable plan in `plans/<feature>-plan.md`. Specify file ownership, cross-slice interfaces, observable acceptance criteria, and verification. Do not commit the plan.
+2. Dispatch independent implementation slices to the project `gemini-implementer` agent in one task batch, passing the plan path and each slice's exact ownership. It is pinned to `google-antigravity/gemini-3.8-flash` in `.omp/agents/gemini-implementer.md`. Serialize edits to shared files; workers do not commit or run project-wide checks while siblings are editing.
+3. GPT-6-Sol integrates the results, reviews the actual diff for correctness and maintainability, and gives concrete revision requests to the responsible agents. Repeat review after revisions; do not accept unresolved findings or missing acceptance criteria.
+4. Once implementation is stable, GPT-6-Sol runs the applicable domain checks and `npm run check`. After every subsequent code change, rerun the affected checks and the full pre-commit gate. Commit only when all checks pass and the review is complete.
+5. Inspect status, stage intended files explicitly (never `plans/`), and create a concise conventional commit. Report review findings, their disposition, verification, and the commit to the user.

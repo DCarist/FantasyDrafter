@@ -38,7 +38,7 @@ During development, invoke the relevant tool incrementally:
 
 #### Automated Tests
 - Full test suite: `npm test` (or `node test-runner.mjs`)
-- Never modify existing test suites in `tests/` or `test-draft-logic.mjs` unless explicitly instructed.
+- Extend an existing feature suite when it covers the behavior; create a new suite only for a distinct feature area. Preserve meaningful coverage when consolidating suites.
 
 ---
 
@@ -46,7 +46,7 @@ During development, invoke the relevant tool incrementally:
 
 When implementing any feature, bug fix, or refactor:
 
-1. **Develop incrementally**: Write tests in `tests/<feature>.test.mjs` (following the `feature-testing` skill).
+1. **Develop incrementally**: Add deterministic, behavior-focused assertions to the relevant existing suite (or `tests/<feature>.test.mjs` for a distinct feature), following the `feature-testing` skill.
 2. **Run Domain Quality Checks**:
    - If editing JS/HTML/CSS: run `npm run check:biome`.
    - If editing Python: run `npm run check:py`.
@@ -65,3 +65,7 @@ All agents and workflows must place any feature plans, design proposals, researc
 - **Always use `plans/` for planning**: Never create plan documents in the workspace root or other source directories.
 - **Never commit plan documents**: The `plans/` directory is gitignored to keep the repository history clean. Ensure no plan or review markdown files are staged or committed.
 
+
+## 5. Delegated Implementation
+
+When acting as `gemini-implementer`, follow the assigned GPT-6-Sol plan in `plans/` and the slice ownership supplied by the parent. Implement production behavior and relevant tests, then report changed files, verification, and any unresolved risks. Do not commit or alter the plan. Coordinate shared-file edits with the parent. While other agents are editing concurrently, leave repository-wide formatting, linting, and test runs to the GPT-6-Sol integration owner; the owner completes the full `npm run check` gate and code review before committing.
