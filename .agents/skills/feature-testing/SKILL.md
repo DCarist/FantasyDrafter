@@ -27,6 +27,10 @@ Use this runbook when adding or updating tests for features, scoring models, UI 
    * Use unique temporary files/databases for mutable fixtures and clean up with `finally`. Suites must pass when run concurrently or repeatedly.
    * Tests run directly in Node.js ESM without an external test framework; use the shared `tests/test-helper.mjs` assertions.
 
+
+4. **Feature Plans Live in `plans/`:**
+   * When preparing or referencing a feature design, architecture proposal, or implementation roadmap, always place it inside the `plans/` directory (e.g. `plans/<feature-name>.md`).
+   * Never create plan documents in the workspace root or commit them to the repository (`plans/` is gitignored).
 ---
 
 ## 2. Test Helper Utilities

@@ -33,6 +33,10 @@ Before running any git commit commands:
      git add draft-board.html draft-logic.js tests/my-feature.test.mjs
      ```
 
+4. **Never Commit Plan Documents:**
+   * Plan documents, design proposals, research notes, and roadmaps must live strictly in the `plans/` directory (which is gitignored).
+   * Verify that no files in `plans/` or root plan documents (e.g. `plans/*.md`, `*PLAN*.md`, `*_REVIEW*.md`) are staged or committed.
+
 ---
 
 ## 2. Commit Message Guidelines & Style

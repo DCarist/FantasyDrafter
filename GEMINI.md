@@ -57,3 +57,11 @@ When implementing any feature, bug fix, or refactor:
    ```
    Ensure all checks report `[PASS]` with exit code `0`.
 
+---
+
+## 4. Feature Planning & Design Documents
+
+All agents and workflows must place any feature plans, design proposals, research documents, or task roadmaps strictly inside the `plans/` directory (e.g., `plans/<feature-name>-plan.md`).
+- **Always use `plans/` for planning**: Never create plan documents in the workspace root or other source directories.
+- **Never commit plan documents**: The `plans/` directory is gitignored to keep the repository history clean. Ensure no plan or review markdown files are staged or committed.
+
