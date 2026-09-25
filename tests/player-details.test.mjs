@@ -772,8 +772,21 @@ print(json.dumps({
 
   // Test transfer and refresh invalidation of playerDetailsCache
   context.fetch = async (url) => {
+    if (url.includes('/api/manager/status')) {
+      return { ok: true, json: async () => ({ ok: true, manager_api_version: 2 }) };
+    }
     if (url.includes('/api/manager/news/refresh')) {
-      return { ok: true, json: async () => ({ ok: true, refresh: { updated: 1 } }) };
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          refresh: {
+            status: 'ok',
+            provider_status: { fixture: { status: 'ok' } },
+            items_ingested: 1,
+          },
+        }),
+      };
     }
     if (url.includes('/api/manager/sync')) {
       return { ok: true, json: async () => ({ ok: true, sync: { rosters: 1 } }) };

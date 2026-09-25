@@ -105,6 +105,14 @@ npm start
 npm run start:headless
 ```
 
+### Player News sync and server restarts
+
+Player News reads your selected teams' rosters across synced leagues. **Sync All Rosters & News** refreshes those rosters and the shared news feeds; the page reports included/excluded leagues, source outcomes, and the last successful feed update. An empty list means no matching headlines were found in the available feeds, not that the players have no news.
+
+After updating `server.py`, stop the running Fantasy Drafter server and restart it using the launcher above, then reload the page. Browser JavaScript can update from disk while an older Python process continues serving outdated API routes. If Player News says the server does not support news sync, restart the existing server rather than clearing the database or repeatedly clicking Sync. A second launch on the same port should report that the port is occupied; it does not replace the running process.
+
+News-sync request IDs and league/feed outcomes appear in the server terminal and `logs/last-run.log`. Port-conflict errors appear in the terminal and must not overwrite the running server's log. Don't include league credentials or private tokens when sharing diagnostics.
+
 ---
 
 ## 🔌 Setting Up ESPN Live Sync

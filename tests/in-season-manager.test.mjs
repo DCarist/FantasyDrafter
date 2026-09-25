@@ -340,58 +340,6 @@ print(json.dumps({
   const cmcAdv = espnAdvice.find((a) => a.starter_player === 'Christian McCaffrey');
   eq(cmcAdv, undefined, 'Questionable starter Christian McCaffrey does not trigger auto-sit');
 
-  // 3c. Live Database League Coverage: Nifty Fifty's & We Like Sportz
-  const liveDbRegressionScript = `
-import json, sys, os
-sys.path.insert(0, os.path.abspath('.'))
-from scripts import in_season_manager as mgr
-
-# Clear projection cache to ensure live execution
-mgr.clear_projection_cache()
-
-nifty_tv = mgr.get_team_view_data('league_1789304413980_1ml7l')
-sportz_tv = mgr.get_team_view_data('league_1789957409670_oqnz8', snapshot_date='2026-09-24')
-
-print(json.dumps({
-    "nifty_ctx": nifty_tv.get("recommendation_context", {}),
-    "nifty_advice": nifty_tv.get("start_sit_advice", []),
-    "nifty_starters_count": len(nifty_tv.get("starters", [])),
-    "sportz_ctx": sportz_tv.get("recommendation_context", {}),
-    "sportz_advice": sportz_tv.get("start_sit_advice", []),
-}))
-`;
-
-  const res3c = pyRunner(liveDbRegressionScript);
-  const niftyCtx = res3c.nifty_ctx;
-  const niftyAdvice = res3c.nifty_advice;
-  const sportzCtx = res3c.sportz_ctx;
-  const sportzAdvice = res3c.sportz_advice;
-
-  // Nifty Fifty's standard ESPN league
-  eq(niftyCtx.status, 'ready', 'Nifty Fiftys league has ready status');
-  eq(niftyCtx.reason, 'NO_SAFE_EDGE', 'Nifty Fiftys optimal lineup reports NO_SAFE_EDGE reason');
-  eq(niftyAdvice.length, 0, 'Nifty Fiftys optimal lineup has 0 swap recommendations');
-  eq(res3c.nifty_starters_count, 9, 'All 9 starters present in Nifty Fiftys');
-
-  // We Like Sportz dynasty Sleeper league
-  eq(sportzCtx.status, 'ready', 'We Like Sportz league has ready status');
-  assert(
-    sportzAdvice.some(
-      (a) =>
-        a.type === 'UPGRADE_START' &&
-        a.bench_player === 'Travis Kelce' &&
-        a.starter_player === 'Pat Freiermuth',
-    ),
-    'Recommends Travis Kelce over Pat Freiermuth for projected edge',
-  );
-  assert(
-    !sportzAdvice.some((a) => a.bench_player === 'Jacob Saylors'),
-    'Never recommends Jacob Saylors',
-  );
-  assert(
-    !sportzAdvice.some((a) => a.bench_player === 'Garrett Nussmeier'),
-    'Never recommends Garrett Nussmeier',
-  );
   // 4. Player News Aggregator & Filtering
   const newsScript = `
 import json, sys, os

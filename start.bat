@@ -9,25 +9,37 @@ echo ==================================================================
 echo   🏈 Starting Fantasy Drafter...
 echo ==================================================================
 
-:: Attempt to run with standard python command
-python server.py %*
-if %ERRORLEVEL% EQU 0 goto :eof
+:: Check for python, py, or python3 on PATH and run the first available.
+:: Do not retry other interpreters if server.py exits with a runtime error (e.g. occupied port).
+where python >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+    python server.py %*
+    goto :handle_exit
+)
 
-:: Fallback to Python launcher 'py' if 'python' is not on PATH
-echo Python command not recognized, trying 'py' launcher...
-py server.py %*
-if %ERRORLEVEL% EQU 0 goto :eof
+where py >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+    echo Python command not recognized on PATH, trying 'py' launcher...
+    py server.py %*
+    goto :handle_exit
+)
 
-:: Fallback to python3 command
-echo Trying 'python3'...
-python3 server.py %*
-if %ERRORLEVEL% EQU 0 goto :eof
+where python3 >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+    echo Trying 'python3'...
+    python3 server.py %*
+    goto :handle_exit
+)
 
-:: If all failed, alert user and keep window open
+:: If all failed to be found on PATH, alert user and keep window open
 echo.
 echo [ERROR] Python could not be found on your system PATH.
 echo Please make sure Python 3 is installed and added to your PATH environment variable.
 echo Download Python: https://www.python.org/downloads/
 echo.
 pause
+exit /b 1
 
+:handle_exit
+set "EXIT_CODE=%ERRORLEVEL%"
+exit /b %EXIT_CODE%

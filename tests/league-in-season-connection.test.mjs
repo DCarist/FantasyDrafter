@@ -521,6 +521,15 @@ await uiSandbox.confirmExcludedLeagueTeam('lg_espn_200');
 eq(assignedLeague, 'lg_espn_200', 'confirmExcludedLeagueTeam identifies correct league ID');
 eq(assignedTeam, 'tm_88', 'confirmExcludedLeagueTeam passes selected candidate team ID');
 uiSandbox.document.getElementById = prevGetById;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return {
+      ok: true,
+      json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
 
 // 8. News Sync Now vs Stale Opening Semantics
 let refreshSyncRostersVal = null;
@@ -619,6 +628,12 @@ const cachedArticles = [
 uiSandbox.inSeasonState.news = cachedArticles;
 
 uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return {
+      ok: true,
+      json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }),
+    };
+  }
   if (url.includes('/api/manager/news/refresh')) {
     return {
       ok: false,
@@ -655,6 +670,12 @@ eq(uiSandbox.inSeasonManager.isNewsStale(), true, 'Initially stale before failed
 
 // Mock refresh reporting total failure (both feeds timed out)
 uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return {
+      ok: true,
+      json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }),
+    };
+  }
   if (url.includes('/api/manager/news/refresh')) {
     return {
       ok: true,
@@ -710,6 +731,666 @@ assert(
   'Preserves and displays last-good news feed items during refresh failure',
 );
 
+// 13. Capability Check & Incompatible Server Revision Blocks Sync
+let postRefreshDispatched = 0;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    // Return old server response without manager_api_version
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, status: 'online', leagues_count: 2 }),
+    };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    postRefreshDispatched++;
+    return { ok: true, json: async () => ({ ok: true }) };
+  }
+  if (url.includes('/api/manager/news')) {
+    return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+uiSandbox.inSeasonState.currentView = 'news';
+uiSandbox.inSeasonState.lastNewsSyncTimestamp = null; // Stale!
+uiSandbox.inSeasonState.isNewsSyncing = false;
+uiSandbox.inSeasonState.serverIncompatible = false;
+uiSandbox.inSeasonState.news = cachedArticles;
+
+// Open news view on incompatible server
+await uiSandbox.inSeasonManager.setView('news');
+eq(postRefreshDispatched, 0, 'On stale server no sync POST is sent on news view open');
+eq(
+  uiSandbox.inSeasonState.serverIncompatible,
+  true,
+  'Marks serverIncompatible when manager_api_version is missing',
+);
+eq(uiSandbox.inSeasonState.isServerOnline, true, 'Server remains online (not marked offline)');
+eq(
+  uiSandbox.inSeasonManager.isNewsStale(),
+  true,
+  'isNewsStale returns true on incompatible server',
+);
+
+uiSandbox.renderManagerView();
+const incompatibleHtml = managerView.innerHTML;
+assert(
+  incompatibleHtml.includes(
+    'This server predates news sync. Stop/restart Fantasy Drafter, then reload this page.',
+  ),
+  'Displays persistent, actionable restart/reload message for incompatible server',
+);
+assert(
+  incompatibleHtml.includes('GET /api/manager/status'),
+  'Includes GET /api/manager/status diagnostic detail in warning',
+);
+assert(
+  incompatibleHtml.includes('disabled'),
+  'Sync All button is rendered disabled on incompatible server',
+);
+assert(
+  !incompatibleHtml.includes('Offline Mode'),
+  'Does not falsely display Offline Mode for responding incompatible server',
+);
+assert(
+  incompatibleHtml.includes('Cached Star'),
+  'Cached stories remain visible as stale on incompatible server',
+);
+
+// Manual sync click on incompatible server is blocked
+await uiSandbox.refreshActiveManagerView();
+eq(postRefreshDispatched, 0, 'Manual refresh click on incompatible server does NOT dispatch POST');
+
+// 14. Unrelated 404 vs News Refresh 404 Diagnostics
+// 14a. 404 from POST /api/manager/news/refresh: treated as incompatible server
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    return { ok: false, status: 404, json: async () => ({ ok: false, error: 'Not Found' }) };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+uiSandbox.inSeasonState.serverIncompatible = false;
+uiSandbox.inSeasonState.news = cachedArticles;
+const refresh404Res = await uiSandbox.inSeasonManager.refreshNews(true, true);
+eq(refresh404Res.ok, false, 'Refresh 404 reports ok: false');
+eq(uiSandbox.inSeasonState.serverIncompatible, true, 'Refresh route 404 marks server incompatible');
+uiSandbox.renderManagerView();
+const refresh404Html = managerView.innerHTML;
+assert(
+  refresh404Html.includes('POST /api/manager/news/refresh (HTTP 404)'),
+  'Refresh 404 displays POST /api/manager/news/refresh (HTTP 404) diagnostic',
+);
+assert(
+  refresh404Html.includes('This server predates news sync'),
+  'Refresh 404 explains server predates news sync',
+);
+assert(refresh404Html.includes('Cached Star'), 'Cached news preserved during refresh 404');
+
+// 14b. Unrelated 404 from GET /api/manager/news: displays exact path/status without blaming server version
+uiSandbox.inSeasonState.serverIncompatible = false;
+uiSandbox.inSeasonState.serverIncompatibleNotice = null;
+uiSandbox.inSeasonState.newsRefreshError = null;
+uiSandbox.inSeasonState.newsFetchError = null;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news?')) {
+    return { ok: false, status: 404, json: async () => ({ ok: false, error: 'Not Found' }) };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+await uiSandbox.inSeasonManager.fetchNews({ offset: 0 });
+eq(
+  uiSandbox.inSeasonState.serverIncompatible,
+  false,
+  'Unrelated 404 does NOT mark server incompatible',
+);
+eq(uiSandbox.inSeasonState.isServerOnline, true, 'Server remains online on unrelated 404');
+uiSandbox.renderManagerView();
+const unrelated404Html = managerView.innerHTML;
+assert(
+  unrelated404Html.includes('GET /api/manager/news') && unrelated404Html.includes('HTTP 404'),
+  'Unrelated 404 renders exact method, path, and HTTP 404 diagnostic',
+);
+assert(
+  !unrelated404Html.includes('This server predates news sync'),
+  'Unrelated 404 does NOT claim server predates news sync',
+);
+assert(unrelated404Html.includes('Cached Star'), 'Cached news preserved during unrelated 404');
+
+// 15. Persistent Pending State Across Re-renders
+uiSandbox.inSeasonState.serverIncompatible = false;
+uiSandbox.inSeasonState.isNewsSyncing = true;
+uiSandbox.renderManagerView();
+const pendingHtml1 = managerView.innerHTML;
+assert(
+  pendingHtml1.includes('news_syncing_banner'),
+  'Pending banner is rendered when isNewsSyncing is true',
+);
+assert(
+  pendingHtml1.includes('🔄 Syncing All Rosters & News...'),
+  'Button text reflects ongoing sync during pending state',
+);
+assert(pendingHtml1.includes('disabled'), 'Button is rendered disabled during pending state');
+
+// Re-render while still pending: remains visible and disabled
+uiSandbox.renderManagerView();
+const pendingHtml2 = managerView.innerHTML;
+assert(
+  pendingHtml2.includes('news_syncing_banner'),
+  'Pending banner remains visible across re-renders',
+);
+assert(
+  pendingHtml2.includes('disabled'),
+  'Button remains disabled across re-renders while pending',
+);
+uiSandbox.inSeasonState.isNewsSyncing = false;
+
+// 16. Duplicate Click Guard
+let dispatchedPosts = 0;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    dispatchedPosts++;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: {
+          status: 'ok',
+          provider_status: { cbs: { status: 'ok' } },
+          items_ingested: 3,
+          unique_players: 10,
+        },
+        league_statuses: [{ id: 'lg1', ok: true }],
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+
+// Dispatch two concurrent manual refreshes
+const click1 = uiSandbox.refreshActiveManagerView();
+const click2 = uiSandbox.refreshActiveManagerView();
+await Promise.all([click1, click2]);
+eq(dispatchedPosts, 1, 'Duplicate click guard ensures only one POST is dispatched');
+
+// 17. Outcome Banners: Full Success, Partial (League or Provider), Full Failure
+// 17a. Full Success Banner
+uiSandbox.renderManagerView();
+const successHtml = managerView.innerHTML;
+assert(
+  successHtml.includes('news_sync_success_banner'),
+  'Renders news_sync_success_banner on full sync success',
+);
+assert(
+  successHtml.includes('Portfolio Sync Complete'),
+  'Displays Portfolio Sync Complete heading on success',
+);
+assert(
+  successHtml.includes('3 new stories ingested'),
+  'Includes ingested stories count in success banner',
+);
+
+// 17b. Partial Failure (1 of 2 leagues failed, feeds ok)
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: {
+          status: 'ok',
+          provider_status: { cbs: { status: 'ok' } },
+          items_ingested: 0,
+          unique_players: 5,
+        },
+        league_statuses: [
+          { id: 'lg1', name: 'League 1', ok: true },
+          { id: 'lg2', name: 'League 2', ok: false, error: 'Auth failed' },
+        ],
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+await uiSandbox.refreshActiveManagerView();
+uiSandbox.renderManagerView();
+const partialLeagueHtml = managerView.innerHTML;
+assert(
+  partialLeagueHtml.includes('news_sync_warn_banner'),
+  'Renders warning banner on partial league sync failure',
+);
+assert(
+  partialLeagueHtml.includes('Partial sync') ||
+    partialLeagueHtml.includes('Roster sync incomplete'),
+  'Banner indicates partial sync outcome',
+);
+assert(
+  !partialLeagueHtml.includes('news_sync_success_banner'),
+  'Does not render success banner on partial sync failure',
+);
+
+// 17c. Full Failure (all feeds error, all leagues error)
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: {
+          status: 'error',
+          error: 'All feeds timed out',
+          provider_status: { cbs: { status: 'error', last_error: 'Timeout' } },
+        },
+        league_statuses: [{ id: 'lg1', ok: false, error: 'Connection refused' }],
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+await uiSandbox.refreshActiveManagerView();
+uiSandbox.renderManagerView();
+const fullFailureHtml = managerView.innerHTML;
+assert(
+  fullFailureHtml.includes('news_sync_error_banner'),
+  'Renders error banner on complete sync failure',
+);
+assert(fullFailureHtml.includes('Sync Failed'), 'Labels complete failure as Sync Failed');
+assert(
+  !fullFailureHtml.includes('Portfolio Sync Complete'),
+  'Never displays success on complete sync failure',
+);
+assert(
+  fullFailureHtml.includes('Cached Star'),
+  'Cached news is retained and visible after complete sync failure',
+);
+
+// 18. Distinct Pending Text for Feed-Only Refresh vs Full Portfolio Roster Sync (Finding 1)
+uiSandbox.inSeasonState.serverIncompatible = false;
+uiSandbox.inSeasonState.isNewsSyncing = true;
+uiSandbox.inSeasonState.newsSyncPendingScope = 'feeds';
+uiSandbox.renderManagerView();
+const feedsPendingHtml = managerView.innerHTML;
+assert(
+  feedsPendingHtml.includes('Refreshing Feeds:') &&
+    feedsPendingHtml.includes('Refreshing latest public news feeds...'),
+  'Renders distinct feed-only pending banner when newsSyncPendingScope is feeds',
+);
+assert(
+  feedsPendingHtml.includes('🔄 Refreshing Feeds...'),
+  'Renders distinct button text for feed-only sync in progress',
+);
+uiSandbox.inSeasonState.isNewsSyncing = false;
+uiSandbox.inSeasonState.newsSyncPendingScope = null;
+
+// 19. HTTP 500 Status Error Diagnostics Without False Restart Warning (Finding 3)
+let postCalledOn500 = 0;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: false, status: 500, json: async () => ({ ok: false, error: 'Database locked' }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    postCalledOn500++;
+    return { ok: true, json: async () => ({ ok: true }) };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+uiSandbox.inSeasonState.serverIncompatible = false;
+uiSandbox.inSeasonState.serverIncompatibleNotice = null;
+uiSandbox.inSeasonState.newsRefreshError = null;
+const status500Res = await uiSandbox.inSeasonManager.refreshNews(false);
+eq(status500Res.ok, false, 'Status 500 reports ok: false');
+eq(postCalledOn500, 0, 'POST refresh is blocked when status check returns 500');
+eq(
+  uiSandbox.inSeasonState.serverIncompatible,
+  false,
+  'Status 500 does NOT mark server incompatible',
+);
+uiSandbox.renderManagerView();
+const status500Html = managerView.innerHTML;
+assert(
+  !status500Html.includes('This server predates news sync'),
+  'Status 500 does NOT falsely show server restart/predates sync diagnosis',
+);
+assert(
+  status500Html.includes('GET /api/manager/status') && status500Html.includes('HTTP 500'),
+  'Displays exact method, path, and HTTP 500 diagnostic for status error',
+);
+
+// 20. GET Success Clears GET Error Without Masking POST Failure (Finding 4)
+uiSandbox.inSeasonState.serverIncompatible = false;
+uiSandbox.inSeasonState.newsRefreshError =
+  'POST /api/manager/news/refresh (HTTP 500): Server Error';
+uiSandbox.inSeasonState.newsFetchError = 'GET /api/manager/news (HTTP 404): Not Found';
+// Run successful GET fetchNews
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/news?')) {
+    return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+  }
+  return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+};
+await uiSandbox.inSeasonManager.fetchNews({ offset: 0 });
+eq(
+  uiSandbox.inSeasonState.newsFetchError,
+  null,
+  'Successful fetchNews clears its own earlier newsFetchError',
+);
+eq(
+  uiSandbox.inSeasonState.newsRefreshError,
+  'POST /api/manager/news/refresh (HTTP 500): Server Error',
+  'Successful fetchNews does NOT clear or mask an actual POST refresh failure',
+);
+
+// 21. Refresh Lacking Provider Status Cannot Claim Success (Finding 5)
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    // Return ok: true, but refresh has empty provider_status and no status
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: {},
+        league_statuses: [{ id: 'lg1', ok: true }],
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+uiSandbox.inSeasonState.newsRefreshError = null;
+uiSandbox.inSeasonState.newsSyncNotice = null;
+const missingProviderRes = await uiSandbox.inSeasonManager.refreshNews(false);
+eq(missingProviderRes.ok, false, 'Refresh lacking provider status returns ok: false');
+uiSandbox.renderManagerView();
+const missingProviderHtml = managerView.innerHTML;
+assert(
+  !missingProviderHtml.includes('news_sync_success_banner'),
+  'Does not render success banner when provider status is missing from refresh',
+);
+assert(
+  !missingProviderHtml.includes('Portfolio Sync Complete'),
+  'Does not claim Portfolio Sync Complete without provider status',
+);
+assert(
+  missingProviderHtml.includes('provider status') ||
+    missingProviderHtml.includes('News Update Notice'),
+  'Informs user that feed provider status was not reported',
+);
+
+// 22. Stale Cached Provider Error Does NOT Fail Fresh Successful Refresh (Finding a)
+uiSandbox.inSeasonState.newsMeta.provider_status = {
+  cbs: { status: 'error', last_error: 'Old timeout 4 hours ago' },
+};
+uiSandbox.inSeasonState.newsRefreshError = null;
+uiSandbox.inSeasonState.newsSyncNotice = null;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: {
+          status: 'ok',
+          provider_status: { espn: { status: 'ok' } },
+          items_ingested: 4,
+          unique_players: 8,
+        },
+        league_statuses: [{ id: 'lg1', ok: true }],
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+const freshSuccessRes = await uiSandbox.inSeasonManager.refreshNews(true, true);
+eq(
+  freshSuccessRes.ok,
+  true,
+  'Fresh successful refresh returns ok: true even with old cached CBS error',
+);
+uiSandbox.renderManagerView();
+const freshSuccessHtml = managerView.innerHTML;
+assert(
+  freshSuccessHtml.includes('news_sync_success_banner'),
+  'Renders success banner because current refreshData provider_status succeeded',
+);
+assert(
+  !freshSuccessHtml.includes('news_sync_error_banner'),
+  'Does not let stale cached error fail current refresh',
+);
+
+// 23. Fresh Refresh Lacking Provider Data Does NOT Show Success Using Cached Statuses (Finding a)
+uiSandbox.inSeasonState.newsMeta.provider_status = {
+  cbs: { status: 'ok' },
+  espn: { status: 'ok' },
+};
+uiSandbox.inSeasonState.newsRefreshError = null;
+uiSandbox.inSeasonState.newsSyncNotice = null;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    // POST returns status: 'ok' but NO provider_status!
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: { status: 'ok' },
+        league_statuses: [{ id: 'lg1', ok: true }],
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+const missingFreshStatusRes = await uiSandbox.inSeasonManager.refreshNews(false);
+eq(missingFreshStatusRes.ok, false, 'Missing fresh provider_status reports ok: false');
+uiSandbox.renderManagerView();
+const missingFreshStatusHtml = managerView.innerHTML;
+assert(
+  !missingFreshStatusHtml.includes('news_sync_success_banner'),
+  'Does NOT claim success using cached provider statuses when fresh status is missing',
+);
+
+// 24. refresh.status: 'partial' is Treated as Warning Regardless of Provider Details (Finding a)
+uiSandbox.inSeasonState.newsRefreshError = null;
+uiSandbox.inSeasonState.newsSyncNotice = null;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: {
+          status: 'partial',
+          provider_status: { espn: { status: 'ok' } },
+        },
+        league_statuses: [{ id: 'lg1', ok: true }],
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+await uiSandbox.inSeasonManager.refreshNews(false);
+uiSandbox.renderManagerView();
+const partialStatusHtml = managerView.innerHTML;
+assert(
+  partialStatusHtml.includes('news_sync_warn_banner'),
+  'status: partial is rendered as warning banner',
+);
+assert(
+  !partialStatusHtml.includes('news_sync_success_banner'),
+  'status: partial never renders success banner',
+);
+
+// 25. setView('news') Branches on !compat.ok and Checks Status Once on 500 (Finding b)
+let statusCheckCalls500 = 0;
+let postCallsOnSetView500 = 0;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    statusCheckCalls500++;
+    return { ok: false, status: 500, json: async () => ({ ok: false, error: 'Database locked' }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    postCallsOnSetView500++;
+    return { ok: true, json: async () => ({ ok: true }) };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+uiSandbox.inSeasonState.serverIncompatible = false;
+uiSandbox.inSeasonState.lastNewsSyncTimestamp = null; // Stale!
+uiSandbox.inSeasonState.news = cachedArticles;
+await uiSandbox.inSeasonManager.setView('news');
+eq(statusCheckCalls500, 1, 'setView checks /status exactly once when 500 returned');
+eq(postCallsOnSetView500, 0, 'setView on status 500 NEVER dispatches POST refresh');
+uiSandbox.renderManagerView();
+const setView500Html = managerView.innerHTML;
+assert(
+  !setView500Html.includes('This server predates news sync'),
+  'setView on status 500 does NOT falsely show server restart diagnosis',
+);
+assert(
+  setView500Html.includes('GET /api/manager/status') && setView500Html.includes('HTTP 500'),
+  'setView on status 500 renders exact method/path/status diagnostic banner',
+);
+assert(setView500Html.includes('Cached Star'), 'setView on status 500 retains cached news');
+
+// 26. Explicit Error Without Provider Map Classifies as Full Failure Error (Finding 2)
+uiSandbox.inSeasonState.newsRefreshError = null;
+uiSandbox.inSeasonState.newsSyncNotice = null;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: {
+          status: 'error',
+          error: 'Feed server down',
+        },
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+const explicitErrorRes = await uiSandbox.inSeasonManager.refreshNews(false);
+eq(explicitErrorRes.ok, false, 'Explicit status: error without provider map reports ok: false');
+uiSandbox.renderManagerView();
+const explicitErrorHtml = managerView.innerHTML;
+assert(
+  explicitErrorHtml.includes('news_sync_error_banner'),
+  'Explicit status: error renders error banner (not warning)',
+);
+assert(
+  explicitErrorHtml.includes('Feed Update Failed') || explicitErrorHtml.includes('Sync Failed'),
+  'Explicit status: error is labeled as failure/failed',
+);
+assert(
+  !explicitErrorHtml.includes('news_sync_success_banner'),
+  'Explicit status: error never renders success banner',
+);
+
+// 27. Unknown/Incomplete Provider Status Rejects Success (Finding 3)
+uiSandbox.inSeasonState.newsRefreshError = null;
+uiSandbox.inSeasonState.newsSyncNotice = null;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: {
+          status: 'ok',
+          provider_status: { cbs: { status: 'unknown' } },
+        },
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+const unknownStatusRes = await uiSandbox.inSeasonManager.refreshNews(false);
+eq(unknownStatusRes.ok, false, 'Unknown provider status reports ok: false');
+uiSandbox.renderManagerView();
+const unknownStatusHtml = managerView.innerHTML;
+assert(
+  !unknownStatusHtml.includes('news_sync_success_banner'),
+  'Unknown provider status never claims success',
+);
+assert(
+  unknownStatusHtml.includes('news_sync_warn_banner'),
+  'Unknown provider status renders warning banner',
+);
+
+// 28. Feed-Only Refresh Success Displays Scope-Specific Heading (UI Detail)
+uiSandbox.inSeasonState.newsRefreshError = null;
+uiSandbox.inSeasonState.newsSyncNotice = null;
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: {
+          status: 'ok',
+          provider_status: { cbs: { status: 'ok' }, espn: { status: 'ok' } },
+          items_ingested: 5,
+        },
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+await uiSandbox.inSeasonManager.refreshNews(false);
+uiSandbox.renderManagerView();
+const feedSuccessHtml = managerView.innerHTML;
+assert(
+  feedSuccessHtml.includes('Feeds Updated:'),
+  'Feed-only refresh renders scope-specific Feeds Updated heading',
+);
+assert(
+  !feedSuccessHtml.includes('Portfolio Sync Complete:'),
+  'Feed-only refresh does NOT claim Portfolio Sync Complete',
+);
+assert(
+  feedSuccessHtml.includes('news_sync_success_banner'),
+  'Feed-only refresh renders success banner',
+);
+
+uiSandbox.fetch = async () => ({
+  ok: true,
+  json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }),
+});
 // Reset fetch
 uiSandbox.fetch = async () => ({ ok: true, json: async () => ({ ok: true }) });
 

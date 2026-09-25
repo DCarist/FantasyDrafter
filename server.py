@@ -9,6 +9,7 @@ Supports HTTP Fetch, Private Network Access (PNA), Image Beacons, SSE, and REST 
 import argparse
 import contextlib
 import datetime
+import errno
 import http.server
 import ipaddress
 import json
@@ -20,6 +21,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 import webbrowser
 
 # Force UTF-8 encoding on Windows console so emojis and special characters render cleanly
@@ -42,22 +44,23 @@ def safe_print(msg):
 
 
 PORT = 8517
-
+MANAGER_API_VERSION = 2
 # Logging configuration: Persist all server and sync events to logs/last-run.log
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
-LAST_RUN_LOG = os.path.join(LOG_DIR, "last-run.log")
+LAST_RUN_LOG = os.environ.get("FANTASY_DRAFTER_LOG_FILE") or os.path.join(LOG_DIR, "last-run.log")
 log_file_lock = threading.Lock()
 
 
-def init_logging():
+def init_logging(port=PORT, api_version=MANAGER_API_VERSION):
     try:
-        if not os.path.exists(LOG_DIR):
-            os.makedirs(LOG_DIR, exist_ok=True)
+        log_parent = os.path.dirname(os.path.abspath(LAST_RUN_LOG))
+        if log_parent and not os.path.exists(log_parent):
+            os.makedirs(log_parent, exist_ok=True)
         with log_file_lock, open(LAST_RUN_LOG, "w", encoding="utf-8") as f:
             now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             f.write("=" * 80 + "\n")
             f.write("Fantasy Drafter — Server & Sync Event Log\n")
-            f.write(f"Session Started: {now_str} (Port {PORT})\n")
+            f.write(f"Session Started: {now_str} (Port {port}, API Version {api_version})\n")
             f.write("=" * 80 + "\n\n")
     except Exception as e:
         safe_print(f"Warning: Could not initialize log file: {e}")
@@ -67,8 +70,9 @@ def log_event(msg, write_to_terminal=True):
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     formatted = f"[{now_str}] {msg}"
     try:
-        if not os.path.exists(LOG_DIR):
-            os.makedirs(LOG_DIR, exist_ok=True)
+        log_parent = os.path.dirname(os.path.abspath(LAST_RUN_LOG))
+        if log_parent and not os.path.exists(log_parent):
+            os.makedirs(log_parent, exist_ok=True)
         with log_file_lock, open(LAST_RUN_LOG, "a", encoding="utf-8") as f:
             f.write(formatted + "\n")
             f.flush()
@@ -76,7 +80,57 @@ def log_event(msg, write_to_terminal=True):
         pass
 
     if write_to_terminal:
-        safe_print(msg)
+        safe_print(formatted)
+
+
+def generate_request_id(prefix: str = "req") -> str:
+    """Generates a bounded correlation ID for request tracing."""
+    return f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+
+def classify_safe_error_reason(err: object) -> str:
+    """Classifies an error or status reason into a safe, credential-free classification code
+    and exception class, never leaking raw tokens, URLs, cookies, or query strings.
+    """
+    if err is None:
+        return "none"
+
+    if isinstance(err, Exception):
+        exc_type = type(err).__name__
+        err_str = str(err).lower()
+    else:
+        exc_type = "SyncError"
+        err_str = str(err).lower()
+
+    if "timeout" in err_str:
+        reason_code = "timeout"
+    elif "connection" in err_str or "unreachable" in err_str or "refused" in err_str:
+        reason_code = "connection_error"
+    elif "disk" in err_str or "io error" in err_str or "i/o" in err_str:
+        reason_code = "io_error"
+    elif (
+        "401" in err_str
+        or "unauthorized" in err_str
+        or "authentication" in err_str
+        or "auth failed" in err_str
+    ):
+        reason_code = "unauthorized"
+    elif "403" in err_str or "forbidden" in err_str:
+        reason_code = "forbidden"
+    elif "404" in err_str or "not found" in err_str:
+        reason_code = "not_found"
+    elif "429" in err_str or "rate limit" in err_str:
+        reason_code = "rate_limited"
+    elif any(c in err_str for c in ("500", "502", "503", "504", "server error")):
+        reason_code = "upstream_server_error"
+    elif any(c in err_str for c in ("xml", "json", "parse", "decode")):
+        reason_code = "parse_error"
+    elif "not found in league" in err_str or "invalid" in err_str:
+        reason_code = "invalid_input"
+    else:
+        reason_code = "general_error"
+
+    return f"{exc_type}({reason_code})"
 
 
 # 1x1 Transparent GIF for Image Beacon transport
@@ -846,10 +900,22 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_manager_error(self, status: int, error: str, req_id: str | None = None, **extra):
+        payload = {
+            "ok": False,
+            "status": status,
+            "error": error,
+        }
+        if req_id:
+            payload["request_id"] = req_id
+        payload.update(extra)
+        self.send_json(payload, status=status)
+
     def handle_manager_get(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         params = urllib.parse.parse_qs(parsed.query)
+        req_id = generate_request_id("mgr")
 
         try:
             import scripts.in_season_manager as mgr
@@ -860,12 +926,12 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                     {
                         "ok": True,
                         "status": "online",
+                        "manager_api_version": MANAGER_API_VERSION,
                         "leagues_count": len(leagues),
                         "db_path": mgr.DB_PATH,
                     }
                 )
                 return
-
             if path == "/api/manager/leagues":
                 leagues = mgr.get_leagues()
                 self.send_json({"ok": True, "leagues": leagues})
@@ -966,20 +1032,23 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"ok": True, "details": details})
                 return
 
-            self.send_error(404, f"Manager endpoint {path} not found")
+            log_event(f"[{req_id}] ⚠️ 404 Not Found: GET {path}")
+            self.send_manager_error(404, f"Manager endpoint {path} not found", req_id)
         except Exception as e:
-            self.send_json({"ok": False, "error": str(e)}, status=500)
+            safe_reason = classify_safe_error_reason(e)
+            log_event(f"[{req_id}] ⚠️ 500 Error: GET {path} - {safe_reason}")
+            self.send_manager_error(500, f"Internal server error: {safe_reason}", req_id)
 
     def handle_manager_post(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        req_id = generate_request_id("news" if path == "/api/manager/news/refresh" else "mgr")
         if path in LOCAL_MANAGER_POST_PATHS and not self.is_same_origin_loopback():
-            self.send_json(
-                {
-                    "ok": False,
-                    "error": "Forbidden: local manager action requires same-origin loopback access",
-                },
-                status=403,
+            log_event(f"[{req_id}] ⚠️ 403 Forbidden: POST {path}")
+            self.send_manager_error(
+                403,
+                "Forbidden: local manager action requires same-origin loopback access",
+                req_id,
             )
             return
 
@@ -1218,18 +1287,20 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                 return
 
             if path == "/api/manager/news/refresh":
+                start_time = time.time()
                 sync_rosters = bool(body.get("sync_rosters", False))
                 explicit_force = bool(body.get("force", False))
                 feed_force = explicit_force or sync_rosters
                 league_statuses = []
 
                 if not news_refresh_lock.acquire(blocking=False):
-                    self.send_json(
-                        {
-                            "ok": False,
-                            "error": "A news refresh is already in progress. Please wait.",
-                        },
-                        status=429,
+                    log_event(
+                        f"[{req_id}] ⚠️ 429 Too Many Requests: POST {path} (already in progress)"
+                    )
+                    self.send_manager_error(
+                        429,
+                        "A news refresh is already in progress. Please wait.",
+                        req_id,
                     )
                     return
 
@@ -1240,24 +1311,41 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                         not explicit_force
                         and (now - last_news_refresh_time) < NEWS_REFRESH_MIN_INTERVAL
                     ):
-                        self.send_json(
-                            {
-                                "ok": False,
-                                "error": (
-                                    "News refresh was performed recently. "
-                                    "Please wait before refreshing again."
-                                ),
-                            },
-                            status=429,
+                        log_event(
+                            f"[{req_id}] ⚠️ 429 Too Many Requests: POST {path} (throttled interval)"
+                        )
+                        self.send_manager_error(
+                            429,
+                            "News refresh was performed recently. Please wait before refreshing again.",
+                            req_id,
                         )
                         return
 
                     manual_drafts = body.get("manual_drafts") or []
                     if not isinstance(manual_drafts, list):
-                        self.send_json(
-                            {"ok": False, "error": "manual_drafts must be a list"}, status=400
+                        log_event(
+                            f"[{req_id}] ⚠️ 400 Bad Request: POST {path} (manual_drafts not list)"
                         )
+                        self.send_manager_error(400, "manual_drafts must be a list", req_id)
                         return
+
+                    trigger_mode = "manual" if (sync_rosters or explicit_force) else "auto"
+                    eligible_leagues = []
+                    if sync_rosters:
+                        all_leagues = mgr.get_leagues()
+                        current_season = str(mgr.get_current_season())
+                        for lg in all_leagues:
+                            lg_season = str(lg.get("season") or "").strip()
+                            if lg_season and lg_season != current_season:
+                                continue
+                            eligible_leagues.append(lg)
+
+                    log_event(
+                        f"[{req_id}] 📰 News refresh started "
+                        f"(trigger={trigger_mode}, eligible_leagues={len(eligible_leagues)}, "
+                        f"sync_rosters={sync_rosters}, force={feed_force})"
+                    )
+
                     manual_by_id = {
                         str(entry["league_id"]): entry["draft_state"]
                         for entry in manual_drafts
@@ -1266,39 +1354,91 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                         and isinstance(entry.get("draft_state"), dict)
                     }
                     if sync_rosters:
-                        all_leagues = mgr.get_leagues()
-                        current_season = str(mgr.get_current_season())
-                        for lg in all_leagues:
-                            lg_season = str(lg.get("season") or "").strip()
-                            if lg_season and lg_season != current_season:
-                                continue
+                        for lg in eligible_leagues:
+                            lid = str(lg.get("id", "unknown"))
+                            plat = str(lg.get("platform", "unknown"))
                             status_entry = sync_single_league(
-                                lg, mgr, draft_state=manual_by_id.get(str(lg["id"]))
+                                lg, mgr, draft_state=manual_by_id.get(str(lg.get("id")))
                             )
                             league_statuses.append(status_entry)
 
-                    refresh_result = mgr.refresh_player_news(force=feed_force)
+                            is_ok = bool(status_entry.get("ok", False))
+                            if is_ok:
+                                teams_cnt = status_entry.get("teams_synced", 0)
+                                log_event(
+                                    f"[{req_id}] League '{lid}' ({plat}) sync ok: teams_synced={teams_cnt}"
+                                )
+                            else:
+                                safe_err = classify_safe_error_reason(status_entry.get("error"))
+                                log_event(
+                                    f"[{req_id}] League '{lid}' ({plat}) sync failed: {safe_err}"
+                                )
 
+                    refresh_result = mgr.refresh_player_news(force=feed_force)
+                    prov_statuses = (
+                        refresh_result.get("provider_status", {})
+                        if isinstance(refresh_result, dict)
+                        else {}
+                    )
+                    for prov_id, p_info in prov_statuses.items():
+                        if isinstance(p_info, dict):
+                            p_st = p_info.get("status", "unknown")
+                            p_err = p_info.get("last_error")
+                            p_succ = p_info.get("last_success")
+                            if p_st == "ok":
+                                log_event(
+                                    f"[{req_id}] Feed '{prov_id}' outcome: status=ok, last_success={p_succ}"
+                                )
+                            else:
+                                safe_p_err = (
+                                    classify_safe_error_reason(p_err) if p_err else "unknown"
+                                )
+                                log_event(
+                                    f"[{req_id}] Feed '{prov_id}' outcome: status={p_st}, "
+                                    f"reason={safe_p_err}, last_success={p_succ}"
+                                )
+                    duration = time.time() - start_time
+                    feed_status = (
+                        refresh_result.get("status", "unknown")
+                        if isinstance(refresh_result, dict)
+                        else "unknown"
+                    )
+                    items_ingested = (
+                        refresh_result.get("items_ingested", 0)
+                        if isinstance(refresh_result, dict)
+                        else 0
+                    )
+                    unique_players = (
+                        refresh_result.get("unique_players", 0)
+                        if isinstance(refresh_result, dict)
+                        else 0
+                    )
                     last_news_refresh_time = time.time()
+
                     log_event(
-                        f"📰 Refreshed player news (sync_rosters={sync_rosters}, "
-                        f"leagues={len(league_statuses)})"
+                        f"[{req_id}] 📰 News refresh completed in {duration:.2f}s "
+                        f"(status={feed_status}, items_ingested={items_ingested}, "
+                        f"unique_players={unique_players}, leagues_synced={len(league_statuses)})"
                     )
                     self.send_json(
                         {
                             "ok": True,
                             "refresh": refresh_result,
                             "league_statuses": league_statuses,
+                            "request_id": req_id,
                         }
                     )
                 except Exception as e:
-                    self.send_json(
-                        {
-                            "ok": False,
-                            "error": str(e),
-                            "league_statuses": league_statuses,
-                        },
-                        status=500,
+                    duration = time.time() - start_time
+                    safe_exc = classify_safe_error_reason(e)
+                    log_event(
+                        f"[{req_id}] ⚠️ 500 Error: POST {path} failed after {duration:.2f}s: {safe_exc}"
+                    )
+                    self.send_manager_error(
+                        500,
+                        f"News refresh failed: {safe_exc}",
+                        req_id,
+                        league_statuses=league_statuses,
                     )
                 finally:
                     news_refresh_lock.release()
@@ -1377,9 +1517,12 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"ok": True, "details": details})
                 return
 
-            self.send_error(404, f"Manager endpoint {path} not found")
+            log_event(f"[{req_id}] ⚠️ 404 Not Found: POST {path}")
+            self.send_manager_error(404, f"Manager endpoint {path} not found", req_id)
         except Exception as e:
-            self.send_json({"ok": False, "error": str(e)}, status=500)
+            safe_exc = classify_safe_error_reason(e)
+            log_event(f"[{req_id}] ⚠️ 500 Error: POST {path} - {safe_exc}")
+            self.send_manager_error(500, f"Internal server error: {safe_exc}", req_id)
 
 
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
@@ -1548,8 +1691,33 @@ def main():
     port = args.port_pos if args.port_pos is not None else args.port
     open_browser = not args.no_browser
 
-    # Initialize persistent event log
-    init_logging()
+    # Bind socket BEFORE initializing persistent log or running data update.
+    # If the port is already occupied, exit nonzero with an actionable error
+    # without touching logs/last-run.log or interrupting the running server.
+    try:
+        server = ThreadedHTTPServer(("0.0.0.0", port), SyncRelayHandler)
+    except OSError as e:
+        is_port_in_use = (
+            e.errno in (errno.EADDRINUSE, errno.EACCES)
+            or getattr(e, "winerror", None) in (10048, 10013, 48, 98)
+            or getattr(e, "errno", None) in (10048, 10013, 48, 98)
+            or "address already in use" in str(e).lower()
+            or "only one usage of each socket address" in str(e).lower()
+            or "access permissions" in str(e).lower()
+        )
+        if is_port_in_use:
+            sys.stderr.write(
+                f"\n[ERROR] Port {port} is already in use by another process.\n"
+                f"A Fantasy Drafter server may already be running at http://127.0.0.1:{port}/\n"
+                f"Please stop the existing process before starting a new server, or choose another port with --port.\n\n"
+            )
+            sys.exit(1)
+        else:
+            sys.stderr.write(f"\n[ERROR] Failed to bind to port {port}: {e}\n\n")
+            sys.exit(1)
+
+    # Port successfully bound: now initialize persistent event log
+    init_logging(port=port, api_version=MANAGER_API_VERSION)
 
     # Check and update player rankings data if older than max_age days
     ensure_player_data_fresh(max_days=args.max_age, force=args.update, skip=args.skip_update)
@@ -1557,11 +1725,11 @@ def main():
     server_url = f"http://127.0.0.1:{port}/draft-board.html"
     relay_url = f"http://127.0.0.1:{port}/api/sync/"
 
-    server = ThreadedHTTPServer(("0.0.0.0", port), SyncRelayHandler)
     log_event("==================================================================")
     log_event(f"🏈 Fantasy Drafter Server running at: {server_url}")
     log_event(f"⚡ Live Sync Relay active at: {relay_url}")
     log_event(f"📝 Event log persistent output saved to: {LAST_RUN_LOG}")
+    log_event(f"🔧 Manager API Version: {MANAGER_API_VERSION}")
     if open_browser:
         log_event("🌐 Opening Fantasy Drafter in your default web browser...")
     log_event("⌨️  Press Ctrl+C to stop the server.")

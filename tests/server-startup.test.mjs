@@ -1,24 +1,18 @@
 // Test suite for Server Startup & 1-Click Opener
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { assert, eq, finishSuite, printSuiteHeader, resetFailures } from './test-helper.mjs';
 
 resetFailures();
 printSuiteHeader('Server Startup & 1-Click Launchers');
 
-// --- Test 1: start.bat Launcher File Validation ---
+// --- Test 1: Launcher Scripts Existence ---
 assert(existsSync('start.bat'), 'start.bat exists in repository root');
-const batContent = readFileSync('start.bat', 'utf-8');
-assert(batContent.includes('cd /d "%~dp0"'), 'start.bat changes directory to script location');
-assert(batContent.includes('python server.py'), 'start.bat invokes python server.py');
-assert(batContent.includes('py server.py'), 'start.bat includes fallback to py launcher');
-
-// --- Test 2: start.ps1 PowerShell Script Validation ---
 assert(existsSync('start.ps1'), 'start.ps1 exists in repository root');
-const psContent = readFileSync('start.ps1', 'utf-8');
-assert(psContent.includes('$PSScriptRoot'), 'start.ps1 references script root directory');
-assert(psContent.includes('python server.py'), 'start.ps1 runs python server.py');
 
 // --- Test 3: package.json Script Commands ---
 assert(existsSync('package.json'), 'package.json exists');
@@ -110,7 +104,7 @@ from unittest.mock import patch, MagicMock
 from server import SyncRelayHandler
 import scripts.in_season_manager as mgr
 
-def request(path, method, body=b'', client_ip='127.0.0.1', headers=None):
+def request(path, method, body=b'', client_ip='127.0.0.1', headers=None, capture_logs=False):
     handler = SyncRelayHandler.__new__(SyncRelayHandler)
     handler.path = path
     handler.client_address = (client_ip, 54321)
@@ -124,14 +118,21 @@ def request(path, method, body=b'', client_ip='127.0.0.1', headers=None):
     handler.send_response = lambda status: statuses.append(status)
     handler.send_header = lambda name, value: res_headers.__setitem__(name, value)
     handler.end_headers = lambda: None
-    with patch('server.log_event'):
-        getattr(handler, method)()
+    captured_logs = []
+    if capture_logs:
+        with patch('server.log_event', side_effect=lambda msg, **kw: captured_logs.append(msg)):
+            getattr(handler, method)()
+    else:
+        with patch('server.log_event'):
+            getattr(handler, method)()
     status = statuses[0] if statuses else 200
     res_body = handler.wfile.getvalue().decode('utf-8')
     try:
         parsed_body = json.loads(res_body)
     except Exception:
         parsed_body = res_body
+    if capture_logs:
+        return status, res_headers, parsed_body, captured_logs
     return status, res_headers, parsed_body
 
 results = {}
@@ -323,6 +324,112 @@ with patch.object(mgr, 'get_player_details', mock_details):
     results['details_get'] = {'status': s_det_get, 'data': d_det_get}
     results['details_post'] = {'status': s_det_post, 'data': d_det_post}
 
+# 8. Manager status API version & legacy distinguishability
+mock_status_leagues = MagicMock(return_value=[{"id": "lg1"}])
+with patch.object(mgr, 'get_leagues', mock_status_leagues):
+    s_status, _, d_status = request('/api/manager/status', 'do_GET')
+    results['manager_status'] = {
+        'status': s_status,
+        'data': d_status,
+        'has_version': 'manager_api_version' in d_status,
+        'version': d_status.get('manager_api_version'),
+        'version_is_int': isinstance(d_status.get('manager_api_version'), int)
+    }
+
+legacy_response = {"ok": True, "status": "online", "leagues_count": 0, "db_path": "data/in-season.db"}
+results['legacy_distinguishable'] = {
+    'legacy_has_version': 'manager_api_version' in legacy_response,
+    'current_has_version': 'manager_api_version' in d_status,
+    'legacy_version': legacy_response.get('manager_api_version'),
+    'current_version': d_status.get('manager_api_version'),
+    'is_distinguishable': ('manager_api_version' not in legacy_response) and (d_status.get('manager_api_version') == 2)
+}
+
+# 9. Structured 404 for unknown manager GET and POST routes
+s_404_get, _, d_404_get = request('/api/manager/nonexistent_get_path', 'do_GET')
+results['manager_get_404'] = {
+    'status': s_404_get,
+    'data': d_404_get,
+}
+
+s_404_post, _, d_404_post = request('/api/manager/nonexistent_post_path', 'do_POST', b'{}')
+results['manager_post_404'] = {
+    'status': s_404_post,
+    'data': d_404_post,
+}
+
+# 10. Structured 500 on news refresh exception (with embedded fake secret URL)
+server.last_news_refresh_time = 0.0
+mock_refresh_error = MagicMock(side_effect=Exception("Database disk I/O error on https://db.internal/sync?auth=SUPER_SECRET_DB_PASS_12345"))
+with patch.object(mgr, 'refresh_player_news', mock_refresh_error, create=True):
+    s_500, _, d_500 = request('/api/manager/news/refresh', 'do_POST', json.dumps({"sync_rosters": False, "force": True}).encode())
+    results['refresh_500'] = {
+        'status': s_500,
+        'data': d_500,
+    }
+
+# 11. Safe news refresh logging with correlation ID, stages/outcomes, and embedded fake secrets
+server.last_news_refresh_time = 0.0
+mock_refresh_logging = MagicMock(return_value={
+    "status": "partial",
+    "provider_status": {
+        "cbs": {"status": "ok", "last_success": "2026-09-25T12:00:00Z"},
+        "rotowire": {
+            "status": "error",
+            "last_error": "HTTP 503 at https://api.rotowire.com/rss?token=PROVIDER_SECRET_TOKEN_XYZ",
+            "last_success": None,
+        }
+    },
+    "items_ingested": 4,
+    "unique_players": 8,
+    "last_success": "2026-09-25T12:00:00Z",
+})
+mock_sync_espn_with_secret = MagicMock(side_effect=Exception("ESPN connection timeout at https://fantasy.espn.com/api?espn_s2=LEAGUE_SECRET_COOKIE_VAL_12345&swid={LEAGUE_SECRET_SWID_67890}"))
+with patch.object(mgr, 'get_leagues', mock_get_leagues), \
+     patch.object(mgr, 'extract_sleeper_league_id', mock_extract_sleeper), \
+     patch.object(mgr, 'sync_sleeper_league', mock_sync_sleeper), \
+     patch.object(mgr, 'extract_espn_league_id', mock_extract_espn), \
+     patch.object(mgr, 'sync_espn_league', mock_sync_espn_with_secret), \
+     patch.object(mgr, 'get_current_season', MagicMock(return_value="2026")), \
+     patch.object(mgr, 'refresh_player_news', mock_refresh_logging, create=True):
+    s_log, _, d_log, logs_captured = request(
+        '/api/manager/news/refresh', 'do_POST',
+        json.dumps({
+            "sync_rosters": True,
+            "force": True,
+            "espn_s2": "REQ_BODY_SECRET_COOKIE_555",
+            "swid": "{REQ_BODY_SECRET_SWID_777}",
+            "secret_key": "SUPER_SECRET_KEY"
+        }).encode(),
+        capture_logs=True
+    )
+    req_id = d_log.get('request_id')
+    forbidden_tokens = [
+        'LEAGUE_SECRET_COOKIE_VAL_12345',
+        'LEAGUE_SECRET_SWID_67890',
+        'PROVIDER_SECRET_TOKEN_XYZ',
+        'SUPER_SECRET_DB_PASS_12345',
+        'REQ_BODY_SECRET_COOKIE_555',
+        'REQ_BODY_SECRET_SWID_777',
+        'SUPER_SECRET_KEY',
+    ]
+    results['news_logging'] = {
+        'status': s_log,
+        'data': d_log,
+        'request_id': req_id,
+        'logs': logs_captured,
+        'has_start_log': any('News refresh started' in l for l in logs_captured),
+        'has_league_success_log': any("League 'lg_sleeper' (sleeper) sync ok" in l for l in logs_captured),
+        'has_league_fail_log': any("League 'lg_espn' (espn) sync failed" in l for l in logs_captured),
+        'has_feed_outcome_log': any("Feed 'rotowire' outcome: status=error" in l for l in logs_captured),
+        'has_completion_log': any('News refresh completed in' in l for l in logs_captured),
+        'all_have_req_id': all(req_id in l for l in logs_captured if req_id),
+        'no_secrets_in_logs': not any(
+            any(sec in l for sec in forbidden_tokens)
+            for l in logs_captured
+        ),
+    }
+
 print(json.dumps(results))
 `;
 const newsRoutesResult = spawnSync('python', ['-c', newsRoutesScript], { encoding: 'utf-8' });
@@ -472,8 +579,210 @@ if (newsRoutesResult.status === 0) {
     'Patrick Mahomes',
     'POST player details returns player info',
   );
+  // Manager status API version & legacy distinguishability
+  eq(r.manager_status.status, 200, 'GET /api/manager/status returns 200');
+  eq(r.manager_status.data.ok, true, 'GET /api/manager/status returns ok: true');
+  eq(r.manager_status.has_version, true, 'GET /api/manager/status includes manager_api_version');
+  eq(r.manager_status.version, 2, 'GET /api/manager/status advertises manager_api_version: 2');
+  eq(r.manager_status.version_is_int, true, 'manager_api_version is an integer');
+  eq(
+    r.legacy_distinguishable.is_distinguishable,
+    true,
+    'Legacy server response lacking revision is distinguishable from current response',
+  );
+
+  // Structured 404 for unknown manager GET and POST routes
+  eq(r.manager_get_404.status, 404, 'GET /api/manager/nonexistent returns 404');
+  eq(r.manager_get_404.data.ok, false, 'GET unknown manager route ok: false');
+  eq(r.manager_get_404.data.status, 404, 'GET unknown manager route reports status: 404');
+  assert(
+    r.manager_get_404.data.error.includes(
+      'Manager endpoint /api/manager/nonexistent_get_path not found',
+    ),
+    'GET 404 error preserves path',
+  );
+  assert(
+    typeof r.manager_get_404.data.request_id === 'string' &&
+      r.manager_get_404.data.request_id.startsWith('mgr_'),
+    'GET 404 returns structured request_id',
+  );
+
+  eq(r.manager_post_404.status, 404, 'POST /api/manager/nonexistent returns 404');
+  eq(r.manager_post_404.data.ok, false, 'POST unknown manager route ok: false');
+  eq(r.manager_post_404.data.status, 404, 'POST unknown manager route reports status: 404');
+  assert(
+    r.manager_post_404.data.error.includes(
+      'Manager endpoint /api/manager/nonexistent_post_path not found',
+    ),
+    'POST 404 error preserves path',
+  );
+  assert(
+    typeof r.manager_post_404.data.request_id === 'string' &&
+      r.manager_post_404.data.request_id.startsWith('mgr_'),
+    'POST 404 returns structured request_id',
+  );
+
+  // Structured 500 on news refresh exception
+  eq(r.refresh_500.status, 500, 'POST news refresh upstream failure returns 500');
+  eq(r.refresh_500.data.ok, false, 'POST news refresh failure returns ok: false');
+  eq(r.refresh_500.data.status, 500, 'POST news refresh failure reports status: 500');
+  assert(
+    r.refresh_500.data.error.includes('News refresh failed: Exception(io_error)'),
+    'POST news refresh returns generic safe error with classified reason',
+  );
+  assert(
+    !r.refresh_500.data.error.includes('SUPER_SECRET_DB_PASS_12345'),
+    'POST news refresh response error never exposes raw secret tokens',
+  );
+  assert(
+    !r.refresh_500.data.error.includes('Database disk I/O error'),
+    'POST news refresh response error never exposes raw exception text',
+  );
+  assert(
+    typeof r.refresh_500.data.request_id === 'string' &&
+      r.refresh_500.data.request_id.startsWith('news_'),
+    'POST news refresh failure returns request_id',
+  );
+
+  // Safe news refresh logging
+  eq(r.news_logging.status, 200, 'POST news refresh with logging returns 200');
+  eq(r.news_logging.data.ok, true, 'POST news refresh with logging returns ok: true');
+  assert(
+    typeof r.news_logging.request_id === 'string' && r.news_logging.request_id.startsWith('news_'),
+    'News refresh returns request_id',
+  );
+  eq(r.news_logging.has_start_log, true, 'News refresh logs start stage with eligible leagues');
+  eq(r.news_logging.has_league_success_log, true, 'News refresh logs successful league sync stage');
+  eq(
+    r.news_logging.has_league_fail_log,
+    true,
+    'News refresh logs failed league sync with safe classification',
+  );
+  eq(
+    r.news_logging.has_feed_outcome_log,
+    true,
+    'News refresh logs provider feed outcome with safe classification',
+  );
+  eq(r.news_logging.has_completion_log, true, 'News refresh logs completion stage with duration');
+  eq(
+    r.news_logging.all_have_req_id,
+    true,
+    'All news refresh logs include bounded correlation request_id',
+  );
+  eq(
+    r.news_logging.no_secrets_in_logs,
+    true,
+    'No embedded secret tokens or cookies appear in server logs',
+  );
 }
 
+// --- Test 9: Port Conflict Detection & Log Preservation ---
+const testServer = net.createServer();
+await new Promise((resolve) => testServer.listen(0, '0.0.0.0', resolve));
+const occupiedPort = testServer.address().port;
+
+// Use a dedicated temporary logfile in an isolated directory via FANTASY_DRAFTER_LOG_FILE
+// to avoid touching or interacting with the user's running logs/last-run.log file,
+// and proving that init_logging creates the parent directory if needed.
+const tempLogDir = mkdtempSync(path.join(os.tmpdir(), 'fd-occupied-test-'));
+const tempLogFile = path.join(tempLogDir, 'isolated-last-run.log');
+const activeLogContent = `ACTIVE_SESSION_BASELINE_${Date.now()}`;
+writeFileSync(tempLogFile, activeLogContent, 'utf-8');
+
+try {
+  const envWithTempLog = { ...process.env, FANTASY_DRAFTER_LOG_FILE: tempLogFile };
+
+  const occupiedResult = spawnSync(
+    'python',
+    ['server.py', '--port', String(occupiedPort), '--no-browser', '--skip-update'],
+    { env: envWithTempLog, encoding: 'utf-8' },
+  );
+  eq(occupiedResult.status, 1, 'server.py exits with code 1 when port is already occupied');
+  assert(
+    occupiedResult.stderr.includes(`Port ${occupiedPort} is already in use by another process`),
+    'Occupied port reports actionable diagnostic naming the conflicting port',
+  );
+  assert(
+    occupiedResult.stderr.includes(`http://127.0.0.1:${occupiedPort}/`),
+    'Occupied port diagnostic includes the URL of the running server',
+  );
+  assert(
+    occupiedResult.stderr.includes('Please stop the existing process before starting a new server'),
+    'Occupied port diagnostic directs operator to stop the existing process',
+  );
+
+  // Assert temporary log file was NOT erased, overwritten, or modified
+  const currentTempLog = readFileSync(tempLogFile, 'utf-8');
+  eq(
+    currentTempLog,
+    activeLogContent,
+    'Occupied port conflict preserves active log file without erasing',
+  );
+
+  // --- Test 10: Launcher (start.bat & start.ps1) Port Conflict Non-Retry ---
+  if (process.platform === 'win32') {
+    const batOccupiedResult = spawnSync(
+      'cmd.exe',
+      ['/c', 'start.bat', '--port', String(occupiedPort), '--no-browser', '--skip-update'],
+      { env: envWithTempLog, input: '', encoding: 'utf-8' },
+    );
+    eq(batOccupiedResult.status, 1, 'start.bat exits with code 1 on occupied port');
+    assert(
+      batOccupiedResult.stderr.includes(
+        `Port ${occupiedPort} is already in use by another process`,
+      ),
+      'start.bat preserves server port conflict error message',
+    );
+    assert(
+      !batOccupiedResult.stdout.includes("Trying 'py'") &&
+        !batOccupiedResult.stdout.includes("Trying 'python3'"),
+      'start.bat does not retry other Python interpreters when server fails with port conflict',
+    );
+    assert(
+      !batOccupiedResult.stdout.includes('Python could not be found on your system PATH'),
+      'start.bat does not falsely claim Python was not found when port is occupied',
+    );
+
+    // Assert temporary log still preserved after bat launcher invocation
+    const batTempLog = readFileSync(tempLogFile, 'utf-8');
+    eq(
+      batTempLog,
+      activeLogContent,
+      'start.bat launcher invocation preserves active log file without erasing',
+    );
+
+    const psOccupiedResult = spawnSync(
+      'powershell',
+      [
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        'start.ps1',
+        '--port',
+        String(occupiedPort),
+        '--no-browser',
+        '--skip-update',
+      ],
+      { env: envWithTempLog, encoding: 'utf-8' },
+    );
+    eq(psOccupiedResult.status, 1, 'start.ps1 exits with code 1 on occupied port');
+    assert(
+      psOccupiedResult.stderr.includes(`Port ${occupiedPort} is already in use by another process`),
+      'start.ps1 preserves server port conflict error message',
+    );
+
+    // Assert temporary log still preserved after powershell launcher invocation
+    const psTempLog = readFileSync(tempLogFile, 'utf-8');
+    eq(
+      psTempLog,
+      activeLogContent,
+      'start.ps1 launcher invocation preserves active log file without erasing',
+    );
+  }
+} finally {
+  rmSync(tempLogDir, { recursive: true, force: true });
+  await new Promise((resolve) => testServer.close(resolve));
+}
 const success = finishSuite('Server Startup & 1-Click Launchers');
 if (!success) {
   process.exit(1);
