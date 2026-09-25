@@ -874,6 +874,29 @@ revised_cbs = cbs_xml.replace("Christian McCaffrey", "Nico Collins")
 mgr.refresh_player_news(force=True, feed_fixtures={"cbs": revised_cbs, "espn": empty_feed}, db_path=revision_db)
 revision_after = [(n["player_name"], n["headline"]) for n in mgr.get_news_feed(db_path=revision_db)["news"]]
 
+# Verify refresh_player_news(sync_rosters=True) queries leagues with full settings and verification source
+sync_db = os.path.join(os.path.dirname(db), "sync_rosters_news.db")
+mgr.save_league(
+    "sleeper_sync_test",
+    "sleeper",
+    "Sleeper Sync League",
+    mgr.get_current_season(db_path=sync_db),
+    settings={"username": "commish_dan", "platformLeagueId": "111222"},
+    my_team_id="1",
+    my_team_source="platform",
+    db_path=sync_db,
+)
+sync_calls = []
+def mock_sync_single(lg, draft_state=None, db_path=None):
+    sync_calls.append(lg)
+    return {"ok": True, "league_id": lg.get("id"), "status": "synced"}
+orig_sync_single = mgr.sync_single_league
+mgr.sync_single_league = mock_sync_single
+try:
+    ref_sync = mgr.refresh_player_news(sync_rosters=True, feed_fixtures={"cbs": empty_feed, "espn": empty_feed}, db_path=sync_db)
+finally:
+    mgr.sync_single_league = orig_sync_single
+
 print(json.dumps({
     "doctype_err": doctype_err,
     "malformed_err": malformed_err,
@@ -890,6 +913,8 @@ print(json.dumps({
     "injury_impact_correct": all(it["impact"] == "injury" for it in inj_feed["news"]),
     "sleeper_feed_count": len(sleeper_feed["news"]),
     "paged_different": paged_p1["news"][0]["id"] != paged_p2["news"][0]["id"] if paged_p1["news"] and paged_p2["news"] else False,
+    "sync_rosters_called": len(sync_calls) == 1 and sync_calls[0].get("settings", {}).get("username") == "commish_dan" and sync_calls[0].get("my_team_source") == "platform",
+    "sync_rosters_status": ref_sync.get("league_statuses", {}).get("sleeper_sync_test", {}).get("ok") is True,
 }))
 `;
   const res9 = pyRunner(newsFeedScript);
@@ -912,6 +937,14 @@ print(json.dumps({
   assert(
     res9.revised_guid_reassigned,
     'Revised publisher GUID drops stale player association while retaining the new match',
+  );
+  assert(
+    res9.sync_rosters_called,
+    'refresh_player_news(sync_rosters=True) forwards saved settings and preserves verified platform team source',
+  );
+  assert(
+    res9.sync_rosters_status,
+    'refresh_player_news returns per-league sync statuses when sync_rosters=True',
   );
   eq(
     res9.ref_err_status,

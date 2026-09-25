@@ -143,129 +143,15 @@ def is_loopback_address(ip_str: str) -> bool:
         return False
 
 
-def sync_single_league(league, mgr, draft_state=None):
+def sync_single_league(league, mgr=None, draft_state=None):
     """Synchronizes a single league roster snapshot using existing platform functions,
     returning the per-league status result without throwing unhandled exceptions.
     """
-    lid = league.get("id") or ""
-    name = league.get("name") or "League"
-    platform = (league.get("platform") or "manual").lower()
-    settings = league.get("settings") or {}
-    season = str(league.get("season") or "2026")
-    remote_id = str(
-        settings.get("platformLeagueId")
-        or settings.get("remote_league_id")
-        or league.get("remote_league_id")
-        or lid
-        or ""
-    )
-    my_team_id = league.get("my_team_id")
-    my_team_source = league.get("my_team_source")
+    if mgr is not None and hasattr(mgr, "sync_single_league"):
+        return mgr.sync_single_league(league, draft_state=draft_state)
+    import scripts.in_season_manager as default_mgr
 
-    try:
-        # Handle demo leagues
-        if str(lid).startswith("league_demo_"):
-            mgr.seed_demo_data()
-            return {
-                "ok": True,
-                "league_id": lid,
-                "name": name,
-                "platform": "demo",
-                "status": "synced",
-                "teams_synced": 12,
-            }
-
-        # Handle manual leagues
-        if platform == "manual":
-            if not isinstance(draft_state, dict):
-                return {
-                    "ok": False,
-                    "league_id": lid,
-                    "name": name,
-                    "platform": platform,
-                    "status": "skipped",
-                    "error": "Manual draft state unavailable; re-sync this roster from Draft Board.",
-                }
-            result = mgr.ingest_draft_board_rosters(lid, draft_state)
-            return {
-                **result,
-                "league_id": lid,
-                "name": name,
-                "platform": platform,
-                "status": "synced" if result.get("ok") else "error",
-            }
-
-        if platform == "sleeper":
-            clean_id = mgr.extract_sleeper_league_id(remote_id)
-            if not clean_id or not clean_id.isdigit():
-                return {
-                    "ok": False,
-                    "league_id": lid,
-                    "name": name,
-                    "platform": platform,
-                    "error": "No valid numeric Sleeper League ID found",
-                }
-            username = settings.get("username")
-            if not username and my_team_id and not str(my_team_id).isdigit():
-                username = str(my_team_id)
-            res = mgr.sync_sleeper_league(
-                clean_id,
-                my_username=username,
-                target_league_id=lid,
-            )
-            if isinstance(res, dict):
-                res.setdefault("league_id", lid)
-                res.setdefault("name", name)
-                res.setdefault("platform", platform)
-                return res
-            return {"ok": True, "league_id": lid, "name": name, "platform": platform}
-
-        if platform == "espn":
-            clean_id = mgr.extract_espn_league_id(remote_id)
-            if not clean_id or not clean_id.isdigit():
-                return {
-                    "ok": False,
-                    "league_id": lid,
-                    "name": name,
-                    "platform": platform,
-                    "error": "No valid numeric ESPN League ID found",
-                }
-            swid = settings.get("espnSwid") or settings.get("swid")
-            espn_s2 = settings.get("espnS2")
-            # Only forward my_team_id when explicitly user-selected (source == 'user').
-            # Legacy or unverified saved IDs must not be passed to prevent sync_espn_league
-            # from promoting an unverified/fallback team ID to user-selected.
-            verified_team_id = my_team_id if my_team_source == "user" else None
-            res = mgr.sync_espn_league(
-                clean_id,
-                season=season,
-                swid=swid,
-                espn_s2=espn_s2,
-                my_team_id=verified_team_id,
-                target_league_id=lid,
-            )
-            if isinstance(res, dict):
-                res.setdefault("league_id", lid)
-                res.setdefault("name", name)
-                res.setdefault("platform", platform)
-                return res
-            return {"ok": True, "league_id": lid, "name": name, "platform": platform}
-
-        return {
-            "ok": False,
-            "league_id": lid,
-            "name": name,
-            "platform": platform,
-            "error": f"Unsupported platform '{platform}'",
-        }
-    except Exception as e:
-        return {
-            "ok": False,
-            "league_id": lid,
-            "name": name,
-            "platform": platform,
-            "error": str(e),
-        }
+    return default_mgr.sync_single_league(league, draft_state=draft_state)
 
 
 class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):

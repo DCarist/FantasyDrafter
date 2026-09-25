@@ -2557,23 +2557,15 @@ def refresh_player_news(
     league_statuses: dict[str, Any] = {}
     if sync_rosters:
         try:
-            l_cur = conn.execute("SELECT id, platform, name, season, settings_json FROM leagues")
-            for lg_row in l_cur.fetchall():
-                lid = lg_row["id"]
-                lplat = str(lg_row["platform"]).lower()
-                try:
-                    if lplat == "sleeper":
-                        clean_id = extract_sleeper_league_id(lid)
-                        s_res = sync_sleeper_league(clean_id, target_league_id=lid, db_path=db_path)
-                        league_statuses[lid] = {"ok": s_res.get("ok", True), "name": lg_row["name"]}
-                    elif lplat == "espn":
-                        clean_id = extract_espn_league_id(lid)
-                        e_res = sync_espn_league(
-                            clean_id, season=lg_row["season"], target_league_id=lid, db_path=db_path
-                        )
-                        league_statuses[lid] = {"ok": e_res.get("ok", True), "name": lg_row["name"]}
-                except Exception as e:
-                    league_statuses[lid] = {"ok": False, "error": str(e), "name": lg_row["name"]}
+            current_season = get_current_season(db_path=db_path)
+            all_leagues = get_leagues(db_path=db_path)
+            for lg in all_leagues:
+                lid = str(lg.get("id", ""))
+                lg_season = str(lg.get("season") or "").strip()
+                if lg_season and lg_season != current_season:
+                    continue
+                status_entry = sync_single_league(lg, db_path=db_path)
+                league_statuses[lid] = status_entry
         except Exception as e:
             logger.warning(f"Error during roster sync: {e}")
 
@@ -5303,6 +5295,139 @@ def sync_espn_league(
         "my_team_id": final_my_team_id,
         "my_team_source": my_team_source,
     }
+
+
+def sync_single_league(
+    league: dict[str, Any],
+    draft_state: dict[str, Any] | None = None,
+    db_path: str = DB_PATH,
+) -> dict[str, Any]:
+    """Synchronizes a single league roster snapshot using existing platform functions,
+    returning the per-league status result without throwing unhandled exceptions.
+    """
+    lid = str(league.get("id") or "")
+    name = str(league.get("name") or "League")
+    platform = str(league.get("platform") or "manual").lower()
+    settings = league.get("settings")
+    if not isinstance(settings, dict):
+        try:
+            settings = json.loads(str(league.get("settings_json") or "{}"))
+        except Exception:
+            settings = {}
+    season = str(league.get("season") or "2026")
+    remote_id = str(
+        settings.get("platformLeagueId")
+        or settings.get("remote_league_id")
+        or league.get("remote_league_id")
+        or lid
+        or ""
+    )
+    my_team_id = league.get("my_team_id")
+    my_team_source = league.get("my_team_source")
+
+    try:
+        # Handle demo leagues
+        if str(lid).startswith("league_demo_"):
+            seed_demo_data(db_path=db_path)
+            return {
+                "ok": True,
+                "league_id": lid,
+                "name": name,
+                "platform": "demo",
+                "status": "synced",
+                "teams_synced": 12,
+            }
+
+        # Handle manual leagues
+        if platform == "manual":
+            if not isinstance(draft_state, dict):
+                return {
+                    "ok": False,
+                    "league_id": lid,
+                    "name": name,
+                    "platform": platform,
+                    "status": "skipped",
+                    "error": "Manual draft state unavailable; re-sync this roster from Draft Board.",
+                }
+            result = ingest_draft_board_rosters(lid, draft_state, db_path=db_path)
+            return {
+                **result,
+                "league_id": lid,
+                "name": name,
+                "platform": platform,
+                "status": "synced" if result.get("ok") else "error",
+            }
+
+        if platform == "sleeper":
+            clean_id = extract_sleeper_league_id(remote_id)
+            if not clean_id or not clean_id.isdigit():
+                return {
+                    "ok": False,
+                    "league_id": lid,
+                    "name": name,
+                    "platform": platform,
+                    "error": "No valid numeric Sleeper League ID found",
+                }
+            username = settings.get("username")
+            if not username and my_team_id and not str(my_team_id).isdigit():
+                username = str(my_team_id)
+            res = sync_sleeper_league(
+                clean_id,
+                my_username=username,
+                target_league_id=lid,
+                db_path=db_path,
+            )
+            if isinstance(res, dict):
+                res.setdefault("league_id", lid)
+                res.setdefault("name", name)
+                res.setdefault("platform", platform)
+                return res
+            return {"ok": True, "league_id": lid, "name": name, "platform": platform}
+
+        if platform == "espn":
+            clean_id = extract_espn_league_id(remote_id)
+            if not clean_id or not clean_id.isdigit():
+                return {
+                    "ok": False,
+                    "league_id": lid,
+                    "name": name,
+                    "platform": platform,
+                    "error": "No valid numeric ESPN League ID found",
+                }
+            swid = settings.get("espnSwid") or settings.get("swid")
+            espn_s2 = settings.get("espnS2")
+            verified_team_id = my_team_id if my_team_source == "user" else None
+            res = sync_espn_league(
+                clean_id,
+                season=season,
+                swid=swid,
+                espn_s2=espn_s2,
+                my_team_id=verified_team_id,
+                target_league_id=lid,
+                db_path=db_path,
+            )
+            if isinstance(res, dict):
+                res.setdefault("league_id", lid)
+                res.setdefault("name", name)
+                res.setdefault("platform", platform)
+                return res
+            return {"ok": True, "league_id": lid, "name": name, "platform": platform}
+
+        return {
+            "ok": False,
+            "league_id": lid,
+            "name": name,
+            "platform": platform,
+            "error": f"Unsupported platform '{platform}'",
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "league_id": lid,
+            "name": name,
+            "platform": platform,
+            "error": str(e),
+        }
 
 
 # ==============================================================================
