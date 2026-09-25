@@ -22,6 +22,32 @@ if (typeof window !== 'undefined' && !window.global) {
       .replace(/\r/g, '\\r');
   }
 
+  function isSafeUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    const trimmed = url.trim().toLowerCase();
+    return trimmed.startsWith('http://') || trimmed.startsWith('https://');
+  }
+
+  function formatRefreshAge(timestamp) {
+    if (!timestamp) return 'Never refreshed';
+    try {
+      const diffSec = Math.floor((Date.now() - new Date(timestamp).getTime()) / 1000);
+      if (diffSec < 60) return 'Just now';
+      const diffMin = Math.floor(diffSec / 60);
+      if (diffMin < 60) return `${diffMin}m ago`;
+      const diffHours = Math.floor(diffMin / 60);
+      if (diffHours < 24) return `${diffHours}h ago`;
+      return new Date(timestamp).toLocaleDateString([], {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return 'Unknown';
+    }
+  }
+
   function getInjuryBadge(injury) {
     if (!injury?.status) return '';
     const st = String(injury.status).toUpperCase();
@@ -620,34 +646,302 @@ if (typeof window !== 'undefined' && !window.global) {
   function renderNewsView() {
     const s = global.inSeasonState;
     const news = s.news || [];
+    const meta = s.newsMeta || {};
     const filter = s.newsFilter || 'all';
+    const leagueFilter = s.newsLeagueFilter || 'all';
 
-    const filterTabsHtml = `
-      <div class="news-filter-tabs">
-        <button type="button" class="tab-btn ${filter === 'all' ? 'active' : ''}" onclick="global.setNewsFilter('all')">All News (${news.length})</button>
-        <button type="button" class="tab-btn ${filter === 'breaking' ? 'active' : ''}" onclick="global.setNewsFilter('breaking')">🚨 Breaking</button>
-        <button type="button" class="tab-btn ${filter === 'injury' ? 'active' : ''}" onclick="global.setNewsFilter('injury')">🚑 Injuries</button>
-        <button type="button" class="tab-btn ${filter === 'outlook' ? 'active' : ''}" onclick="global.setNewsFilter('outlook')">📊 Matchup Outlook</button>
+    const uniquePlayers = meta.unique_players ?? 0;
+    const totalStories = meta.total_items ?? news.length;
+    const unresolvedIdentities = meta.unresolved_identities ?? 0;
+    const includedLeagues = meta.included_leagues || [];
+    const excludedLeagues = meta.excluded_leagues || [];
+    const lastSuccess = meta.last_success || s.lastNewsSyncTimestamp;
+    const providerStatus = meta.provider_status || {};
+
+    // Status & Error Banners
+    let statusBannerHtml = '';
+    if (!s.isServerOnline) {
+      statusBannerHtml = `
+        <div class="news-banner news-offline-banner">
+          ⚠️ <b>Offline Mode:</b> Displaying cached news snapshot. Live RSS feed refresh is currently unavailable.
+        </div>
+      `;
+    } else {
+      const failedProviders = Object.entries(providerStatus).filter(
+        ([, st]) => st && (st.status === 'error' || st.error || st.last_error),
+      );
+      if (failedProviders.length > 0) {
+        const provDetails = failedProviders
+          .map(
+            ([k, st]) => `${k.toUpperCase()}: ${esc(st.last_error || st.error || 'fetch error')}`,
+          )
+          .join(', ');
+        statusBannerHtml = `
+          <div class="news-banner news-warning-banner">
+            ⚠️ <b>${failedProviders.length === Object.keys(providerStatus).length ? 'Feed Update Failed' : 'Partial Feed Notice'}:</b> Some news feeds could not be refreshed (${provDetails}). Displaying latest available stories.
+          </div>
+        `;
+      } else {
+        const isStale = global.inSeasonManager?.isNewsStale
+          ? global.inSeasonManager.isNewsStale()
+          : false;
+        if (isStale) {
+          statusBannerHtml = `
+            <div class="news-banner news-stale-banner">
+              🕒 <b>Stale Feed Notice:</b> News feed last refreshed ${formatRefreshAge(lastSuccess)}. Click "Sync Now" to update your portfolio stories.
+            </div>
+          `;
+        }
+      }
+    }
+    if (s.newsRefreshError && s.isServerOnline) {
+      statusBannerHtml += `<div class="news-banner news-warning-banner">⚠️ <b>Sync Now:</b> ${esc(s.newsRefreshError)}. Displaying latest available stories.</div>`;
+    }
+    const failedLeagues = (s.newsLeagueStatuses || []).filter((entry) => !entry.ok);
+    if (failedLeagues.length > 0) {
+      const details = failedLeagues
+        .map(
+          (entry) =>
+            `${esc(entry.name || entry.league_id || 'League')}: ${esc(entry.error || 'Roster refresh skipped')}`,
+        )
+        .join('; ');
+      statusBannerHtml += `<div class="news-banner news-warning-banner">⚠️ <b>Roster sync incomplete:</b> ${details}. Stories for previously verified rosters may be stale.</div>`;
+    }
+
+    // Excluded Leagues Panel with manual team candidate selection
+    let excludedPanelHtml = '';
+    if (excludedLeagues.length > 0) {
+      let rowsHtml = '';
+      for (const ex of excludedLeagues) {
+        const lgId = ex.league_id || ex.id;
+        const eligibleTeams = ex.eligible_teams || [];
+        let teamSelectHtml = '';
+        if (
+          eligibleTeams.length > 0 &&
+          (ex.reason === 'UNVERIFIED_TEAM_SELECTION' || ex.reason === 'TEAM_NOT_IN_SNAPSHOT')
+        ) {
+          teamSelectHtml = `
+            <div class="excluded-team-select-wrap">
+              <label for="select_team_${esc(lgId)}">Select Your Team:</label>
+              <select id="select_team_${esc(lgId)}" class="team-select-dropdown">
+                <option value="">-- Choose Your Team --</option>
+                ${eligibleTeams
+                  .map(
+                    (t) =>
+                      `<option value="${esc(t.team_id)}">${esc(t.team_name || t.owner_name || `Team ${t.team_id}`)}${t.owner_name ? ` (${esc(t.owner_name)})` : ''}</option>`,
+                  )
+                  .join('')}
+              </select>
+              <button type="button" class="act-btn confirm-team-btn" onclick="global.confirmExcludedLeagueTeam('${escJs(lgId)}')">Confirm My Team</button>
+            </div>
+          `;
+        } else {
+          teamSelectHtml = `<span class="meta">${esc(ex.reason || 'Team ownership unverified')}</span>`;
+        }
+
+        rowsHtml += `
+          <div class="excluded-league-row">
+            <div class="excluded-league-info">
+              <span class="platform-tag">${esc((ex.platform || 'league').toUpperCase())}</span>
+              <b>${esc(ex.name || lgId)}</b>
+              <span class="excluded-reason">— ${esc(ex.reason || 'Ownership unverified')}</span>
+            </div>
+            ${teamSelectHtml}
+          </div>
+        `;
+      }
+
+      excludedPanelHtml = `
+        <div class="news-excluded-panel">
+          <div class="excluded-panel-header">
+            <h4>⚠️ Excluded Leagues (${excludedLeagues.length})</h4>
+            <span class="meta">Only verified current-season rosters contribute to this feed; select your team when available.</span>
+          </div>
+          <div class="excluded-leagues-list">
+            ${rowsHtml}
+          </div>
+        </div>
+      `;
+    }
+    // Included leagues roster provenance & snapshot dates
+    let includedLeaguesHtml = '';
+    if (includedLeagues.length > 0) {
+      includedLeaguesHtml = `
+        <div class="news-included-leagues-bar">
+          <span class="included-leagues-title"><b>Included Rosters (${includedLeagues.length}):</b></span>
+          <div class="included-leagues-chips">
+            ${includedLeagues
+              .map((lg) => {
+                const snapDate = lg.snapshot_date || lg.last_refreshed || lg.updated_at;
+                const snapStr = snapDate
+                  ? ` <span class="roster-snap-time" title="Roster snapshot date: ${esc(snapDate)}">(${esc(formatRefreshAge(snapDate))})</span>`
+                  : '';
+                return `<span class="news-included-league-chip">${esc(lg.name || lg.id)}${snapStr}</span>`;
+              })
+              .join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    // Top Portfolio Stats
+    const summaryStatsHtml = `
+      <div class="news-portfolio-stats">
+        <div class="stat-card">
+          <div class="stat-num">${uniquePlayers}</div>
+          <div class="stat-label">👥 Portfolio Players Monitored</div>
+          <div class="stat-sub">${includedLeagues.length} of ${includedLeagues.length + excludedLeagues.length} leagues included</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-num">${totalStories}</div>
+          <div class="stat-label">📰 Feed Articles Available</div>
+          <div class="stat-sub">Free public NFL RSS feeds</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-num">${unresolvedIdentities > 0 ? `⚠️ ${unresolvedIdentities}` : '0'}</div>
+          <div class="stat-label">Ambiguous Identities</div>
+          <div class="stat-sub">${unresolvedIdentities > 0 ? 'Cross-platform name collision' : 'All identities resolved'}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-num" style="font-size:14px; font-weight:600; padding-top:4px">${formatRefreshAge(lastSuccess)}</div>
+          <div class="stat-label">Feed Refresh Status</div>
+          <div class="stat-sub">${s.isServerOnline ? 'Server connected' : 'Offline cache'}</div>
+        </div>
       </div>
     `;
 
-    let newsCardsHtml = '';
-    for (const item of news) {
-      const impact = (item.impact || 'info').toLowerCase();
-      let badgeCls = 'impact-info';
-      if (impact === 'breaking') badgeCls = 'impact-breaking';
-      else if (impact === 'injury') badgeCls = 'impact-injury';
+    // Impact filter tabs
+    const impactFilters = [
+      { key: 'all', label: `All News (${totalStories})` },
+      { key: 'breaking', label: '🚨 Breaking' },
+      { key: 'injury', label: '🚑 Injuries' },
+      { key: 'outlook', label: '📊 Matchup Outlook' },
+    ];
+    let filterTabsHtml = '<div class="news-filter-tabs">';
+    for (const f of impactFilters) {
+      const isAct = filter === f.key;
+      filterTabsHtml += `<button type="button" class="tab-btn ${isAct ? 'active' : ''}" onclick="global.setNewsImpactFilter('${f.key}')">${f.label}</button>`;
+    }
+    filterTabsHtml += '</div>';
 
-      newsCardsHtml += `
-        <div class="news-card">
-          <div class="news-card-header">
-            <span class="news-player-tag" onclick="global.openPlayerModal('${escJs(item.player_name)}')">🏈 ${esc(item.player_name)}</span>
-            <span class="impact-badge ${badgeCls}">${esc(impact.toUpperCase())}</span>
-            <span class="news-time">${esc(new Date(item.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))}</span>
+    // League filter dropdown
+    let leagueOptionsHtml = `<option value="all"${leagueFilter === 'all' ? ' selected' : ''}>🌐 All Monitored Leagues</option>`;
+    const activeLeagues = includedLeagues.length > 0 ? includedLeagues : s.leagues || [];
+    for (const lg of activeLeagues) {
+      const isSel = leagueFilter === lg.id;
+      leagueOptionsHtml += `<option value="${esc(lg.id)}"${isSel ? ' selected' : ''}>${esc(lg.name || lg.id)}</option>`;
+    }
+    const leagueFilterHtml = `
+      <div class="news-league-filter-wrap">
+        <label for="news_league_filter">League:</label>
+        <select id="news_league_filter" class="news-league-select" onchange="global.setNewsLeagueFilter(this.value)">
+          ${leagueOptionsHtml}
+        </select>
+      </div>
+    `;
+
+    // AI summary toggle
+    const aiToggleHtml = `
+      <div class="news-ai-toggle-wrap">
+        <label class="ai-toggle-label" title="Generate pros/cons using localhost Ollama model (qwen3:1.7b). Default off. Never transmits data externally.">
+          <input type="checkbox" id="news_ai_toggle" ${s.newsAiEnabled ? 'checked' : ''} onchange="global.onToggleNewsAi(this.checked)">
+          <span>🤖 Localhost AI Summaries (qwen3:1.7b)</span>
+        </label>
+        <span class="ai-toggle-sub">Default-off · Localhost only</span>
+      </div>
+    `;
+
+    // News Cards
+    let newsCardsHtml = '';
+    if (news.length > 0) {
+      for (const item of news) {
+        const impact = (item.impact || 'info').toLowerCase();
+        let badgeCls = 'impact-info';
+        if (impact === 'breaking') badgeCls = 'impact-breaking';
+        else if (impact === 'injury') badgeCls = 'impact-injury';
+        else if (impact === 'outlook') badgeCls = 'impact-outlook';
+
+        // Relevant league chips
+        let leaguesHtml = '';
+        if (Array.isArray(item.leagues) && item.leagues.length > 0) {
+          leaguesHtml = '<div class="news-league-chips">';
+          for (const l of item.leagues) {
+            const slotInfo = l.slot ? ` [${esc(l.slot)}]` : '';
+            leaguesHtml += `<span class="news-league-chip" title="Rostered in ${esc(l.name)}">${esc(l.name)}${slotInfo}</span>`;
+          }
+          leaguesHtml += '</div>';
+        }
+
+        // Safe publisher link
+        let sourceHtml = '';
+        const sourceName = item.source || 'Publisher';
+        if (isSafeUrl(item.source_url)) {
+          sourceHtml = `<div class="news-source">Source: <a href="${esc(item.source_url)}" target="_blank" rel="noopener noreferrer" class="news-source-link"><b>${esc(sourceName)}</b> ↗</a></div>`;
+        } else {
+          sourceHtml = `<div class="news-source">Source: <b>${esc(sourceName)}</b></div>`;
+        }
+
+        let timeStr = 'Recent';
+        if (item.timestamp) {
+          try {
+            timeStr = new Date(item.timestamp).toLocaleString([], {
+              month: 'short',
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+            });
+          } catch {}
+        }
+
+        let originBadgeHtml = '';
+        const origin = item.origin || (item.is_demo ? 'demo' : 'feed');
+        if (origin === 'demo') {
+          originBadgeHtml =
+            '<span class="news-origin-badge demo-badge" title="Synthetic sample news from seeded demo data">🧪 Demo</span>';
+        } else if (origin === 'legacy') {
+          originBadgeHtml =
+            '<span class="news-origin-badge legacy-badge" title="Unverified legacy news entry">⚠️ Legacy</span>';
+        }
+
+        newsCardsHtml += `
+          <div class="news-card">
+            <div class="news-card-header">
+              <span class="news-player-tag" onclick="global.openPlayerModal('${escJs(item.player_name)}')">🏈 ${esc(item.player_name)}</span>
+              <span class="impact-badge ${badgeCls}">${esc(impact.toUpperCase())}</span>
+              ${originBadgeHtml}
+              <span class="news-time">${esc(timeStr)}</span>
+            </div>
+            ${leaguesHtml}
+            <h4 class="news-headline">${esc(item.headline)}</h4>
+            <p class="news-body">${esc(item.body || '')}</p>
+            ${sourceHtml}
           </div>
-          <h4 class="news-headline">${esc(item.headline)}</h4>
-          <p class="news-body">${esc(item.body)}</p>
-          <div class="news-source">Source: <b>${esc(item.source || 'Rotowire')}</b></div>
+        `;
+      }
+    }
+
+    // Empty state
+    const emptyStateHtml = `
+      <div class="empty-state-panel news-empty-state">
+        <p class="empty-title"><b>No matched headlines in available public feeds.</b></p>
+        <p class="empty-desc">Coverage is best-effort from free public RSS feeds for players on your monitored rosters. An empty feed means no matched recent headline was found in public feeds, not that nothing occurred.</p>
+        <div class="empty-links" style="margin-top:10px">
+          <a target="_blank" rel="noopener noreferrer" href="https://news.google.com/search?q=NFL%20fantasy%20news" class="news-external-search-link">🔎 Search Google News for NFL Updates ↗</a>
+        </div>
+      </div>
+    `;
+
+    // Pagination
+    const pageSize = s.newsPageSize || 20;
+    const currentPage = s.newsPage || 0;
+    const totalPages = Math.max(1, Math.ceil(totalStories / pageSize));
+    let paginationHtml = '';
+    if (totalStories > 0) {
+      paginationHtml = `
+        <div class="news-pagination">
+          <button type="button" class="page-btn" ${currentPage <= 0 ? 'disabled' : ''} onclick="global.onNewsPageChange(${currentPage - 1})">◀ Previous</button>
+          <span class="page-indicator">Page ${currentPage + 1} of ${totalPages} (${totalStories} total stories)</span>
+          <button type="button" class="page-btn" ${currentPage >= totalPages - 1 ? 'disabled' : ''} onclick="global.onNewsPageChange(${currentPage + 1})">Next ▶</button>
         </div>
       `;
     }
@@ -657,11 +951,22 @@ if (typeof window !== 'undefined' && !window.global) {
       <div class="news-container">
         <div class="news-header-bar">
           <h2>📰 Player News Aggregator</h2>
+        </div>
+        ${statusBannerHtml}
+        ${summaryStatsHtml}
+        ${excludedPanelHtml}
+        ${includedLeaguesHtml}
+        <div class="news-controls-row">
           ${filterTabsHtml}
+          <div class="news-controls-right">
+            ${leagueFilterHtml}
+            ${aiToggleHtml}
+          </div>
         </div>
         <div class="news-feed-list">
-          ${newsCardsHtml || '<div class="empty-state-panel">No news updates matching this filter. Click "Sync Now" to refresh.</div>'}
+          ${newsCardsHtml || emptyStateHtml}
         </div>
+        ${paginationHtml}
       </div>
     `;
   }
@@ -1055,7 +1360,10 @@ if (typeof window !== 'undefined' && !window.global) {
   // Event handlers
   global.refreshActiveManagerView = async () => {
     const v = global.inSeasonState.currentView;
-    const syncBtn = document.querySelector('.manager-sub-header .act.primary');
+    const syncBtn =
+      typeof document !== 'undefined' && typeof document.querySelector === 'function'
+        ? document.querySelector('.manager-sub-header .act.primary')
+        : null;
     const origText = syncBtn ? syncBtn.textContent : '';
     if (syncBtn) {
       syncBtn.disabled = true;
@@ -1063,21 +1371,24 @@ if (typeof window !== 'undefined' && !window.global) {
     }
 
     try {
-      if (global.inSeasonState.activeLeagueId) {
-        const syncRes = await global.inSeasonManager.syncLeague(
-          global.inSeasonState.activeLeagueId,
-        );
-        if (syncRes && !syncRes.ok && syncRes.error) {
-          console.warn('[InSeasonManager] Active league sync warning:', syncRes.error);
+      if (v === 'news') {
+        // News Sync Now calls one POST refresh with sync_rosters=true
+        await global.inSeasonManager.refreshNews(true);
+      } else {
+        if (global.inSeasonState.activeLeagueId) {
+          const syncRes = await global.inSeasonManager.syncLeague(
+            global.inSeasonState.activeLeagueId,
+          );
+          if (syncRes && !syncRes.ok && syncRes.error) {
+            console.warn('[InSeasonManager] Active league sync warning:', syncRes.error);
+          }
         }
-      }
 
-      if (v === 'team') await global.inSeasonManager.fetchTeamView();
-      else if (v === 'leagues') await global.inSeasonManager.fetchLeagues();
-      else if (v === 'news')
-        await global.inSeasonManager.fetchNews(global.inSeasonState.newsFilter);
-      else if (v === 'waivers') await global.inSeasonManager.fetchWaivers();
-      else if (v === 'rankings') await global.inSeasonManager.fetchPowerRankings();
+        if (v === 'team') await global.inSeasonManager.fetchTeamView();
+        else if (v === 'leagues') await global.inSeasonManager.fetchLeagues();
+        else if (v === 'waivers') await global.inSeasonManager.fetchWaivers();
+        else if (v === 'rankings') await global.inSeasonManager.fetchPowerRankings();
+      }
     } finally {
       if (syncBtn) {
         syncBtn.disabled = false;
@@ -1112,10 +1423,58 @@ if (typeof window !== 'undefined' && !window.global) {
     }
   };
 
-  global.setNewsFilter = async (filter) => {
-    global.inSeasonState.newsFilter = filter;
-    await global.inSeasonManager.fetchNews(filter);
+  global.setNewsImpactFilter = async (filterKey) => {
+    global.inSeasonState.newsFilter = filterKey;
+    global.inSeasonState.newsPage = 0;
+    await global.inSeasonManager.fetchNews({ impact: filterKey, offset: 0 });
     renderManagerView();
+  };
+
+  // Legacy alias
+  global.setNewsFilter = global.setNewsImpactFilter;
+
+  global.setNewsLeagueFilter = async (leagueId) => {
+    global.inSeasonState.newsLeagueFilter = leagueId;
+    global.inSeasonState.newsPage = 0;
+    await global.inSeasonManager.fetchNews({ leagueId, offset: 0 });
+    renderManagerView();
+  };
+
+  global.onNewsPageChange = async (newPage) => {
+    if (newPage < 0) return;
+    const s = global.inSeasonState;
+    const pageSize = s.newsPageSize || 20;
+    const totalStories = s.newsMeta?.total_items ?? (s.news || []).length;
+    const totalPages = Math.max(1, Math.ceil(totalStories / pageSize));
+    if (newPage >= totalPages) return;
+
+    s.newsPage = newPage;
+    await global.inSeasonManager.fetchNews({ page: newPage, offset: newPage * pageSize });
+    renderManagerView();
+  };
+
+  global.onToggleNewsAi = async (checked) => {
+    await global.inSeasonManager.toggleNewsAi(checked);
+    renderManagerView();
+  };
+
+  global.confirmExcludedLeagueTeam = async (leagueId) => {
+    const sel = document.getElementById(`select_team_${leagueId}`);
+    if (!sel?.value) {
+      if (typeof alert === 'function') {
+        alert('Please select your team from the dropdown first.');
+      }
+      return;
+    }
+    const teamId = sel.value;
+    const res = await global.inSeasonManager.setLeagueTeam(leagueId, teamId);
+    if (res?.ok) {
+      renderManagerView();
+    } else {
+      if (typeof alert === 'function') {
+        alert(`Failed to set team: ${res?.error || 'Unknown error'}`);
+      }
+    }
   };
 
   // ============================================================================
@@ -1612,6 +1971,7 @@ if (typeof window !== 'undefined' && !window.global) {
     }
 
     return `
+      ${port.identity_ambiguous ? '<div class="news-banner news-warning-banner">Multiple owned players share this name. Roster and waiver status is withheld until the identity is resolved.</div>' : ''}
       <div class="dossier-card">
         <div class="card-header"><span class="card-title">🏆 Rostered on My Teams (${rostered.length})</span></div>
         ${rosteredHtml}
@@ -1632,37 +1992,196 @@ if (typeof window !== 'undefined' && !window.global) {
   function renderDossierNewsTab(d) {
     const news = d.news || [];
     const links = d.links || {};
+    const s = global.inSeasonState;
 
+    // Portfolio ownership indicator
+    const isOwned = Array.isArray(d.portfolio?.rostered) && d.portfolio.rostered.length > 0;
+    let ownershipHtml = '';
+    if (isOwned) {
+      ownershipHtml = `
+        <div class="dossier-ownership-banner owned">
+          <span class="ownership-title">🛡️ Rostered in Your Portfolio:</span>
+          <div class="dossier-league-chips">
+            ${d.portfolio.rostered
+              .map(
+                (r) =>
+                  `<span class="dossier-chip owned">${esc(r.league_name)} [${esc(r.slot || 'Roster')}]</span>`,
+              )
+              .join('')}
+          </div>
+        </div>
+      `;
+    } else {
+      ownershipHtml = `
+        <div class="dossier-ownership-banner unowned">
+          <span class="dossier-chip unowned">Free Agent / Unowned in Monitored Leagues</span>
+          <span class="meta" style="margin-left:8px">This player is not on your current active roster in any connected league.</span>
+        </div>
+      `;
+    }
+
+    // Optional Localhost AI Summary
+    let aiSummarySectionHtml = '';
+    if (s.newsAiEnabled) {
+      if (d.ai_summary) {
+        const sum = d.ai_summary;
+        const modelName = sum.model || s.newsAiModel || 'qwen3:1.7b';
+        if (sum.status === 'unavailable' || sum.status === 'error' || sum.error) {
+          aiSummarySectionHtml = `
+            <div class="dossier-card ai-summary-card">
+              <div class="card-header"><span class="card-title">🤖 Local AI Intelligence (${esc(modelName)})</span></div>
+              <div class="ai-status-note warn">⚠️ Local AI summary unavailable (${esc(sum.error || 'local model offline or timed out')}). Raw matched feed reports are shown below.</div>
+            </div>
+          `;
+        } else if (
+          sum.status === 'insufficient' ||
+          sum.status === 'no_news' ||
+          (!sum.pros?.length && !sum.cons?.length)
+        ) {
+          aiSummarySectionHtml = `
+            <div class="dossier-card ai-summary-card">
+              <div class="card-header"><span class="card-title">🤖 Local AI Intelligence (${esc(modelName)})</span></div>
+              <div class="ai-status-note info">ℹ️ Insufficient feed evidence in available public excerpts to derive positive/negative fantasy outlook points.</div>
+            </div>
+          `;
+        } else {
+          const prosHtml = (sum.pros || [])
+            .map((p) => {
+              const citeBadges = (p.article_ids || [])
+                .map(
+                  (id) =>
+                    `<a href="#dossier-story-${esc(id)}" class="ai-citation-badge" title="Jump to feed story #${esc(id)}">[Story #${esc(id)}]</a>`,
+                )
+                .join(' ');
+              return `<li class="ai-point pro-point"><span class="point-bullet">+</span> <span class="point-text">${esc(p.text)}</span> ${citeBadges}</li>`;
+            })
+            .join('');
+
+          const consHtml = (sum.cons || [])
+            .map((c) => {
+              const citeBadges = (c.article_ids || [])
+                .map(
+                  (id) =>
+                    `<a href="#dossier-story-${esc(id)}" class="ai-citation-badge" title="Jump to feed story #${esc(id)}">[Story #${esc(id)}]</a>`,
+                )
+                .join(' ');
+              return `<li class="ai-point con-point"><span class="point-bullet">-</span> <span class="point-text">${esc(c.text)}</span> ${citeBadges}</li>`;
+            })
+            .join('');
+
+          aiSummarySectionHtml = `
+            <div class="dossier-card ai-summary-card">
+              <div class="card-header">
+                <span class="card-title">🤖 Local AI Intelligence (${esc(modelName)})</span>
+                <span class="ai-badge-local">Localhost Only</span>
+              </div>
+              <p class="meta" style="margin:4px 0 10px 0; font-size:11px">Generated from public RSS excerpts only. Every point cites underlying feed stories.</p>
+              <div class="ai-pros-cons-grid">
+                <div class="ai-col pros-col">
+                  <h5 class="ai-col-title">🟢 Positives & Opportunities</h5>
+                  <ul class="ai-points-list">${prosHtml || '<li class="meta">No clear positives noted in recent excerpts.</li>'}</ul>
+                </div>
+                <div class="ai-col cons-col">
+                  <h5 class="ai-col-title">🔴 Concerns & Risks</h5>
+                  <ul class="ai-points-list">${consHtml || '<li class="meta">No clear concerns noted in recent excerpts.</li>'}</ul>
+                </div>
+              </div>
+            </div>
+          `;
+        }
+      } else if (d.ai_summary_loading) {
+        aiSummarySectionHtml = `
+          <div class="dossier-card ai-summary-card">
+            <div class="card-header"><span class="card-title">🤖 Local AI Intelligence</span></div>
+            <div class="ai-loading-indicator">
+              <div class="dossier-spinner" style="width:20px; height:20px; border-width:2px; margin-bottom:6px"></div>
+              <span>Analyzing recent feed excerpts with localhost model (qwen3:1.7b)...</span>
+            </div>
+          </div>
+        `;
+      }
+    } else {
+      aiSummarySectionHtml = `
+        <div class="dossier-card ai-optin-hint-card">
+          <div class="ai-optin-content">
+            <span class="hint-icon">🤖</span>
+            <div class="hint-text">
+              <b>Localhost AI Summaries are Off:</b> You can opt-in on the News tab to generate cited pros/cons using a localhost Ollama model (qwen3:1.7b).
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // Verified News Reports
     let newsHtml = '';
     if (news.length > 0) {
       for (const n of news) {
+        let sourceLink = `<b>${esc(n.source || 'Publisher')}</b>`;
+        if (isSafeUrl(n.source_url)) {
+          sourceLink = `<a href="${esc(n.source_url)}" target="_blank" rel="noopener noreferrer" class="news-source-link"><b>${esc(n.source || 'Publisher')}</b> ↗</a>`;
+        }
+        let timeStr = 'Recent';
+        if (n.timestamp) {
+          try {
+            timeStr = new Date(n.timestamp).toLocaleDateString([], {
+              month: 'short',
+              day: 'numeric',
+              year: 'numeric',
+            });
+          } catch {}
+        }
+
+        let storyLeaguesHtml = '';
+        if (Array.isArray(n.leagues) && n.leagues.length > 0) {
+          storyLeaguesHtml = '<div class="dossier-story-leagues" style="margin-top:4px">';
+          for (const lg of n.leagues) {
+            storyLeaguesHtml += `<span class="news-league-chip">${esc(lg.name)}${lg.slot ? ` [${esc(lg.slot)}]` : ''}</span>`;
+          }
+          storyLeaguesHtml += '</div>';
+        }
+
+        let originBadgeHtml = '';
+        const origin = n.origin || (n.is_demo ? 'demo' : 'feed');
+        if (origin === 'demo') {
+          originBadgeHtml =
+            ' <span class="news-origin-badge demo-badge" title="Synthetic sample news from seeded demo data">🧪 Demo News</span>';
+        } else if (origin === 'legacy') {
+          originBadgeHtml =
+            ' <span class="news-origin-badge legacy-badge" title="Unverified legacy news entry">⚠️ Legacy / Unverified</span>';
+        }
+
         newsHtml += `
-          <div class="player-news-item">
-            <div class="news-item-time">${esc(new Date(n.timestamp).toLocaleDateString())} · <b>${esc(n.source)}</b></div>
+          <div class="player-news-item" id="dossier-story-${esc(n.id || '')}">
+            <div class="news-item-time">${n.id ? `<span class="story-id-tag">[Story #${esc(n.id)}]</span> · ` : ''}${esc(timeStr)} · Source: ${sourceLink}${originBadgeHtml}</div>
             <div class="news-item-headline"><b>${esc(n.headline)}</b></div>
-            <div class="news-item-body">${esc(n.body)}</div>
+            <div class="news-item-body">${esc(n.body || '')}</div>
+            ${storyLeaguesHtml}
           </div>
         `;
       }
     } else {
       newsHtml =
-        '<p class="meta" style="padding:12px 0">No recent news reports filed for this player in the local database.</p>';
+        '<p class="meta" style="padding:12px 0">No recent feed headlines matched for this player in available public RSS feeds. Coverage is best-effort from free public NFL RSS feeds.</p>';
     }
 
     return `
+      ${ownershipHtml}
+      ${aiSummarySectionHtml}
+
       <div class="dossier-card">
         <div class="card-header"><span class="card-title">🔗 External Profiles & Research Links</span></div>
         <div class="links" style="margin-top:8px; display:flex; gap:10px; flex-wrap:wrap">
-          <a target="_blank" href="${esc(links.espn)}">🏈 ESPN Player Profile</a>
-          <a target="_blank" href="${esc(links.sleeper)}">⚡ Sleeper Profile</a>
-          <a target="_blank" href="${esc(links.fantasypros)}">📊 FantasyPros Profile</a>
-          <a target="_blank" href="${esc(links.pfr)}">📖 Pro-Football-Reference</a>
-          <a target="_blank" href="${esc(links.news)}">🔎 Google News Search</a>
+          ${links.espn ? `<a target="_blank" rel="noopener noreferrer" href="${esc(links.espn)}">🏈 ESPN Player Profile</a>` : ''}
+          ${links.sleeper ? `<a target="_blank" rel="noopener noreferrer" href="${esc(links.sleeper)}">⚡ Sleeper Profile</a>` : ''}
+          ${links.fantasypros ? `<a target="_blank" rel="noopener noreferrer" href="${esc(links.fantasypros)}">📊 FantasyPros Profile</a>` : ''}
+          ${links.pfr ? `<a target="_blank" rel="noopener noreferrer" href="${esc(links.pfr)}">📖 Pro-Football-Reference</a>` : ''}
+          ${links.news ? `<a target="_blank" rel="noopener noreferrer" href="${esc(links.news)}">🔎 Google News Search</a>` : ''}
         </div>
       </div>
 
       <div class="dossier-card" style="margin-top:14px">
-        <div class="card-header"><span class="card-title">📰 Verified News Reports (${news.length})</span></div>
+        <div class="card-header"><span class="card-title">📰 Matched RSS News Reports (${news.length})</span></div>
         <div style="max-height:50vh; overflow-y:auto; padding:10px 0">
           ${newsHtml}
         </div>
@@ -1802,6 +2321,7 @@ if (typeof window !== 'undefined' && !window.global) {
   }
 
   global.openPlayerModal = async (playerName, initialTab = 'overview') => {
+    if (typeof global._bumpAiSummaryEpoch === 'function') global._bumpAiSummaryEpoch();
     const modal = document.getElementById('playerModalbox');
     const overlay = document.getElementById('playerOverlay');
     if (!modal || !overlay) return;
@@ -1837,6 +2357,9 @@ if (typeof window !== 'undefined' && !window.global) {
     global.inSeasonState.activePlayerDetails = details;
     global.inSeasonState.activePlayerModalTab = initialTab || 'overview';
     renderPlayerDossierModal();
+    if ((initialTab || 'overview') === 'news' && global.inSeasonState.newsAiEnabled) {
+      global.loadPlayerNewsSummary(playerName);
+    }
   };
 
   global.closePlayerModal = () => {
@@ -1850,6 +2373,76 @@ if (typeof window !== 'undefined' && !window.global) {
   global.setPlayerModalTab = (tabKey) => {
     global.inSeasonState.activePlayerModalTab = tabKey;
     renderPlayerDossierModal();
+    if (tabKey === 'news' && global.inSeasonState.newsAiEnabled) {
+      const p = global.inSeasonState.activePlayerDetails?.player;
+      if (p?.name) {
+        global.loadPlayerNewsSummary(p.name);
+      }
+    }
+  };
+
+  let aiSummaryRequestId = 0;
+  global._bumpAiSummaryEpoch = () => {
+    aiSummaryRequestId++;
+  };
+
+  global.loadPlayerNewsSummary = async (playerName) => {
+    const s = global.inSeasonState;
+    if (!s.newsAiEnabled) return;
+    const d = s.activePlayerDetails;
+    if (!d?.player || normalizePlayerName(d.player.name) !== normalizePlayerName(playerName))
+      return;
+    if (d.ai_summary || d.ai_summary_loading) return;
+
+    aiSummaryRequestId++;
+    const currentRequestId = aiSummaryRequestId;
+    const targetDetails = d;
+
+    d.ai_summary_loading = true;
+    renderPlayerDossierModal();
+
+    try {
+      const summary = await global.inSeasonManager.fetchPlayerNewsSummary(playerName);
+      // Guard against race conditions:
+      // 1. User opted out while request was in-flight (!s.newsAiEnabled)
+      // 2. A newer request was started or epoch bumped (currentRequestId !== aiSummaryRequestId)
+      // 3. Active player details object changed (s.activePlayerDetails !== targetDetails)
+      // 4. Target details player name mismatch
+      if (
+        !s.newsAiEnabled ||
+        currentRequestId !== aiSummaryRequestId ||
+        s.activePlayerDetails !== targetDetails ||
+        !targetDetails?.player ||
+        normalizePlayerName(targetDetails.player.name) !== normalizePlayerName(playerName)
+      ) {
+        delete targetDetails.ai_summary;
+        targetDetails.ai_summary_loading = false;
+        return;
+      }
+
+      targetDetails.ai_summary = summary || { status: 'unavailable', error: 'No summary returned' };
+      targetDetails.ai_summary_loading = false;
+      if (s.activePlayerModalTab === 'news') {
+        renderPlayerDossierModal();
+      }
+    } catch (err) {
+      if (
+        !s.newsAiEnabled ||
+        currentRequestId !== aiSummaryRequestId ||
+        s.activePlayerDetails !== targetDetails ||
+        !targetDetails?.player ||
+        normalizePlayerName(targetDetails.player.name) !== normalizePlayerName(playerName)
+      ) {
+        delete targetDetails.ai_summary;
+        targetDetails.ai_summary_loading = false;
+        return;
+      }
+      targetDetails.ai_summary = { status: 'unavailable', error: err.message };
+      targetDetails.ai_summary_loading = false;
+      if (s.activePlayerModalTab === 'news') {
+        renderPlayerDossierModal();
+      }
+    }
   };
 
   global.toggleDossierWatchlist = async (playerName) => {
@@ -2343,4 +2936,7 @@ if (typeof window !== 'undefined' && !window.global) {
 
   global.renderManagerView = renderManagerView;
   global.renderLeaguesView = renderLeaguesView;
+  global.renderNewsView = renderNewsView;
+  global.renderPlayerDossierModal = renderPlayerDossierModal;
+  global.renderDossierNewsTab = renderDossierNewsTab;
 })(typeof window !== 'undefined' ? window : globalThis);

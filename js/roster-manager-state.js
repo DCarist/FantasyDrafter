@@ -12,7 +12,25 @@ if (typeof window !== 'undefined' && !window.global) {
     leagues: [],
     rosterData: null,
     news: [],
+    newsMeta: {
+      unique_players: 0,
+      unresolved_identities: 0,
+      included_leagues: [],
+      excluded_leagues: [],
+      total_items: 0,
+      last_success: null,
+      provider_status: {},
+    },
     newsFilter: 'all', // 'all' | 'breaking' | 'injury' | 'outlook'
+    newsLeagueFilter: 'all', // 'all' | leagueId
+    newsPage: 0,
+    newsPageSize: 20,
+    newsAiEnabled: false,
+    newsAiModel: 'qwen3:1.7b',
+    lastNewsSyncTimestamp: null,
+    newsRefreshError: null,
+    newsLeagueStatuses: [],
+    isNewsRefreshing: false,
     waivers: [],
     waiverFilters: {
       leagueId: 'all',
@@ -43,6 +61,16 @@ if (typeof window !== 'undefined' && !window.global) {
             inSeasonState.leagues = Array.isArray(cached.leagues) ? cached.leagues : [];
             inSeasonState.rosterData = cached.rosterData || null;
             inSeasonState.news = Array.isArray(cached.news) ? cached.news : [];
+            if (cached.newsMeta && typeof cached.newsMeta === 'object') {
+              inSeasonState.newsMeta = cached.newsMeta;
+            }
+            inSeasonState.newsFilter = cached.newsFilter || 'all';
+            inSeasonState.newsLeagueFilter = cached.newsLeagueFilter || 'all';
+            inSeasonState.lastNewsSyncTimestamp = cached.lastNewsSyncTimestamp || null;
+            inSeasonState.newsRefreshError = cached.newsRefreshError || null;
+            inSeasonState.newsLeagueStatuses = Array.isArray(cached.newsLeagueStatuses)
+              ? cached.newsLeagueStatuses
+              : [];
             inSeasonState.waivers = Array.isArray(cached.waivers) ? cached.waivers : [];
             inSeasonState.waiverFilters = {
               leagueId: cached.waiverFilters?.leagueId || 'all',
@@ -58,6 +86,8 @@ if (typeof window !== 'undefined' && !window.global) {
             inSeasonState.lastSyncTimestamp = cached.lastSyncTimestamp || null;
           }
         }
+        const aiPref = localStorage.getItem('fantasy_drafter_ai_news_enabled');
+        inSeasonState.newsAiEnabled = aiPref === 'true';
       }
     } catch (_e) {
       /* fallback on error */
@@ -72,6 +102,12 @@ if (typeof window !== 'undefined' && !window.global) {
           leagues: inSeasonState.leagues,
           rosterData: inSeasonState.rosterData,
           news: inSeasonState.news,
+          newsMeta: inSeasonState.newsMeta,
+          newsFilter: inSeasonState.newsFilter,
+          newsLeagueFilter: inSeasonState.newsLeagueFilter,
+          lastNewsSyncTimestamp: inSeasonState.lastNewsSyncTimestamp,
+          newsRefreshError: inSeasonState.newsRefreshError,
+          newsLeagueStatuses: inSeasonState.newsLeagueStatuses,
           waivers: inSeasonState.waivers,
           waiverFilters: inSeasonState.waiverFilters,
           watchlist: inSeasonState.watchlist,
@@ -93,16 +129,37 @@ if (typeof window !== 'undefined' && !window.global) {
     if (body && method !== 'GET') {
       opts.body = JSON.stringify(body);
     }
+    let res;
     try {
-      const res = await fetch(endpoint, opts);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      inSeasonState.isServerOnline = true;
-      updateServerStatusBadge(true);
-      return await res.json();
+      res = await fetch(endpoint, opts);
     } catch (err) {
+      // Network/transport failure: server is unreachable
       inSeasonState.isServerOnline = false;
       updateServerStatusBadge(false);
-      console.warn(`[InSeasonManager] API request failed (${endpoint}):`, err);
+      console.warn(`[InSeasonManager] Network request failed (${endpoint}):`, err);
+      return null;
+    }
+
+    // Server responded: server is online
+    inSeasonState.isServerOnline = true;
+    updateServerStatusBadge(true);
+
+    try {
+      const data = await res.json();
+      if (!res.ok) {
+        return (
+          data || {
+            ok: false,
+            status: res.status,
+            error: `HTTP ${res.status}`,
+          }
+        );
+      }
+      return data;
+    } catch (_jsonErr) {
+      if (!res.ok) {
+        return { ok: false, status: res.status, error: `HTTP ${res.status}` };
+      }
       return null;
     }
   }
@@ -176,19 +233,240 @@ if (typeof window !== 'undefined' && !window.global) {
     return inSeasonState.rosterData;
   }
 
-  async function fetchNews(impact = null, limit = 50) {
-    inSeasonState.loading = true;
-    let url = `/api/manager/news?limit=${limit}`;
-    if (impact && impact !== 'all') {
-      url += `&impact=${encodeURIComponent(impact)}`;
+  async function fetchNews(impactOrOpts = null, limit = null, offset = null, leagueId = null) {
+    let impact = inSeasonState.newsFilter || 'all';
+    let lim = inSeasonState.newsPageSize || 20;
+    let off = (inSeasonState.newsPage || 0) * lim;
+    let lId = inSeasonState.newsLeagueFilter || 'all';
+
+    if (impactOrOpts && typeof impactOrOpts === 'object') {
+      if (impactOrOpts.impact !== undefined && impactOrOpts.impact !== null)
+        impact = impactOrOpts.impact;
+      if (impactOrOpts.limit !== undefined && impactOrOpts.limit !== null) lim = impactOrOpts.limit;
+      if (impactOrOpts.offset !== undefined && impactOrOpts.offset !== null)
+        off = impactOrOpts.offset;
+      if (impactOrOpts.leagueId !== undefined && impactOrOpts.leagueId !== null)
+        lId = impactOrOpts.leagueId;
+      if (impactOrOpts.page !== undefined && impactOrOpts.page !== null) {
+        inSeasonState.newsPage = impactOrOpts.page;
+        off = impactOrOpts.page * lim;
+      }
+    } else {
+      if (impactOrOpts !== null && impactOrOpts !== undefined) impact = impactOrOpts;
+      if (limit !== undefined && limit !== null) lim = limit;
+      if (offset !== undefined && offset !== null) off = offset;
+      if (leagueId !== undefined && leagueId !== null) lId = leagueId;
     }
-    const res = await apiRequest(url);
+
+    inSeasonState.newsFilter = impact;
+    inSeasonState.newsLeagueFilter = lId;
+    inSeasonState.newsPageSize = lim;
+    if (lim > 0) inSeasonState.newsPage = Math.floor(off / lim);
+
+    inSeasonState.loading = true;
+    const qParts = [`limit=${encodeURIComponent(lim)}`, `offset=${encodeURIComponent(off)}`];
+    if (impact && impact !== 'all') {
+      qParts.push(`impact=${encodeURIComponent(impact)}`);
+    }
+    if (lId && lId !== 'all') {
+      qParts.push(`league_id=${encodeURIComponent(lId)}`);
+    }
+
+    const res = await apiRequest(`/api/manager/news?${qParts.join('&')}`);
     inSeasonState.loading = false;
     if (res?.ok && Array.isArray(res.news)) {
       inSeasonState.news = res.news;
+      if (res.meta && typeof res.meta === 'object') {
+        inSeasonState.newsMeta = res.meta;
+      }
       saveLocalCache();
     }
-    return inSeasonState.news;
+    return { news: inSeasonState.news, meta: inSeasonState.newsMeta };
+  }
+
+  async function refreshNews(syncRosters = false) {
+    inSeasonState.isNewsRefreshing = true;
+    inSeasonState.loading = true;
+    try {
+      const manualDrafts = [];
+      if (syncRosters && typeof localStorage !== 'undefined') {
+        let manifest = null;
+        try {
+          manifest = JSON.parse(localStorage.getItem('fantasy_drafter_leagues_manifest') || 'null');
+        } catch (_err) {
+          // A damaged local draft cannot be treated as a successful roster refresh.
+        }
+        for (const league of inSeasonState.leagues) {
+          if (league.platform !== 'manual') continue;
+          let draftState = null;
+          try {
+            const raw = localStorage.getItem(`fantasy_drafter_league_${league.id}`);
+            if (raw) draftState = JSON.parse(raw);
+          } catch (_err) {
+            // Reported by the server as a skipped manual roster.
+          }
+          if (manifest?.activeLeagueId === league.id && global.state) {
+            draftState = global.state;
+          }
+          if (draftState && typeof draftState === 'object' && !Array.isArray(draftState)) {
+            manualDrafts.push({ league_id: league.id, draft_state: draftState });
+          }
+        }
+      }
+      const res = await apiRequest('/api/manager/news/refresh', 'POST', {
+        sync_rosters: Boolean(syncRosters),
+        manual_drafts: manualDrafts,
+      });
+      const refreshData = res?.refresh || {};
+      const feedSucceeded = res?.ok && refreshData.status !== 'error';
+      inSeasonState.newsLeagueStatuses = Array.isArray(res?.league_statuses)
+        ? res.league_statuses
+        : [];
+      inSeasonState.newsRefreshError = res?.ok
+        ? refreshData.status === 'error'
+          ? refreshData.error || 'All news feeds failed to refresh.'
+          : null
+        : res?.error || 'News refresh could not be completed.';
+
+      if (feedSucceeded) {
+        inSeasonState.lastNewsSyncTimestamp =
+          refreshData.last_success || inSeasonState.lastNewsSyncTimestamp;
+      }
+      if (
+        feedSucceeded ||
+        (syncRosters && inSeasonState.newsLeagueStatuses.some((status) => status.ok))
+      ) {
+        inSeasonState.playerDetailsCache = {};
+      }
+      if (syncRosters && res?.ok) {
+        await fetchLeagues();
+        if (inSeasonState.activeLeagueId) {
+          await fetchTeamView(inSeasonState.activeLeagueId);
+        }
+      }
+      await fetchNews({
+        impact: inSeasonState.newsFilter,
+        leagueId: inSeasonState.newsLeagueFilter,
+        offset: 0,
+      });
+      saveLocalCache();
+      return feedSucceeded
+        ? res
+        : { ...(res || {}), ok: false, error: inSeasonState.newsRefreshError };
+    } finally {
+      inSeasonState.isNewsRefreshing = false;
+      inSeasonState.loading = false;
+    }
+  }
+
+  async function setLeagueTeam(leagueId, teamId) {
+    if (!leagueId || !teamId) return { ok: false, error: 'League ID and Team ID required' };
+    inSeasonState.loading = true;
+    try {
+      const res = await apiRequest('/api/manager/leagues/team', 'POST', {
+        league_id: leagueId,
+        team_id: teamId,
+      });
+      if (res?.ok) {
+        // Invalidate dossier cache after selection refresh
+        inSeasonState.playerDetailsCache = {};
+        await fetchLeagues();
+        if (inSeasonState.activeLeagueId === leagueId) {
+          await fetchTeamView(leagueId, teamId);
+        }
+        await fetchNews({ offset: 0 });
+        saveLocalCache();
+        return res;
+      }
+      return res || { ok: false, error: 'Failed to update team for league' };
+    } finally {
+      inSeasonState.loading = false;
+    }
+  }
+
+  const _activeSummaryPromises = new Set();
+
+  async function toggleNewsAi(enabled) {
+    const isEnabled = Boolean(enabled);
+    inSeasonState.newsAiEnabled = isEnabled;
+    if (typeof global._bumpAiSummaryEpoch === 'function') {
+      global._bumpAiSummaryEpoch();
+    }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('fantasy_drafter_ai_news_enabled', isEnabled ? 'true' : 'false');
+      }
+    } catch (_e) {}
+
+    if (!isEnabled) {
+      // Opt-out: restores raw news and clears cache on opt-out
+      inSeasonState.playerDetailsCache = {};
+      if (inSeasonState.activePlayerDetails) {
+        delete inSeasonState.activePlayerDetails.ai_summary;
+        delete inSeasonState.activePlayerDetails.ai_summary_loading;
+      }
+
+      // Await settlement of in-flight summary requests before clearing server cache
+      if (_activeSummaryPromises.size > 0) {
+        try {
+          const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 45000));
+          await Promise.race([
+            Promise.allSettled(Array.from(_activeSummaryPromises)),
+            timeoutPromise,
+          ]);
+        } catch (_e) {}
+      }
+
+      await apiRequest('/api/manager/news/summaries/clear', 'POST', {});
+    }
+    saveLocalCache();
+    return inSeasonState.newsAiEnabled;
+  }
+
+  async function fetchPlayerNewsSummary(playerName, model = null) {
+    if (!inSeasonState.newsAiEnabled) {
+      return null; // Disabled AI makes zero requests
+    }
+    if (!playerName) return null;
+    const mdl = model || inSeasonState.newsAiModel || 'qwen3:1.7b';
+    const reqPromise = (async () => {
+      try {
+        const res = await apiRequest('/api/manager/news/summary', 'POST', {
+          name: playerName,
+          model: mdl,
+        });
+        if (res?.ok && res.summary) {
+          return res.summary;
+        }
+        return (
+          res?.summary || {
+            status: 'unavailable',
+            error: res?.error || 'Summary request failed',
+          }
+        );
+      } catch (err) {
+        return { status: 'unavailable', error: err.message };
+      }
+    })();
+
+    _activeSummaryPromises.add(reqPromise);
+    try {
+      return await reqPromise;
+    } finally {
+      _activeSummaryPromises.delete(reqPromise);
+    }
+  }
+
+  function isNewsStale() {
+    const ts = inSeasonState.lastNewsSyncTimestamp || inSeasonState.newsMeta?.last_success;
+    if (!ts) return true;
+    try {
+      const last = new Date(ts).getTime();
+      const diffMinutes = (Date.now() - last) / (1000 * 60);
+      return diffMinutes >= 30; // 30-minute staleness threshold
+    } catch {
+      return true;
+    }
   }
 
   async function fetchWaivers(filters = {}) {
@@ -376,6 +654,8 @@ if (typeof window !== 'undefined' && !window.global) {
       inSeasonState.loading = false;
       if (res?.ok) {
         inSeasonState.lastSyncTimestamp = new Date().toISOString();
+        // Invalidate dossier cache after roster refresh
+        inSeasonState.playerDetailsCache = {};
         await fetchLeagues();
         if (inSeasonState.activeLeagueId === targetId) {
           await fetchTeamView(targetId);
@@ -556,14 +836,22 @@ if (typeof window !== 'undefined' && !window.global) {
       const managerContainer = document.getElementById('manager_views_container');
 
       if (viewName === 'draft') {
-        if (draftMain) draftMain.style.display = '';
-        for (const row of draftHeaderRows) row.style.display = '';
-        if (managerContainer) managerContainer.style.display = 'none';
+        if (draftMain?.style) draftMain.style.display = '';
+        if (draftHeaderRows) {
+          for (const row of draftHeaderRows) {
+            if (row?.style) row.style.display = '';
+          }
+        }
+        if (managerContainer?.style) managerContainer.style.display = 'none';
         if (typeof global.render === 'function') global.render();
       } else {
-        if (draftMain) draftMain.style.display = 'none';
-        for (const row of draftHeaderRows) row.style.display = 'none';
-        if (managerContainer) managerContainer.style.display = 'block';
+        if (draftMain?.style) draftMain.style.display = 'none';
+        if (draftHeaderRows) {
+          for (const row of draftHeaderRows) {
+            if (row?.style) row.style.display = 'none';
+          }
+        }
+        if (managerContainer?.style) managerContainer.style.display = 'block';
 
         // Load data corresponding to the view
         if (viewName === 'team') {
@@ -571,7 +859,21 @@ if (typeof window !== 'undefined' && !window.global) {
         } else if (viewName === 'leagues') {
           await fetchLeagues();
         } else if (viewName === 'news') {
-          await fetchNews(inSeasonState.newsFilter);
+          const isStale =
+            typeof global.inSeasonManager?.isNewsStale === 'function'
+              ? global.inSeasonManager.isNewsStale()
+              : isNewsStale();
+          if (isStale && inSeasonState.isServerOnline) {
+            const doRefresh = global.inSeasonManager?.refreshNews || refreshNews;
+            await doRefresh(false);
+          } else {
+            const doFetch = global.inSeasonManager?.fetchNews || fetchNews;
+            await doFetch({
+              impact: inSeasonState.newsFilter,
+              leagueId: inSeasonState.newsLeagueFilter,
+              offset: (inSeasonState.newsPage || 0) * (inSeasonState.newsPageSize || 20),
+            });
+          }
         } else if (viewName === 'waivers') {
           await fetchWatchlist();
           await fetchWaivers();
@@ -619,6 +921,11 @@ if (typeof window !== 'undefined' && !window.global) {
     fetchLeagues,
     fetchTeamView,
     fetchNews,
+    refreshNews,
+    setLeagueTeam,
+    toggleNewsAi,
+    fetchPlayerNewsSummary,
+    isNewsStale,
     fetchWaivers,
     fetchWatchlist,
     toggleWatchlist,

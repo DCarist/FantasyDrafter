@@ -345,6 +345,364 @@ assert(
   'Offline mode informs user live advice is unavailable',
 );
 
+// 3c. Player News View & Portfolio Aggregator Integration Tests
+// ----------------------------------------------------------------------------
+// Load client state script into uiSandbox to bind inSeasonManager
+const stateScript = readFileSync('js/roster-manager-state.js', 'utf8');
+vm.runInContext(stateScript, uiSandbox);
+
+// Switch to News view and set test state
+uiSandbox.inSeasonState.currentView = 'news';
+uiSandbox.inSeasonState.isServerOnline = true;
+uiSandbox.inSeasonState.news = [
+  {
+    id: 201,
+    player_name: 'CeeDee Lamb',
+    headline: 'Lamb logs full practice session ahead of Week 3',
+    body: 'CeeDee Lamb was a full participant in team drills and looks ready for Sunday.',
+    source: 'CBS Sports',
+    source_url: 'https://www.cbssports.com/nfl/news/ceedee-lamb-practice-update',
+    timestamp: '2026-09-24T15:00:00Z',
+    impact: 'injury',
+    leagues: [
+      { id: 'lg_sleeper_100', name: 'Alpha Dynasty', platform: 'sleeper', slot: 'WR1' },
+      { id: 'lg_dyn_2', name: 'Empire League', platform: 'sleeper', slot: 'FLEX' },
+    ],
+  },
+];
+uiSandbox.inSeasonState.newsMeta = {
+  unique_players: 52,
+  total_items: 120,
+  unresolved_identities: 2,
+  included_leagues: [
+    {
+      id: 'lg_sleeper_100',
+      name: 'Alpha Dynasty',
+      platform: 'sleeper',
+      snapshot_date: '2026-09-24T10:00:00Z',
+    },
+    {
+      id: 'lg_dyn_2',
+      name: 'Empire League',
+      platform: 'sleeper',
+      snapshot_date: '2026-09-23T18:00:00Z',
+    },
+  ],
+  excluded_leagues: [
+    {
+      league_id: 'lg_espn_200',
+      name: 'Work ESPN League',
+      platform: 'espn',
+      reason: 'UNVERIFIED_TEAM_SELECTION',
+      eligible_teams: [
+        { team_id: 'tm_88', team_name: 'The Champs', owner_name: 'Dave' },
+        { team_id: 'tm_99', team_name: 'Underdogs', owner_name: 'Bob' },
+      ],
+    },
+  ],
+  last_success: '2026-09-24T12:00:00Z',
+  provider_status: {
+    cbs: { status: 'ok' },
+    espn: { status: 'error', last_error: 'Feed timeout after 10s' },
+  },
+};
+
+uiSandbox.renderManagerView();
+let newsHtml = managerView.innerHTML;
+
+// 1. Portfolio player count separate from article count
+assert(newsHtml.includes('52'), 'Renders unique portfolio players monitored count (52)');
+assert(
+  newsHtml.includes('Portfolio Players Monitored'),
+  'Labels monitored unique roster players distinctly',
+);
+assert(newsHtml.includes('120'), 'Renders total feed articles count (120)');
+assert(
+  newsHtml.includes('Feed Articles Available'),
+  'Labels feed articles available separately from player count',
+);
+assert(newsHtml.includes('⚠️ 2'), 'Renders unresolved identities warning metric');
+
+// 2. Included & Excluded Leagues display
+assert(newsHtml.includes('2 of 3 leagues included'), 'Shows included vs total leagues ratio');
+assert(newsHtml.includes('Excluded Leagues (1)'), 'Renders excluded leagues alert banner');
+assert(
+  newsHtml.includes('Work ESPN League'),
+  'Names specific excluded league in notification panel',
+);
+assert(
+  newsHtml.includes('select_team_lg_espn_200'),
+  'Provides candidate team selection dropdown for excluded league',
+);
+assert(
+  newsHtml.includes('The Champs (Dave)'),
+  'Lists eligible candidate team names and owners in selection dropdown',
+);
+uiSandbox.inSeasonState.newsMeta.excluded_leagues[0].reason = 'NOT_CURRENT_SEASON';
+uiSandbox.renderManagerView();
+assert(
+  !managerView.innerHTML.includes('select_team_lg_espn_200'),
+  'Past-season league cannot offer an ineffective team confirmation',
+);
+uiSandbox.inSeasonState.newsMeta.excluded_leagues[0].reason = 'UNVERIFIED_TEAM_SELECTION';
+uiSandbox.renderManagerView();
+newsHtml = managerView.innerHTML;
+
+// 3. Provider status and partial error notice
+assert(
+  newsHtml.includes('Partial Feed Notice'),
+  'Shows partial feed warning banner when a provider errors',
+);
+assert(newsHtml.includes('Feed timeout after 10s'), 'Displays provider failure reason in notice');
+assert(
+  newsHtml.includes('Included Rosters (2)'),
+  'Renders compact included rosters provenance header',
+);
+assert(newsHtml.includes('Alpha Dynasty'), 'Renders first included league name in provenance bar');
+assert(newsHtml.includes('Empire League'), 'Renders second included league name in provenance bar');
+assert(newsHtml.includes('roster-snap-time'), 'Renders roster snapshot time in provenance chip');
+
+// 4. News card formatting: safe links, badges, excerpts
+assert(newsHtml.includes('CeeDee Lamb'), 'Renders player tag in news feed card');
+assert(newsHtml.includes('Lamb logs full practice session'), 'Renders headline in news feed card');
+assert(newsHtml.includes('CeeDee Lamb was a full participant'), 'Renders publisher body excerpt');
+assert(
+  newsHtml.includes('href="https://www.cbssports.com/nfl/news/ceedee-lamb-practice-update"'),
+  'Renders safe HTTPS publisher link',
+);
+assert(
+  newsHtml.includes('target="_blank" rel="noopener noreferrer"'),
+  'Uses secure target and rel attributes for external publisher link',
+);
+assert(
+  newsHtml.includes('Alpha Dynasty [WR1]'),
+  'Renders first relevant league badge with roster slot',
+);
+assert(
+  newsHtml.includes('Empire League [FLEX]'),
+  'Renders second relevant league badge with roster slot',
+);
+
+// 5. Impact filter tabs and League filter dropdown
+assert(newsHtml.includes('All News (120)'), 'Renders All News filter tab with total count');
+assert(newsHtml.includes('🚨 Breaking'), 'Renders Breaking impact filter tab');
+assert(newsHtml.includes('🚑 Injuries'), 'Renders Injuries impact filter tab');
+assert(newsHtml.includes('📊 Matchup Outlook'), 'Renders Matchup Outlook filter tab');
+assert(
+  newsHtml.includes('news_league_filter'),
+  'Renders league filter dropdown to isolate stories by league',
+);
+assert(
+  newsHtml.includes('🌐 All Monitored Leagues'),
+  'Offers All Monitored Leagues option in league filter',
+);
+
+// 6. Pagination controls
+assert(newsHtml.includes('Page 1 of 6 (120 total stories)'), 'Renders server pagination indicator');
+assert(newsHtml.includes('◀ Previous'), 'Renders previous page button');
+assert(newsHtml.includes('Next ▶'), 'Renders next page button');
+
+// 7. Manual excluded-league team confirmation
+let assignedLeague = null;
+let assignedTeam = null;
+uiSandbox.inSeasonManager.setLeagueTeam = async (lId, tId) => {
+  assignedLeague = lId;
+  assignedTeam = tId;
+  return { ok: true };
+};
+const prevGetById = uiSandbox.document.getElementById;
+uiSandbox.document.getElementById = (id) => {
+  if (id === 'select_team_lg_espn_200') {
+    return { value: 'tm_88' };
+  }
+  return prevGetById(id);
+};
+await uiSandbox.confirmExcludedLeagueTeam('lg_espn_200');
+eq(assignedLeague, 'lg_espn_200', 'confirmExcludedLeagueTeam identifies correct league ID');
+eq(assignedTeam, 'tm_88', 'confirmExcludedLeagueTeam passes selected candidate team ID');
+uiSandbox.document.getElementById = prevGetById;
+
+// 8. News Sync Now vs Stale Opening Semantics
+let refreshSyncRostersVal = null;
+let newsRefreshCalls = 0;
+uiSandbox.inSeasonManager.refreshNews = async (syncRosters) => {
+  refreshSyncRostersVal = syncRosters;
+  newsRefreshCalls++;
+  return { ok: true };
+};
+
+// News Sync Now triggers POST /api/manager/news/refresh with sync_rosters=true
+uiSandbox.inSeasonState.currentView = 'news';
+await uiSandbox.refreshActiveManagerView();
+eq(newsRefreshCalls, 1, 'News Sync Now triggers news refresh');
+eq(refreshSyncRostersVal, true, 'News Sync Now explicitly sets sync_rosters=true');
+
+// Stale opening triggers refreshNews with sync_rosters=false
+newsRefreshCalls = 0;
+refreshSyncRostersVal = null;
+uiSandbox.inSeasonState.lastNewsSyncTimestamp = null; // Stale!
+uiSandbox.document.querySelectorAll = () => [];
+await uiSandbox.inSeasonManager.setView('news');
+eq(newsRefreshCalls, 1, 'Stale view opening triggers refreshNews');
+eq(refreshSyncRostersVal, false, 'Stale view opening explicitly sets sync_rosters=false');
+
+// Fresh opening does NOT call refreshNews; it only calls fetchNews
+newsRefreshCalls = 0;
+let fetchNewsCalls = 0;
+uiSandbox.inSeasonState.lastNewsSyncTimestamp = new Date().toISOString(); // Fresh!
+uiSandbox.inSeasonManager.fetchNews = async () => {
+  fetchNewsCalls++;
+  return { news: [], meta: {} };
+};
+await uiSandbox.inSeasonManager.setView('news');
+eq(newsRefreshCalls, 0, 'Fresh view opening does NOT trigger refreshNews');
+eq(fetchNewsCalls, 1, 'Fresh view opening calls fetchNews using stored rosters');
+
+// 9. Offline state preserves cached news with stale/offline banner
+uiSandbox.inSeasonState.isServerOnline = false;
+uiSandbox.renderManagerView();
+newsHtml = managerView.innerHTML;
+assert(newsHtml.includes('Offline Mode'), 'News view displays Offline Mode notice');
+assert(
+  newsHtml.includes('Displaying cached news snapshot'),
+  'Explains live RSS feed refresh is currently unavailable',
+);
+assert(
+  newsHtml.includes('CeeDee Lamb'),
+  'Cached stories remain completely preserved and visible during offline mode',
+);
+
+// 10. Empty feed state renders best-effort explanation and external search link
+uiSandbox.inSeasonState.isServerOnline = true;
+uiSandbox.inSeasonState.news = [];
+uiSandbox.inSeasonState.newsMeta.total_items = 0;
+uiSandbox.renderManagerView();
+newsHtml = managerView.innerHTML;
+assert(
+  newsHtml.includes('No matched headlines in available public feeds'),
+  'Renders explicit best-effort empty state instead of "no news"',
+);
+assert(
+  newsHtml.includes('Search Google News for NFL Updates'),
+  'Provides external search fallback link on empty state',
+);
+
+// 11. 429 Rate Limit Transition: Server remains online, cached news retained
+const realStateCode = readFileSync('js/roster-manager-state.js', 'utf8');
+vm.runInContext(realStateCode, uiSandbox);
+
+uiSandbox.inSeasonState.currentView = 'news';
+uiSandbox.inSeasonState.isServerOnline = true;
+const cachedArticles = [
+  {
+    id: 999,
+    player_name: 'Cached Star',
+    headline: 'Cached headline retained during 429',
+    body: 'Body text retained during rate limit.',
+    source: 'CBS Sports',
+    source_url: 'https://www.cbssports.com/nfl/news/cached-story',
+    timestamp: '2026-09-24T12:00:00Z',
+    impact: 'info',
+    leagues: [],
+  },
+];
+uiSandbox.inSeasonState.news = cachedArticles;
+
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: false,
+      status: 429,
+      json: async () => ({
+        ok: false,
+        error: 'Rate limit exceeded: Please wait before refreshing again',
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
+};
+
+const rateLimitResult = await uiSandbox.inSeasonManager.refreshNews(false);
+eq(rateLimitResult.ok, false, 'Rate limited refresh reports ok: false');
+eq(
+  uiSandbox.inSeasonState.isServerOnline,
+  true,
+  'Server remains ONLINE on HTTP 429 (not marked offline)',
+);
+uiSandbox.renderManagerView();
+const rateLimitHtml = managerView.innerHTML;
+assert(
+  !rateLimitHtml.includes('Offline Mode'),
+  'Does not falsely display Offline Mode on 429 rate limit',
+);
+assert(rateLimitHtml.includes('Cached Star'), 'Retains read-only cached news during rate limit');
+
+// 12. Refresh Failure Timestamp Preservation & Stale Status
+const oldTimestamp = '2026-09-24T08:00:00Z'; // 4+ hours ago
+uiSandbox.inSeasonState.lastNewsSyncTimestamp = oldTimestamp;
+uiSandbox.inSeasonState.newsMeta.last_success = oldTimestamp;
+eq(uiSandbox.inSeasonManager.isNewsStale(), true, 'Initially stale before failed refresh attempt');
+
+// Mock refresh reporting total failure (both feeds timed out)
+uiSandbox.fetch = async (url) => {
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: {
+          status: 'error',
+          errors: { cbs: 'Network timeout', espn: 'Connection refused' },
+        },
+      }),
+    };
+  }
+  if (url.includes('/api/manager/news')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        news: cachedArticles,
+        meta: {
+          last_success: oldTimestamp,
+          provider_status: {
+            cbs: { status: 'error', last_error: 'Network timeout' },
+            espn: { status: 'error', last_error: 'Connection refused' },
+          },
+        },
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+const failRefreshResult = await uiSandbox.inSeasonManager.refreshNews(false);
+eq(failRefreshResult.ok, false, 'Total provider failure returns ok: false');
+eq(
+  uiSandbox.inSeasonState.lastNewsSyncTimestamp,
+  oldTimestamp,
+  'Preserves old last_success timestamp on total failure (does NOT overwrite with now)',
+);
+eq(
+  uiSandbox.inSeasonManager.isNewsStale(),
+  true,
+  'isNewsStale remains true after failed refresh attempt',
+);
+
+uiSandbox.renderManagerView();
+const failedRefreshHtml = managerView.innerHTML;
+assert(
+  failedRefreshHtml.includes('Network timeout'),
+  'Displays actual provider failure reason from last_error in banner',
+);
+assert(
+  failedRefreshHtml.includes('Cached Star'),
+  'Preserves and displays last-good news feed items during refresh failure',
+);
+
+// Reset fetch
+uiSandbox.fetch = async () => ({ ok: true, json: async () => ({ ok: true }) });
+
 // Open the real draft setup modal; test the user-visible connection fields and provider transition.
 const inputs = new Map();
 const getInput = (id) => {

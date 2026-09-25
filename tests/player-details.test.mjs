@@ -347,6 +347,488 @@ print(json.dumps({
   assert(modalbox.innerHTML.includes('ESPN Player Profile'), 'News tab renders ESPN link');
   assert(modalbox.innerHTML.includes('Pro-Football-Reference'), 'News tab renders PFR link');
 
+  // 5b. Dossier Sourced News, Ownership Badges, and Localhost AI Summary Tests
+  // ----------------------------------------------------------------------------
+  qbDossier.portfolio = {
+    rostered: [{ league_id: 'lg_1', league_name: 'Superflex Dynasty', slot: 'QB' }],
+    waivers: [],
+  };
+  qbDossier.news = [
+    {
+      id: 101,
+      player_name: 'Baker Mayfield',
+      headline: 'Mayfield throws for 3 TDs against Lions',
+      body: 'Mayfield completed 24 of 33 passes for 305 yards and three touchdowns in victory.',
+      source: 'CBS Sports',
+      source_url: 'https://www.cbssports.com/nfl/news/baker-mayfield-update',
+      timestamp: '2026-09-24T14:30:00Z',
+      impact: 'breaking',
+      leagues: [{ id: 'lg_1', name: 'Superflex Dynasty', platform: 'sleeper', slot: 'QB' }],
+    },
+  ];
+  context.renderPlayerDossierModal();
+
+  assert(
+    modalbox.innerHTML.includes('Mayfield throws for 3 TDs against Lions'),
+    'News tab renders matched article headline',
+  );
+  assert(
+    modalbox.innerHTML.includes('Mayfield completed 24 of 33 passes'),
+    'News tab renders publisher excerpt body',
+  );
+  assert(
+    modalbox.innerHTML.includes('href="https://www.cbssports.com/nfl/news/baker-mayfield-update"'),
+    'News tab renders safe publisher link with valid HTTPS URL',
+  );
+  assert(
+    modalbox.innerHTML.includes('CBS Sports'),
+    'News tab renders publisher attribution source',
+  );
+  assert(
+    modalbox.innerHTML.includes('Superflex Dynasty [QB]'),
+    'News tab renders relevant league chip with slot',
+  );
+  assert(
+    modalbox.innerHTML.includes('Rostered in Your Portfolio'),
+    'Owned player displays rostered portfolio banner',
+  );
+  assert(
+    modalbox.innerHTML.includes('Matched RSS News Reports'),
+    'Dossier header labels Matched RSS News Reports rather than verified reports',
+  );
+
+  // Test origin badges: feed vs demo vs legacy
+  qbDossier.news = [
+    {
+      id: 101,
+      player_name: 'Baker Mayfield',
+      headline: 'Mayfield throws for 3 TDs against Lions',
+      body: 'Mayfield completed 24 of 33 passes for 305 yards and three touchdowns in victory.',
+      source: 'CBS Sports',
+      source_url: 'https://www.cbssports.com/nfl/news/baker-mayfield-update',
+      timestamp: '2026-09-24T14:30:00Z',
+      impact: 'breaking',
+      origin: 'feed',
+      leagues: [{ id: 'lg_1', name: 'Superflex Dynasty', platform: 'sleeper', slot: 'QB' }],
+    },
+    {
+      id: 102,
+      player_name: 'Baker Mayfield',
+      headline: 'Simulated Trade Buzz',
+      body: 'Generated blurb for demo simulation.',
+      source: 'Demo Seed',
+      source_url: '',
+      timestamp: '2026-09-24T10:00:00Z',
+      impact: 'info',
+      origin: 'demo',
+      leagues: [],
+    },
+    {
+      id: 103,
+      player_name: 'Baker Mayfield',
+      headline: 'Legacy Unverified Note',
+      body: 'Old unverified news blurb.',
+      source: 'Legacy Store',
+      source_url: '',
+      timestamp: '2026-09-20T10:00:00Z',
+      impact: 'info',
+      origin: 'legacy',
+      leagues: [],
+    },
+  ];
+  context.renderPlayerDossierModal();
+
+  assert(
+    modalbox.innerHTML.includes('🧪 Demo News'),
+    'Dossier renders visible Demo News badge on origin="demo" items',
+  );
+  assert(
+    modalbox.innerHTML.includes('⚠️ Legacy / Unverified'),
+    'Dossier renders visible Legacy / Unverified badge on origin="legacy" items',
+  );
+  assert(
+    modalbox.innerHTML.includes('Matched RSS News Reports (3)'),
+    'Dossier title reflects matched count and does not claim synthetic items are verified reports',
+  );
+
+  // Reset qbDossier news to single feed item for remaining tests
+  qbDossier.news = [qbDossier.news[0]];
+  context.renderPlayerDossierModal();
+
+  // Test unowned player dossier does not claim ownership
+  const unownedDossier = {
+    player: { name: 'Unowned FreeAgent', pos: 'WR', team: 'FA', bye: null, ranks: {} },
+    portfolio: { rostered: [], waivers: [] },
+    news: [],
+    links: {},
+  };
+  context.inSeasonState.activePlayerDetails = unownedDossier;
+  context.renderPlayerDossierModal();
+  assert(
+    modalbox.innerHTML.includes('Free Agent / Unowned in Monitored Leagues'),
+    'Unowned player does not claim ownership in news tab',
+  );
+  assert(
+    !modalbox.innerHTML.includes('Rostered in Your Portfolio'),
+    'Unowned player does not show rostered banner',
+  );
+
+  // Restore Baker Mayfield active dossier
+  context.inSeasonState.activePlayerDetails = qbDossier;
+  context.renderPlayerDossierModal();
+
+  // Test AI toggle default-off: makes ZERO requests and displays raw news
+  let aiSummaryCalls = 0;
+  context.inSeasonManager.fetchPlayerNewsSummary = async () => {
+    aiSummaryCalls++;
+    return null;
+  };
+  eq(context.inSeasonState.newsAiEnabled, false, 'AI is disabled by default (default-off)');
+  await context.openPlayerModal('Baker Mayfield', 'news');
+  eq(aiSummaryCalls, 0, 'Disabled AI makes zero summary requests on opening news tab');
+  assert(
+    modalbox.innerHTML.includes('Localhost AI Summaries are Off'),
+    'Dossier shows opt-in hint when AI is disabled',
+  );
+  assert(
+    modalbox.innerHTML.includes('Mayfield throws for 3 TDs against Lions'),
+    'Raw news reports remain fully visible and available when AI is disabled',
+  );
+
+  // Test AI enabled: fetches summary and renders cited pros/cons
+  await context.inSeasonManager.toggleNewsAi(true);
+  eq(context.inSeasonState.newsAiEnabled, true, 'AI enabled via toggleNewsAi');
+  context.inSeasonManager.fetchPlayerNewsSummary = async (_pName) => {
+    aiSummaryCalls++;
+    return {
+      status: 'ok',
+      model: 'qwen3:1.7b',
+      pros: [{ text: 'High passing volume in pass-first offense', article_ids: [101] }],
+      cons: [{ text: 'Upcoming matchup against elite pass rush', article_ids: [101] }],
+    };
+  };
+  delete qbDossier.ai_summary;
+  delete qbDossier.ai_summary_loading;
+  await context.loadPlayerNewsSummary('Baker Mayfield');
+  eq(aiSummaryCalls, 1, 'Enabled AI requests summary when News tab loaded');
+  assert(
+    modalbox.innerHTML.includes('Local AI Intelligence (qwen3:1.7b)'),
+    'Renders AI model identifier badge',
+  );
+  assert(
+    modalbox.innerHTML.includes('High passing volume in pass-first offense'),
+    'Renders AI-generated positive bullet',
+  );
+  assert(
+    modalbox.innerHTML.includes('Upcoming matchup against elite pass rush'),
+    'Renders AI-generated concern bullet',
+  );
+  assert(
+    modalbox.innerHTML.includes('href="#dossier-story-101"'),
+    'AI citation badge renders anchor link targeting raw story card',
+  );
+  assert(
+    modalbox.innerHTML.includes('id="dossier-story-101"'),
+    'Raw story card has id attribute matching AI citation anchor target',
+  );
+  assert(
+    modalbox.innerHTML.includes('Mayfield throws for 3 TDs against Lions'),
+    'Raw news reports remain present alongside AI summary',
+  );
+
+  // Test AI fallback on insufficient evidence
+  qbDossier.ai_summary = { status: 'insufficient', model: 'qwen3:1.7b', pros: [], cons: [] };
+  context.renderPlayerDossierModal();
+  assert(
+    modalbox.innerHTML.includes('Insufficient feed evidence'),
+    'Renders insufficient evidence notice when summary lacks points',
+  );
+  assert(
+    modalbox.innerHTML.includes('Mayfield throws for 3 TDs against Lions'),
+    'Raw news remains visible during insufficient evidence fallback',
+  );
+
+  // Test AI fallback on no_news status
+  qbDossier.ai_summary = { status: 'no_news', model: 'qwen3:1.7b', pros: [], cons: [] };
+  context.renderPlayerDossierModal();
+  assert(
+    modalbox.innerHTML.includes('Insufficient feed evidence'),
+    'no_news status renders insufficient feed evidence notice',
+  );
+  assert(
+    !modalbox.innerHTML.includes('Local AI summary unavailable'),
+    'no_news status does not render unavailable error banner',
+  );
+
+  // Test AI unavailable status (model offline / timeout)
+  qbDossier.ai_summary = { status: 'unavailable', error: 'Ollama offline at 127.0.0.1:11434' };
+  context.renderPlayerDossierModal();
+  assert(
+    modalbox.innerHTML.includes('Local AI summary unavailable'),
+    'Unavailable status renders unavailable warning banner',
+  );
+  assert(
+    modalbox.innerHTML.includes('Ollama offline at 127.0.0.1:11434'),
+    'Unavailable status preserves exact error message',
+  );
+  assert(
+    !modalbox.innerHTML.includes('Insufficient feed evidence'),
+    'Unavailable status does not mask failure as insufficient evidence',
+  );
+  assert(
+    modalbox.innerHTML.includes('Raw matched feed reports are shown below'),
+    'Explains raw matched feed reports remain available during AI unavailability',
+  );
+  assert(
+    modalbox.innerHTML.includes('Mayfield throws for 3 TDs against Lions'),
+    'Raw news reports remain accessible during unavailable fallback',
+  );
+
+  // Test AI fallback on model error
+  qbDossier.ai_summary = { status: 'error', error: 'Inference request timed out after 30s' };
+  context.renderPlayerDossierModal();
+  assert(
+    modalbox.innerHTML.includes('Local AI summary unavailable'),
+    'Renders unavailable banner on model error/timeout',
+  );
+  assert(
+    modalbox.innerHTML.includes('Inference request timed out after 30s'),
+    'Displays error detail in fallback banner',
+  );
+  assert(
+    modalbox.innerHTML.includes('Mayfield throws for 3 TDs against Lions'),
+    'Raw news reports remain accessible on error fallback',
+  );
+  // Test AI opt-out: clears cache, removes AI summary, calls server clear
+  context.inSeasonState.playerDetailsCache['baker mayfield'] = { details: qbDossier };
+  let clearEndpointCalled = false;
+  context.inSeasonManager.saveLocalCache = () => {};
+  context.fetch = async (url) => {
+    if (url.includes('/api/manager/news/summaries/clear')) {
+      clearEndpointCalled = true;
+      return { ok: true, json: async () => ({ ok: true, cleared: 1 }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  await context.inSeasonManager.toggleNewsAi(false);
+  eq(context.inSeasonState.newsAiEnabled, false, 'AI disabled after opt-out');
+  eq(qbDossier.ai_summary, undefined, 'Opt-out clears ai_summary from active player details');
+  eq(
+    Object.keys(context.inSeasonState.playerDetailsCache).length,
+    0,
+    'Opt-out invalidates playerDetailsCache',
+  );
+  assert(clearEndpointCalled, 'Opt-out calls clear summaries API endpoint');
+
+  // Test race condition 1: In-flight AI request discarded when user opts out mid-flight
+  await context.inSeasonManager.toggleNewsAi(true);
+  eq(context.inSeasonState.newsAiEnabled, true, 'AI re-enabled for race test');
+  delete qbDossier.ai_summary;
+  delete qbDossier.ai_summary_loading;
+
+  let resolveAiFetch;
+  const heldPromise = new Promise((resolve) => {
+    resolveAiFetch = resolve;
+  });
+  context.inSeasonManager.fetchPlayerNewsSummary = async () => heldPromise;
+
+  const inFlightPromise = context.loadPlayerNewsSummary('Baker Mayfield');
+  eq(qbDossier.ai_summary_loading, true, 'Request is marked loading in-flight');
+
+  // User opts out mid-flight
+  await context.inSeasonManager.toggleNewsAi(false);
+  eq(context.inSeasonState.newsAiEnabled, false, 'User opted out mid-flight');
+
+  // In-flight network request finishes now
+  resolveAiFetch({
+    status: 'ok',
+    model: 'qwen3:1.7b',
+    pros: [{ text: 'Stale summary that should be discarded', article_ids: [101] }],
+    cons: [],
+  });
+  await inFlightPromise;
+
+  eq(qbDossier.ai_summary, undefined, 'In-flight completion discarded after opt-out');
+  eq(qbDossier.ai_summary_loading, false, 'Loading flag reset after discarded in-flight request');
+  assert(
+    !modalbox.innerHTML.includes('Stale summary that should be discarded'),
+    'Discarded in-flight summary is never rendered after opt-out',
+  );
+
+  // Test race condition 2: In-flight AI request discarded when active player changes
+  await context.inSeasonManager.toggleNewsAi(true);
+  delete qbDossier.ai_summary;
+  delete qbDossier.ai_summary_loading;
+
+  let resolveMayfieldFetch;
+  context.inSeasonManager.fetchPlayerNewsSummary = async (pName) => {
+    if (pName === 'Baker Mayfield') {
+      return new Promise((res) => {
+        resolveMayfieldFetch = res;
+      });
+    }
+    return { status: 'no_news', pros: [], cons: [] };
+  };
+
+  const mayfieldFlightPromise = context.loadPlayerNewsSummary('Baker Mayfield');
+
+  // Active player details changes before Mayfield finishes
+  const ceedeeDossier = {
+    player: { name: 'CeeDee Lamb', pos: 'WR', team: 'DAL', bye: 7, ranks: {} },
+    portfolio: { rostered: [], waivers: [] },
+    news: [],
+    links: {},
+  };
+  context.inSeasonState.activePlayerDetails = ceedeeDossier;
+  context.setPlayerModalTab('news');
+
+  // Now Mayfield request finishes
+  resolveMayfieldFetch({
+    status: 'ok',
+    model: 'qwen3:1.7b',
+    pros: [{ text: 'Mayfield pros that must not leak onto CeeDee', article_ids: [101] }],
+    cons: [],
+  });
+  await mayfieldFlightPromise;
+
+  eq(
+    ceedeeDossier.ai_summary?.status,
+    'no_news',
+    'CeeDee Lamb receives own summary instead of Mayfield',
+  );
+  assert(
+    !modalbox.innerHTML.includes('Mayfield pros that must not leak onto CeeDee'),
+    'Cross-player summary leakage prevented by epoch/object guard',
+  );
+
+  // Reset AI state and active details
+  await context.inSeasonManager.toggleNewsAi(false);
+  context.inSeasonState.activePlayerDetails = qbDossier;
+
+  // Test deferred summary then opt-out checks clear request occurs strictly after summary settles
+  await context.inSeasonManager.toggleNewsAi(true);
+  delete qbDossier.ai_summary;
+  delete qbDossier.ai_summary_loading;
+
+  let resolveDeferredSummary;
+  let summarySettled = false;
+  let clearOccurredAfterSettlement = false;
+
+  context.fetch = async (url) => {
+    if (url.includes('/api/manager/news/summary')) {
+      return new Promise((resolve) => {
+        resolveDeferredSummary = () => {
+          summarySettled = true;
+          resolve({
+            ok: true,
+            json: async () => ({
+              ok: true,
+              summary: { status: 'ok', pros: [{ text: 'Late pro', article_ids: [101] }], cons: [] },
+            }),
+          });
+        };
+      });
+    }
+    if (url.includes('/api/manager/news/summaries/clear')) {
+      clearOccurredAfterSettlement = summarySettled;
+      return { ok: true, json: async () => ({ ok: true, cleared: 1 }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+
+  // Run real state implementation for deferred summary
+  const stateCodeForDeferred = readFileSync(resolve('js/roster-manager-state.js'), 'utf-8');
+  vm.runInContext(stateCodeForDeferred, context);
+  context.inSeasonState.newsAiEnabled = true;
+  context.inSeasonState.activePlayerDetails = qbDossier;
+
+  const deferredPromise = context.inSeasonManager.fetchPlayerNewsSummary('Baker Mayfield');
+  eq(summarySettled, false, 'Summary request is pending');
+
+  const optOutPromise = context.inSeasonManager.toggleNewsAi(false);
+  eq(context.inSeasonState.newsAiEnabled, false, 'Opt-out flips newsAiEnabled immediately');
+
+  // Resolve the deferred summary
+  resolveDeferredSummary();
+  await deferredPromise;
+  await optOutPromise;
+
+  assert(
+    clearOccurredAfterSettlement,
+    'POST /api/manager/news/summaries/clear occurs strictly after in-flight summary settles',
+  );
+  eq(
+    qbDossier.ai_summary,
+    undefined,
+    'Late summary response is not written to dossier after opt-out',
+  );
+
+  // Restore fetchPlayerDetails mock
+  context.inSeasonManager.fetchPlayerDetails = async (playerName) => {
+    if (playerName === 'Baker Mayfield') return qbDossier;
+    if (playerName === 'CeeDee Lamb') return wrDossier;
+    return null;
+  };
+
+  // Test transfer and refresh invalidation of playerDetailsCache
+  context.fetch = async (url) => {
+    if (url.includes('/api/manager/news/refresh')) {
+      return { ok: true, json: async () => ({ ok: true, refresh: { updated: 1 } }) };
+    }
+    if (url.includes('/api/manager/sync')) {
+      return { ok: true, json: async () => ({ ok: true, sync: { rosters: 1 } }) };
+    }
+    if (url.includes('/api/manager/leagues/team')) {
+      return { ok: true, json: async () => ({ ok: true, league: { id: 'lg_1' } }) };
+    }
+    if (url.includes('/api/manager/news')) {
+      return { ok: true, json: async () => ({ ok: true, news: [], meta: {} }) };
+    }
+    if (url.includes('/api/manager/leagues')) {
+      return { ok: true, json: async () => ({ ok: true, leagues: [] }) };
+    }
+    if (url.includes('/api/manager/roster')) {
+      return { ok: true, json: async () => ({ ok: true, data: {} }) };
+    }
+    if (url.includes('/api/manager/waivers')) {
+      return { ok: true, json: async () => ({ ok: true, waivers: [] }) };
+    }
+    if (url.includes('/api/manager/rankings')) {
+      return { ok: true, json: async () => ({ ok: true, rankings: {} }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+
+  // 1. News refresh invalidates dossier cache
+  context.inSeasonState.playerDetailsCache['baker mayfield'] = { cached: true };
+  await context.inSeasonManager.refreshNews(false);
+  eq(
+    Object.keys(context.inSeasonState.playerDetailsCache).length,
+    0,
+    'News refresh invalidates playerDetailsCache',
+  );
+
+  // 2. League sync invalidates dossier cache
+  context.inSeasonState.playerDetailsCache['baker mayfield'] = { cached: true };
+  await context.inSeasonManager.syncLeague('lg_1');
+  eq(
+    Object.keys(context.inSeasonState.playerDetailsCache).length,
+    0,
+    'League sync invalidates playerDetailsCache',
+  );
+
+  // 3. Setting league team invalidates dossier cache
+  context.inSeasonState.playerDetailsCache['baker mayfield'] = { cached: true };
+  await context.inSeasonManager.setLeagueTeam('lg_1', 'tm_1');
+  eq(
+    Object.keys(context.inSeasonState.playerDetailsCache).length,
+    0,
+    'Team selection change invalidates playerDetailsCache',
+  );
+
+  // Reset fetch to mock
+  context.fetch = async () => ({ ok: true, json: async () => ({ ok: true }) });
+
   // Test Watchlist Toggle from Dossier
   context.toggleWatchlist = async () => {};
   await context.toggleDossierWatchlist('Baker Mayfield');

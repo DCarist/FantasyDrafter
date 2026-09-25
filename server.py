@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import datetime
 import http.server
+import ipaddress
 import json
 import os
 import socket
@@ -94,6 +95,178 @@ latest_league_info = {}
 sse_clients = []
 server_seen_picks = set()
 
+# News refresh & AI safety state
+news_refresh_lock = threading.Lock()
+last_news_refresh_time = 0.0
+NEWS_REFRESH_MIN_INTERVAL = 2.0  # seconds between manual refresh triggers
+ALLOWED_AI_MODELS = {"qwen3:1.7b", "gemma3:1b"}
+DEFAULT_AI_MODEL = "qwen3:1.7b"
+LOCAL_MANAGER_POST_PATHS = {
+    "/api/manager/news/refresh",
+    "/api/manager/leagues/team",
+    "/api/manager/news/summary",
+    "/api/manager/news/summaries/clear",
+    "/api/manager/news/clear",
+}
+
+
+def is_safe_player_name(name: str) -> bool:
+    """Validates player name, allowing real NFL player and D/ST names (including
+    slashes and non-ASCII Unicode characters) while rejecting control characters,
+    injection delimiters, and oversized inputs.
+    """
+    if not name or len(name) > 100:
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return False
+    return not any(c in '<>"{};`' for c in name)
+
+
+def is_loopback_address(ip_str: str) -> bool:
+    """Returns True if the IP address string is a loopback address."""
+    if not ip_str:
+        return False
+    if ":" in ip_str and not ip_str.startswith("[") and ip_str.count(":") == 1:
+        ip_str = ip_str.split(":", 1)[0]
+    if ip_str.startswith("[") and "]" in ip_str:
+        ip_str = ip_str[1 : ip_str.index("]")]
+    if ip_str in ("127.0.0.1", "localhost", "::1"):
+        return True
+    try:
+        addr = ipaddress.ip_address(ip_str)
+        if addr.is_loopback:
+            return True
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped.is_loopback
+        return False
+    except Exception:
+        return False
+
+
+def sync_single_league(league, mgr, draft_state=None):
+    """Synchronizes a single league roster snapshot using existing platform functions,
+    returning the per-league status result without throwing unhandled exceptions.
+    """
+    lid = league.get("id") or ""
+    name = league.get("name") or "League"
+    platform = (league.get("platform") or "manual").lower()
+    settings = league.get("settings") or {}
+    season = str(league.get("season") or "2026")
+    remote_id = str(
+        settings.get("platformLeagueId")
+        or settings.get("remote_league_id")
+        or league.get("remote_league_id")
+        or lid
+        or ""
+    )
+    my_team_id = league.get("my_team_id")
+    my_team_source = league.get("my_team_source")
+
+    try:
+        # Handle demo leagues
+        if str(lid).startswith("league_demo_"):
+            mgr.seed_demo_data()
+            return {
+                "ok": True,
+                "league_id": lid,
+                "name": name,
+                "platform": "demo",
+                "status": "synced",
+                "teams_synced": 12,
+            }
+
+        # Handle manual leagues
+        if platform == "manual":
+            if not isinstance(draft_state, dict):
+                return {
+                    "ok": False,
+                    "league_id": lid,
+                    "name": name,
+                    "platform": platform,
+                    "status": "skipped",
+                    "error": "Manual draft state unavailable; re-sync this roster from Draft Board.",
+                }
+            result = mgr.ingest_draft_board_rosters(lid, draft_state)
+            return {
+                **result,
+                "league_id": lid,
+                "name": name,
+                "platform": platform,
+                "status": "synced" if result.get("ok") else "error",
+            }
+
+        if platform == "sleeper":
+            clean_id = mgr.extract_sleeper_league_id(remote_id)
+            if not clean_id or not clean_id.isdigit():
+                return {
+                    "ok": False,
+                    "league_id": lid,
+                    "name": name,
+                    "platform": platform,
+                    "error": "No valid numeric Sleeper League ID found",
+                }
+            username = settings.get("username")
+            if not username and my_team_id and not str(my_team_id).isdigit():
+                username = str(my_team_id)
+            res = mgr.sync_sleeper_league(
+                clean_id,
+                my_username=username,
+                target_league_id=lid,
+            )
+            if isinstance(res, dict):
+                res.setdefault("league_id", lid)
+                res.setdefault("name", name)
+                res.setdefault("platform", platform)
+                return res
+            return {"ok": True, "league_id": lid, "name": name, "platform": platform}
+
+        if platform == "espn":
+            clean_id = mgr.extract_espn_league_id(remote_id)
+            if not clean_id or not clean_id.isdigit():
+                return {
+                    "ok": False,
+                    "league_id": lid,
+                    "name": name,
+                    "platform": platform,
+                    "error": "No valid numeric ESPN League ID found",
+                }
+            swid = settings.get("espnSwid") or settings.get("swid")
+            espn_s2 = settings.get("espnS2")
+            # Only forward my_team_id when explicitly user-selected (source == 'user').
+            # Legacy or unverified saved IDs must not be passed to prevent sync_espn_league
+            # from promoting an unverified/fallback team ID to user-selected.
+            verified_team_id = my_team_id if my_team_source == "user" else None
+            res = mgr.sync_espn_league(
+                clean_id,
+                season=season,
+                swid=swid,
+                espn_s2=espn_s2,
+                my_team_id=verified_team_id,
+                target_league_id=lid,
+            )
+            if isinstance(res, dict):
+                res.setdefault("league_id", lid)
+                res.setdefault("name", name)
+                res.setdefault("platform", platform)
+                return res
+            return {"ok": True, "league_id": lid, "name": name, "platform": platform}
+
+        return {
+            "ok": False,
+            "league_id": lid,
+            "name": name,
+            "platform": platform,
+            "error": f"Unsupported platform '{platform}'",
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "league_id": lid,
+            "name": name,
+            "platform": platform,
+            "error": str(e),
+        }
+
 
 class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
     def handle(self):
@@ -143,7 +316,133 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         super().end_headers()
 
+    def is_same_origin_loopback(self) -> bool:
+        """Verifies that the request originates from a local loopback client
+        and matches the serving scheme, host, and port (protecting against CSRF
+        and cross-port attacks on localhost).
+        """
+        # 1. Verify client IP is loopback
+        client_ip = None
+        if (
+            hasattr(self, "client_address")
+            and self.client_address
+            and isinstance(self.client_address, (list, tuple))
+        ):
+            client_ip = self.client_address[0]
+        if not client_ip or not is_loopback_address(str(client_ip)):
+            return False
+
+        # 2. Determine serving scheme
+        serving_scheme = "http"
+        if hasattr(self, "connection") and (
+            hasattr(self.connection, "getpeercert") or type(self.connection).__name__ == "SSLSocket"
+        ):
+            serving_scheme = "https"
+
+        # 3. Resolve expected host and effective port from Host header and server config
+        server_port = PORT
+        if hasattr(self, "server") and self.server:
+            if hasattr(self.server, "server_port"):
+                server_port = self.server.server_port
+            elif hasattr(self.server, "server_address") and isinstance(
+                self.server.server_address, tuple
+            ):
+                server_port = self.server.server_address[1]
+
+        default_port = 443 if serving_scheme == "https" else 80
+        host_header = self.headers.get("Host", "").strip()
+        if host_header:
+            if host_header.startswith("["):
+                if "]" in host_header:
+                    idx = host_header.index("]")
+                    req_host = host_header[1:idx].lower()
+                    rest = host_header[idx + 1 :]
+                    req_port = (
+                        int(rest[1:])
+                        if rest.startswith(":") and rest[1:].isdigit()
+                        else default_port
+                    )
+                else:
+                    req_host, req_port = host_header.lower(), default_port
+            elif ":" in host_header:
+                parts = host_header.split(":", 1)
+                req_host = parts[0].lower()
+                req_port = int(parts[1]) if parts[1].isdigit() else default_port
+            else:
+                req_host = host_header.lower()
+                req_port = server_port
+        else:
+            req_host = "localhost"
+            req_port = server_port
+
+        if not is_loopback_address(req_host):
+            return False
+
+        # 4. Check Sec-Fetch-Site if provided by browser
+        sec_fetch_site = self.headers.get("Sec-Fetch-Site", "").lower()
+        if sec_fetch_site in ("cross-site",):
+            return False
+
+        # 5. Check Origin header if present
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            origin = origin.strip()
+            if origin in ("", "null"):
+                return False
+            try:
+                parsed_origin = urllib.parse.urlparse(origin)
+            except Exception:
+                return False
+
+            origin_scheme = (parsed_origin.scheme or "").lower()
+            if origin_scheme != serving_scheme:
+                return False
+
+            origin_hostname = (parsed_origin.hostname or "").lower()
+            if not origin_hostname or not is_loopback_address(origin_hostname):
+                return False
+
+            if origin_hostname != req_host:
+                return False
+
+            origin_port = parsed_origin.port or (443 if origin_scheme == "https" else 80)
+            if origin_port != req_port:
+                return False
+
+        # 6. Check Referer header if present
+        referer = self.headers.get("Referer")
+        if referer is not None:
+            referer = referer.strip()
+            if referer:
+                try:
+                    parsed_ref = urllib.parse.urlparse(referer)
+                except Exception:
+                    return False
+
+                ref_scheme = (parsed_ref.scheme or "").lower()
+                if ref_scheme != serving_scheme:
+                    return False
+
+                ref_hostname = (parsed_ref.hostname or "").lower()
+                if not ref_hostname or not is_loopback_address(ref_hostname):
+                    return False
+
+                if ref_hostname != req_host:
+                    return False
+
+                ref_port = parsed_ref.port or (443 if ref_scheme == "https" else 80)
+                if ref_port != req_port:
+                    return False
+
+        # 7. No Origin and no Referer from a loopback client allows direct CLI/curl access
+        return True
+
     def do_OPTIONS(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in LOCAL_MANAGER_POST_PATHS and not self.is_same_origin_loopback():
+            self.send_response(403)
+            self.end_headers()
+            return
         self.send_response(204)
         self.end_headers()
 
@@ -703,12 +1002,40 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
 
             if path == "/api/manager/news":
                 impact = params.get("impact", [None])[0]
-                limit = int(params.get("limit", ["50"])[0])
-                players = params.get("player", []) or params.get("players", [])
-                news = mgr.get_player_news(
-                    player_names=players if players else None, impact=impact, limit=limit
+                league_id = params.get("league_id", [None])[0]
+                limit_raw = params.get("limit", ["50"])[0]
+                try:
+                    limit = max(1, min(int(limit_raw), 200))
+                except (ValueError, TypeError):
+                    limit = 50
+                offset_raw = params.get("offset", ["0"])[0]
+                try:
+                    offset = max(0, int(offset_raw))
+                except (ValueError, TypeError):
+                    offset = 0
+
+                raw_players = (
+                    params.get("player", [])
+                    or params.get("players", [])
+                    or params.get("player_names", [])
                 )
-                self.send_json({"ok": True, "news": news})
+                players = []
+                for p in raw_players:
+                    if "," in p:
+                        players.extend([item.strip() for item in p.split(",") if item.strip()])
+                    elif p.strip():
+                        players.append(p.strip())
+
+                feed_data = mgr.get_news_feed(
+                    impact=impact,
+                    league_id=league_id,
+                    player_names=players if players else None,
+                    limit=limit,
+                    offset=offset,
+                )
+                news_list = feed_data.get("news", []) if isinstance(feed_data, dict) else []
+                meta = feed_data.get("meta", {}) if isinstance(feed_data, dict) else {}
+                self.send_json({"ok": True, "news": news_list, "meta": meta})
                 return
 
             if path == "/api/manager/waivers":
@@ -760,6 +1087,15 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
     def handle_manager_post(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path in LOCAL_MANAGER_POST_PATHS and not self.is_same_origin_loopback():
+            self.send_json(
+                {
+                    "ok": False,
+                    "error": "Forbidden: local manager action requires same-origin loopback access",
+                },
+                status=403,
+            )
+            return
 
         content_length = int(self.headers.get("Content-Length", 0))
         raw_body = self.rfile.read(content_length).decode("utf-8") if content_length > 0 else "{}"
@@ -956,7 +1292,7 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                         season = existing.get("season")
 
                     my_team = body.get("team_id") or body.get("my_team_id")
-                    if not my_team and existing:
+                    if not my_team and existing and existing.get("my_team_source") == "user":
                         my_team = existing.get("my_team_id")
 
                     res = mgr.sync_espn_league(
@@ -993,6 +1329,159 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                     return
                 res = mgr.save_watchlist_note(player_name, note=note)
                 self.send_json(res)
+                return
+
+            if path == "/api/manager/news/refresh":
+                sync_rosters = bool(body.get("sync_rosters", False))
+                explicit_force = bool(body.get("force", False))
+                feed_force = explicit_force or sync_rosters
+                league_statuses = []
+
+                if not news_refresh_lock.acquire(blocking=False):
+                    self.send_json(
+                        {
+                            "ok": False,
+                            "error": "A news refresh is already in progress. Please wait.",
+                        },
+                        status=429,
+                    )
+                    return
+
+                try:
+                    global last_news_refresh_time
+                    now = time.time()
+                    if (
+                        not explicit_force
+                        and (now - last_news_refresh_time) < NEWS_REFRESH_MIN_INTERVAL
+                    ):
+                        self.send_json(
+                            {
+                                "ok": False,
+                                "error": (
+                                    "News refresh was performed recently. "
+                                    "Please wait before refreshing again."
+                                ),
+                            },
+                            status=429,
+                        )
+                        return
+
+                    manual_drafts = body.get("manual_drafts") or []
+                    if not isinstance(manual_drafts, list):
+                        self.send_json(
+                            {"ok": False, "error": "manual_drafts must be a list"}, status=400
+                        )
+                        return
+                    manual_by_id = {
+                        str(entry["league_id"]): entry["draft_state"]
+                        for entry in manual_drafts
+                        if isinstance(entry, dict)
+                        and entry.get("league_id")
+                        and isinstance(entry.get("draft_state"), dict)
+                    }
+                    if sync_rosters:
+                        all_leagues = mgr.get_leagues()
+                        current_season = str(mgr.get_current_season())
+                        for lg in all_leagues:
+                            lg_season = str(lg.get("season") or "").strip()
+                            if lg_season and lg_season != current_season:
+                                continue
+                            status_entry = sync_single_league(
+                                lg, mgr, draft_state=manual_by_id.get(str(lg["id"]))
+                            )
+                            league_statuses.append(status_entry)
+
+                    refresh_result = mgr.refresh_player_news(force=feed_force)
+
+                    last_news_refresh_time = time.time()
+                    log_event(
+                        f"📰 Refreshed player news (sync_rosters={sync_rosters}, "
+                        f"leagues={len(league_statuses)})"
+                    )
+                    self.send_json(
+                        {
+                            "ok": True,
+                            "refresh": refresh_result,
+                            "league_statuses": league_statuses,
+                        }
+                    )
+                except Exception as e:
+                    self.send_json(
+                        {
+                            "ok": False,
+                            "error": str(e),
+                            "league_statuses": league_statuses,
+                        },
+                        status=500,
+                    )
+                finally:
+                    news_refresh_lock.release()
+                return
+
+            if path == "/api/manager/leagues/team":
+                league_id = body.get("league_id")
+                team_id = body.get("team_id")
+                if not league_id or team_id is None:
+                    self.send_json(
+                        {"ok": False, "error": "Missing league_id or team_id"}, status=400
+                    )
+                    return
+                try:
+                    updated_league = mgr.set_my_team(str(league_id), str(team_id))
+                    self.send_json({"ok": True, "league": updated_league})
+                except ValueError as ve:
+                    self.send_json({"ok": False, "error": str(ve)}, status=400)
+                except Exception as e:
+                    self.send_json({"ok": False, "error": str(e)}, status=500)
+                return
+
+            if path == "/api/manager/news/summary":
+                if not isinstance(body, dict):
+                    self.send_json(
+                        {"ok": False, "error": "Request body must be a JSON object"}, status=400
+                    )
+                    return
+
+                name = str(body.get("name") or body.get("player_name") or "").strip()
+                if not is_safe_player_name(name):
+                    self.send_json(
+                        {
+                            "ok": False,
+                            "error": "Invalid or missing player name. Must be non-empty and safe string.",
+                        },
+                        status=400,
+                    )
+                    return
+
+                model = body.get("model")
+                if model is None or model == "":
+                    model = DEFAULT_AI_MODEL
+                else:
+                    model = str(model).strip().lower()
+                    if model not in ALLOWED_AI_MODELS:
+                        self.send_json(
+                            {
+                                "ok": False,
+                                "error": f"Invalid model '{model}'. Allowed models: {sorted(list(ALLOWED_AI_MODELS))}",
+                            },
+                            status=400,
+                        )
+                        return
+
+                try:
+                    summary = mgr.get_player_news_summary(name, model=model)
+                    self.send_json({"ok": True, "summary": summary})
+                except Exception as e:
+                    self.send_json({"ok": False, "error": str(e)}, status=500)
+                return
+
+            if path in ("/api/manager/news/summaries/clear", "/api/manager/news/clear"):
+                try:
+                    cleared_count = mgr.clear_player_news_summaries()
+                    log_event(f"🧹 Cleared {cleared_count} player news summaries")
+                    self.send_json({"ok": True, "cleared": cleared_count})
+                except Exception as e:
+                    self.send_json({"ok": False, "error": str(e)}, status=500)
                 return
 
             if path == "/api/manager/player/details":
