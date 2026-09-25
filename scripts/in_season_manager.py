@@ -3756,13 +3756,14 @@ def get_team_view_data(
     league_id: str,
     team_id: str | None = None,
     db_path: str = DB_PATH,
+    snapshot_date: str | None = None,
 ) -> dict[str, Any]:
     """Provides complete Team View details: starters, bench, IR, taxi,
 
     injury alerts, start/sit optimization recommendations, and drop candidates.
     """
     init_db(db_path)
-    rosters = get_roster_snapshots(league_id, db_path=db_path)
+    rosters = get_roster_snapshots(league_id, snapshot_date=snapshot_date, db_path=db_path)
     if not rosters:
         return {"error": f"No roster data found for league {league_id}"}
 

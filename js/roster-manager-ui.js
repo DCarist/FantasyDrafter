@@ -87,6 +87,24 @@ if (typeof window !== 'undefined' && !window.global) {
     if (leagues.length === 0) {
       optionsHtml = '<option value="">(No Leagues Synced)</option>';
     }
+    if (s.currentView === 'news') {
+      const meta = s.newsMeta || {};
+      const totalTracked = meta.unique_players ?? 0;
+      const includedLeagues = meta.included_leagues || [];
+      const includedCount = includedLeagues.length > 0 ? includedLeagues.length : leagues.length;
+      return `
+        <div class="manager-sub-header news-sub-header">
+          <div class="sub-header-left">
+            <span style="font-weight:700; color:var(--text)">🌐 All Synced Leagues:</span>
+            <span class="meta" style="font-size:12.5px; color:var(--text-bright)">Aggregated feed tracking ${includedCount} verified ${includedCount === 1 ? 'league' : 'leagues'} (${totalTracked} portfolio players)</span>
+          </div>
+          <div class="sub-header-right">
+            <button type="button" class="act" onclick="global.inSeasonManager.seedDemoData()" title="Generate realistic sample leagues with authentic rosters and news">🌱 Seed Demo Leagues</button>
+            <button type="button" class="act primary news-sync-all-btn" onclick="global.refreshActiveManagerView()" title="Sync all monitored league rosters and fetch latest news updates">🔄 Sync All Rosters & News</button>
+          </div>
+        </div>
+      `;
+    }
 
     const curLeague = leagues.find((l) => l.id === activeId);
     const platName = curLeague?.platform ? curLeague.platform.toUpperCase() : 'FANTASY';
@@ -659,6 +677,29 @@ if (typeof window !== 'undefined' && !window.global) {
     const providerStatus = meta.provider_status || {};
 
     // Status & Error Banners
+    let syncFeedbackHtml = '';
+    if (s.isNewsSyncing) {
+      syncFeedbackHtml = `
+        <div class="news-banner news-syncing-banner" id="news_syncing_banner">
+          🔄 <b>Syncing Portfolio:</b> Synchronizing rosters across all monitored leagues and refreshing news feeds...
+        </div>
+      `;
+    } else if (s.newsSyncNotice) {
+      if (s.newsSyncNotice.type === 'success') {
+        syncFeedbackHtml = `
+          <div class="news-banner news-success-banner" id="news_sync_success_banner">
+            ✅ <b>Portfolio Sync Complete:</b> ${esc(s.newsSyncNotice.message)}
+          </div>
+        `;
+      } else if (s.newsSyncNotice.type === 'warn') {
+        syncFeedbackHtml = `
+          <div class="news-banner news-warning-banner" id="news_sync_warn_banner">
+            ⚠️ <b>Sync Notice:</b> ${esc(s.newsSyncNotice.message)}
+          </div>
+        `;
+      }
+    }
+
     let statusBannerHtml = '';
     if (!s.isServerOnline) {
       statusBannerHtml = `
@@ -951,7 +992,9 @@ if (typeof window !== 'undefined' && !window.global) {
       <div class="news-container">
         <div class="news-header-bar">
           <h2>📰 Player News Aggregator</h2>
+          <button type="button" class="act primary news-sync-all-btn" onclick="global.refreshActiveManagerView()" title="Sync all monitored league rosters and fetch latest news updates">🔄 Sync All Rosters & News</button>
         </div>
+        ${syncFeedbackHtml}
         ${statusBannerHtml}
         ${summaryStatsHtml}
         ${excludedPanelHtml}
@@ -1360,20 +1403,23 @@ if (typeof window !== 'undefined' && !window.global) {
   // Event handlers
   global.refreshActiveManagerView = async () => {
     const v = global.inSeasonState.currentView;
-    const syncBtn =
-      typeof document !== 'undefined' && typeof document.querySelector === 'function'
-        ? document.querySelector('.manager-sub-header .act.primary')
-        : null;
-    const origText = syncBtn ? syncBtn.textContent : '';
-    if (syncBtn) {
-      syncBtn.disabled = true;
-      syncBtn.textContent = '🔄 Syncing...';
+    const syncBtns =
+      typeof document !== 'undefined' && typeof document.querySelectorAll === 'function'
+        ? Array.from(
+            document.querySelectorAll('.manager-sub-header .act.primary, .news-sync-all-btn'),
+          )
+        : [];
+    const origTexts = syncBtns.map((b) => b.textContent);
+    for (const btn of syncBtns) {
+      btn.disabled = true;
+      btn.textContent = v === 'news' ? '🔄 Syncing All Rosters & News...' : '🔄 Syncing...';
     }
 
     try {
       if (v === 'news') {
-        // News Sync Now calls one POST refresh with sync_rosters=true
-        await global.inSeasonManager.refreshNews(true);
+        global.inSeasonState.isNewsSyncing = true;
+        renderManagerView();
+        await global.inSeasonManager.refreshNews(true, true);
       } else {
         if (global.inSeasonState.activeLeagueId) {
           const syncRes = await global.inSeasonManager.syncLeague(
@@ -1390,11 +1436,15 @@ if (typeof window !== 'undefined' && !window.global) {
         else if (v === 'rankings') await global.inSeasonManager.fetchPowerRankings();
       }
     } finally {
-      if (syncBtn) {
-        syncBtn.disabled = false;
-        syncBtn.textContent = origText;
-      }
+      global.inSeasonState.isNewsSyncing = false;
       renderManagerView();
+      for (let i = 0; i < syncBtns.length; i++) {
+        if (syncBtns[i]) {
+          syncBtns[i].disabled = false;
+          syncBtns[i].textContent =
+            origTexts[i] || (v === 'news' ? '🔄 Sync All Rosters & News' : '🔄 Sync Now');
+        }
+      }
     }
   };
 

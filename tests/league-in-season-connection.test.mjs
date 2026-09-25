@@ -536,6 +536,16 @@ uiSandbox.inSeasonState.currentView = 'news';
 await uiSandbox.refreshActiveManagerView();
 eq(newsRefreshCalls, 1, 'News Sync Now triggers news refresh');
 eq(refreshSyncRostersVal, true, 'News Sync Now explicitly sets sync_rosters=true');
+uiSandbox.renderManagerView();
+const newsSubHeaderHtml = managerView.innerHTML;
+assert(
+  newsSubHeaderHtml.includes('All Synced Leagues'),
+  'News tab displays portfolio-wide All Synced Leagues subheader instead of single active league',
+);
+assert(
+  newsSubHeaderHtml.includes('Sync All Rosters & News'),
+  'News tab provides unambiguous Sync All Rosters & News action',
+);
 
 // Stale opening triggers refreshNews with sync_rosters=false
 newsRefreshCalls = 0;

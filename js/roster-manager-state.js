@@ -30,6 +30,8 @@ if (typeof window !== 'undefined' && !window.global) {
     lastNewsSyncTimestamp: null,
     newsRefreshError: null,
     newsLeagueStatuses: [],
+    newsSyncNotice: null,
+    isNewsSyncing: false,
     isNewsRefreshing: false,
     waivers: [],
     waiverFilters: {
@@ -71,6 +73,7 @@ if (typeof window !== 'undefined' && !window.global) {
             inSeasonState.newsLeagueStatuses = Array.isArray(cached.newsLeagueStatuses)
               ? cached.newsLeagueStatuses
               : [];
+            inSeasonState.newsSyncNotice = cached.newsSyncNotice || null;
             inSeasonState.waivers = Array.isArray(cached.waivers) ? cached.waivers : [];
             inSeasonState.waiverFilters = {
               leagueId: cached.waiverFilters?.leagueId || 'all',
@@ -108,6 +111,7 @@ if (typeof window !== 'undefined' && !window.global) {
           lastNewsSyncTimestamp: inSeasonState.lastNewsSyncTimestamp,
           newsRefreshError: inSeasonState.newsRefreshError,
           newsLeagueStatuses: inSeasonState.newsLeagueStatuses,
+          newsSyncNotice: inSeasonState.newsSyncNotice,
           waivers: inSeasonState.waivers,
           waiverFilters: inSeasonState.waiverFilters,
           watchlist: inSeasonState.watchlist,
@@ -284,7 +288,7 @@ if (typeof window !== 'undefined' && !window.global) {
     return { news: inSeasonState.news, meta: inSeasonState.newsMeta };
   }
 
-  async function refreshNews(syncRosters = false) {
+  async function refreshNews(syncRosters = false, force = false) {
     inSeasonState.isNewsRefreshing = true;
     inSeasonState.loading = true;
     try {
@@ -315,6 +319,7 @@ if (typeof window !== 'undefined' && !window.global) {
       }
       const res = await apiRequest('/api/manager/news/refresh', 'POST', {
         sync_rosters: Boolean(syncRosters),
+        force: Boolean(force || syncRosters),
         manual_drafts: manualDrafts,
       });
       const refreshData = res?.refresh || {};
@@ -349,6 +354,31 @@ if (typeof window !== 'undefined' && !window.global) {
         leagueId: inSeasonState.newsLeagueFilter,
         offset: 0,
       });
+
+      if (res?.ok) {
+        if (syncRosters) {
+          const syncedCount = inSeasonState.newsLeagueStatuses.filter((st) => st.ok).length;
+          const totalCount =
+            inSeasonState.newsLeagueStatuses.length || inSeasonState.leagues.length;
+          const uniquePlayers = inSeasonState.newsMeta?.unique_players ?? 0;
+          const itemsIngested = refreshData.items_ingested ?? 0;
+          const timeStr = new Date().toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          });
+          inSeasonState.newsSyncNotice = {
+            type: 'success',
+            message: `Synchronized rosters across ${syncedCount} of ${totalCount} leagues (${uniquePlayers} players monitored). ${itemsIngested > 0 ? `${itemsIngested} new stories ingested.` : 'News feeds are up to date.'} (at ${timeStr})`,
+          };
+        }
+      } else if (res && !res.ok && res.status === 429) {
+        inSeasonState.newsSyncNotice = {
+          type: 'warn',
+          message: 'News was just refreshed. Please wait 2 seconds before syncing again.',
+        };
+      }
+
       saveLocalCache();
       return feedSucceeded
         ? res

@@ -350,7 +350,7 @@ from scripts import in_season_manager as mgr
 mgr.clear_projection_cache()
 
 nifty_tv = mgr.get_team_view_data('league_1789304413980_1ml7l')
-sportz_tv = mgr.get_team_view_data('league_1789957409670_oqnz8')
+sportz_tv = mgr.get_team_view_data('league_1789957409670_oqnz8', snapshot_date='2026-09-24')
 
 print(json.dumps({
     "nifty_ctx": nifty_tv.get("recommendation_context", {}),
