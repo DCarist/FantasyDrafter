@@ -227,7 +227,13 @@ def init_db(db_path: str = DB_PATH) -> None:
 
 def load_players_data() -> list[dict[str, Any]]:
     """Loads player dataset from data/players-data.json with caching."""
-    global _PLAYERS_CACHE, _PLAYER_BY_NAME, _DEPTH_CHARTS_CACHE, _SCHEDULES_CACHE, _BYES_CACHE
+    global \
+        _PLAYERS_CACHE, \
+        _PLAYER_BY_NAME, \
+        _DEPTH_CHARTS_CACHE, \
+        _SCHEDULES_CACHE, \
+        _BYES_CACHE, \
+        _INJURIES_UPDATED_DATE
     if _PLAYERS_CACHE is not None:
         return _PLAYERS_CACHE
 
@@ -4222,6 +4228,8 @@ def get_league_power_rankings(
         composite_score = starter_power * 0.7 + depth_power * 0.3
 
         team_pos_totals: dict[str, float] = dict(pos_totals)
+        for pos in ("QB", "RB", "WR", "TE"):
+            league_pos_scores[pos].append(team_pos_totals[pos])
         t_id_str = str(r.get("team_id", ""))
         team_evaluations.append(
             {
@@ -4254,8 +4262,10 @@ def get_league_power_rankings(
 
     # Assign ranks and tiers
     total_teams = len(team_evaluations)
+    sorted_league_pos_scores = {
+        pos: sorted(league_pos_scores[pos]) for pos in ("QB", "RB", "WR", "TE")
+    }
     team_room_grades: dict[str, dict[str, dict[str, Any]]] = {}
-
     for idx, t in enumerate(team_evaluations):
         t_id = str(t.get("team_id", ""))
         rank = idx + 1
@@ -4279,7 +4289,7 @@ def get_league_power_rankings(
         pt_dict: dict[str, float] = pt if isinstance(pt, dict) else {}
 
         for pos in ("QB", "RB", "WR", "TE"):
-            all_scores = sorted(league_pos_scores[pos])
+            all_scores = sorted_league_pos_scores[pos]
             val = float(pt_dict.get(pos, 0.0))
             less_count = sum(1 for s in all_scores if s < val)
             percentile = (

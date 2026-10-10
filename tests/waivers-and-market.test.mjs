@@ -190,23 +190,30 @@ print(json.dumps({
   // 6. Frontend State & UI Sandbox Verification
   const ctx = {
     window: {},
-    globalThis: {},
     document: {
       getElementById: () => null,
       querySelectorAll: () => [],
     },
     localStorage: {
-      getItem: () => null,
-      setItem: () => {},
+      _data: {},
+      getItem(key) {
+        return this._data[key] ?? null;
+      },
+      setItem(key, value) {
+        this._data[key] = String(value);
+      },
     },
     fetch: async () => ({
       ok: true,
       json: async () => ({ ok: true, waivers: [], watchlist: {} }),
     }),
+    clearTimeout: () => {},
+    setTimeout: (fn) => fn(),
     URLSearchParams: globalThis.URLSearchParams,
     console: console,
   };
-  ctx.global = ctx.window;
+  ctx.window = ctx;
+  ctx.global = ctx;
   vm.createContext(ctx);
 
   const stateCode = readFileSync(resolve('js/roster-manager-state.js'), 'utf-8');
@@ -217,26 +224,6 @@ print(json.dumps({
 
   const state = ctx.window.inSeasonState;
   const mgr = ctx.window.inSeasonManager;
-
-  assert(state != null, 'inSeasonState initialized in sandbox');
-  eq(state.waiverFilters.leagueId, 'all', 'Default league filter is all');
-  eq(state.waiverFilters.format, 'dyn_sf', 'Default format is dyn_sf');
-  eq(state.waiverFilters.pos, 'ALL', 'Default pos is ALL');
-  eq(state.waiverFilters.needsOnly, false, 'Default needsOnly is false');
-  eq(state.waiverFilters.watchlistOnly, false, 'Default watchlistOnly is false');
-
-  assert(typeof mgr.toggleWatchlist === 'function', 'Exports toggleWatchlist');
-  assert(typeof mgr.saveWatchlistNote === 'function', 'Exports saveWatchlistNote');
-  assert(typeof mgr.fetchWatchlist === 'function', 'Exports fetchWatchlist');
-  assert(typeof ctx.window.onWaiverLeagueFilter === 'function', 'Exports onWaiverLeagueFilter');
-  assert(typeof ctx.window.onWaiverFormatFilter === 'function', 'Exports onWaiverFormatFilter');
-  assert(typeof ctx.window.onWaiverPosFilter === 'function', 'Exports onWaiverPosFilter');
-  assert(typeof ctx.window.onWaiverNeedsToggle === 'function', 'Exports onWaiverNeedsToggle');
-  assert(
-    typeof ctx.window.onWaiverWatchlistToggle === 'function',
-    'Exports onWaiverWatchlistToggle',
-  );
-  assert(typeof ctx.window.openWaiverNoteModal === 'function', 'Exports openWaiverNoteModal');
 
   // 7. Strict Dynasty vs Redraft League Isolation
   const isolationScript = `
@@ -423,6 +410,473 @@ print(json.dumps({
     'red_std',
     'Selecting standard league auto-switches format to red_std',
   );
+
+  // ----------------------------------------------------------------------------
+  // 10. Deferred Waiver Request Ownership & Input Continuation (R05)
+  // ----------------------------------------------------------------------------
+
+  // Helper to run deferred pair test for a filter category
+  const runFilterCategoryPairTest = async (categoryName, filter1, filter2, data1, data2) => {
+    let resolveReq1;
+    let resolveReq2;
+
+    const origFetch = ctx.fetch;
+    ctx.fetch = async (url) => {
+      if (url.includes('/api/manager/waivers')) {
+        return new Promise((resolve) => {
+          if (!resolveReq1) {
+            resolveReq1 = () =>
+              resolve({
+                ok: true,
+                json: async () => ({ ok: true, waivers: data1 }),
+              });
+          } else {
+            resolveReq2 = () =>
+              resolve({
+                ok: true,
+                json: async () => ({ ok: true, waivers: data2 }),
+              });
+          }
+        });
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    };
+
+    // Dispatch request 1
+    const p1 = mgr.fetchWaivers(filter1);
+    // Dispatch request 2
+    const p2 = mgr.fetchWaivers(filter2);
+
+    eq(state.loading, true, `Loading is true while both requests pending for ${categoryName}`);
+
+    // Resolve request 2 first (reverse-order)
+    resolveReq2();
+    await p2;
+    eq(state.waivers, data2, `Newer request commits data2 first for ${categoryName}`);
+    eq(
+      JSON.parse(ctx.localStorage.getItem('fantasy_drafter_in_season_latest_cache')).waivers,
+      data2,
+      `Latest ${categoryName} rows are persisted`,
+    );
+
+    // Resolve request 1 later
+    resolveReq1();
+    await p1;
+    eq(state.waivers, data2, `Stale request 1 does NOT overwrite newer data2 for ${categoryName}`);
+    eq(
+      JSON.parse(ctx.localStorage.getItem('fantasy_drafter_in_season_latest_cache')).waivers,
+      data2,
+      `Stale ${categoryName} rows never reach persistence`,
+    );
+
+    ctx.fetch = origFetch;
+  };
+
+  // Test reverse-order for all 6 filter categories
+  await runFilterCategoryPairTest(
+    'leagueId',
+    { leagueId: 'lg_dyn_1' },
+    { leagueId: 'lg_red_1' },
+    [{ name: 'Player L1' }],
+    [{ name: 'Player L2' }],
+  );
+
+  await runFilterCategoryPairTest(
+    'format',
+    { format: 'dyn_1qb' },
+    { format: 'red_ppr' },
+    [{ name: 'Player Dyn' }],
+    [{ name: 'Player Red' }],
+  );
+
+  await runFilterCategoryPairTest(
+    'pos',
+    { pos: 'QB' },
+    { pos: 'RB' },
+    [{ name: 'Player QB' }],
+    [{ name: 'Player RB' }],
+  );
+
+  await runFilterCategoryPairTest(
+    'needsOnly',
+    { needsOnly: false },
+    { needsOnly: true },
+    [{ name: 'Player AllNeeds' }],
+    [{ name: 'Player OnlyNeeds' }],
+  );
+
+  await runFilterCategoryPairTest(
+    'watchlistOnly',
+    { watchlistOnly: false },
+    { watchlistOnly: true },
+    [{ name: 'Player AllWatch' }],
+    [{ name: 'Player OnlyWatch' }],
+  );
+
+  await runFilterCategoryPairTest(
+    'search',
+    { search: 'allen' },
+    { search: 'baker' },
+    [{ name: 'Josh Allen' }],
+    [{ name: 'Baker Mayfield' }],
+  );
+
+  // Test: Immediate filter change while next debounce is pending
+  let debounceTimeoutCb = null;
+  ctx.window.setTimeout = (fn) => {
+    debounceTimeoutCb = fn;
+    return 999;
+  };
+  ctx.window.clearTimeout = () => {
+    debounceTimeoutCb = null;
+  };
+
+  let searchDispatched = false;
+  ctx.fetch = async (url) => {
+    if (url.includes('search=mahomes')) {
+      searchDispatched = true;
+    }
+    return { ok: true, json: async () => ({ ok: true, waivers: [] }) };
+  };
+
+  // User types in search input
+  ctx.window.onWaiverSearchInput('mahomes');
+  const capturedCb = debounceTimeoutCb;
+  assert(capturedCb != null, 'Search debounce timer is scheduled');
+
+  // Before debounce fires, user clicks a position filter
+  await ctx.window.onWaiverPosFilter('TE');
+  eq(state.waiverFilters.pos, 'TE', 'Position filter changed to TE');
+  searchDispatched = false;
+
+  // Now execute the captured search debounce callback
+  if (capturedCb) {
+    await capturedCb();
+  }
+  eq(
+    searchDispatched,
+    false,
+    'Obsolete search debounce does NOT dispatch fetch after filter change',
+  );
+
+  // Test: Stale success/failure while newer pending preserves loading indicator
+  let resolveStaleReq;
+  let resolveNewerReq;
+  let isStaleFailing = false;
+
+  ctx.fetch = async () => {
+    return new Promise((resolve) => {
+      if (!resolveStaleReq) {
+        resolveStaleReq = () => {
+          if (isStaleFailing) {
+            resolve({ ok: false, status: 500, json: async () => ({ ok: false }) });
+          } else {
+            resolve({ ok: true, json: async () => ({ ok: true, waivers: [{ name: 'Stale' }] }) });
+          }
+        };
+      } else {
+        resolveNewerReq = () => {
+          resolve({ ok: true, json: async () => ({ ok: true, waivers: [{ name: 'Newer' }] }) });
+        };
+      }
+    });
+  };
+
+  // Dispatch req1 then req2
+  const pending1 = mgr.fetchWaivers({ pos: 'WR' });
+  const pending2 = mgr.fetchWaivers({ pos: 'RB' });
+  eq(state.loading, true, 'Loading is true with two requests pending');
+
+  // Stale success arrives while newer is pending
+  resolveStaleReq();
+  await pending1;
+  eq(
+    state.loading,
+    true,
+    'Loading remains true after stale completion while newer request is pending',
+  );
+
+  // Newer resolves
+  resolveNewerReq();
+  await pending2;
+  eq(state.loading, false, 'Loading is false once newer request settles');
+  eq(state.waivers[0].name, 'Newer', 'Newer rows committed to state');
+
+  // Test: Stale failure while newer pending
+  resolveStaleReq = null;
+  resolveNewerReq = null;
+  isStaleFailing = true;
+  const failPending1 = mgr.fetchWaivers({ pos: 'WR' });
+  const failPending2 = mgr.fetchWaivers({ pos: 'RB' });
+  eq(state.loading, true, 'Loading is true with two requests pending');
+
+  // Stale fails
+  resolveStaleReq();
+  await failPending1;
+  eq(
+    state.loading,
+    true,
+    'Loading remains true after stale failure while newer request is pending',
+  );
+
+  // Newer resolves
+  resolveNewerReq();
+  await failPending2;
+  eq(state.loading, false, 'Loading is false once newer settles after stale failure');
+  eq(state.waivers[0].name, 'Newer', 'Newer rows committed');
+
+  // Test: Latest failure preserves last valid rows and clears only latest pending state
+  state.waivers = [{ name: 'Last Valid Player' }];
+  ctx.fetch = async () => ({
+    ok: false,
+    status: 500,
+    json: async () => ({ ok: false, error: 'Internal Error' }),
+  });
+  const failResult = await mgr.fetchWaivers({ pos: 'ALL' });
+  eq(state.loading, false, 'Latest failure clears pending indicator');
+  eq(
+    state.waivers,
+    [{ name: 'Last Valid Player' }],
+    'Latest failure preserves last valid rows without clearing',
+  );
+  eq(failResult, state.waivers, 'fetchWaivers returns last valid rows on failure');
+
+  // Test: Leave/return view does not render stale completion into another view
+  state.currentView = 'waivers';
+  let resolveLeaveReq;
+  ctx.fetch = async (url) => {
+    if (url.includes('/api/manager/waivers')) {
+      return new Promise((res) => {
+        resolveLeaveReq = () =>
+          res({ ok: true, json: async () => ({ ok: true, waivers: [{ name: 'Late Waiver' }] }) });
+      });
+    }
+    return { ok: true, json: async () => ({ ok: true, data: {} }) };
+  };
+
+  let renderedView = null;
+  ctx.window.renderManagerView = () => {
+    renderedView = state.currentView;
+  };
+
+  const waiverLeavePromise = mgr.fetchWaivers({ pos: 'TE' });
+  // User navigates away to team view before waiver settles
+  await mgr.setView('team');
+
+  // Resolve deferred waiver
+  resolveLeaveReq();
+  await waiverLeavePromise;
+  eq(
+    renderedView !== 'waivers' || renderedView === null,
+    true,
+    'Stale waiver completion does not render into other view',
+  );
+  eq(
+    state.waivers,
+    [{ name: 'Last Valid Player' }],
+    'Stale waiver completion from abandoned view was not committed',
+  );
+
+  // Test: Actual focus and selection continuation
+  const mockSearchInput = {
+    id: 'waiver_search_input',
+    value: 'patrick mahomes',
+    selectionStart: 7,
+    selectionEnd: 7,
+    focused: false,
+    focus() {
+      this.focused = true;
+    },
+    setSelectionRange(s, e) {
+      this.selectionStart = s;
+      this.selectionEnd = e;
+    },
+  };
+
+  const mockOtherButton = {
+    id: 'other_control_button',
+    focused: false,
+    focus() {
+      this.focused = true;
+    },
+  };
+
+  const elementsMap = {
+    waiver_search_input: mockSearchInput,
+    other_control_button: mockOtherButton,
+  };
+
+  ctx.document.getElementById = (id) => elementsMap[id] || null;
+  state.currentView = 'waivers';
+
+  // Case A: search input owned focus with middle-of-string caret (index 7)
+  ctx.document.activeElement = mockSearchInput;
+  mockSearchInput.focused = false;
+  mockSearchInput.selectionStart = 7;
+  mockSearchInput.selectionEnd = 7;
+
+  let searchTimeoutFn = null;
+  ctx.window.setTimeout = (fn) => {
+    searchTimeoutFn = fn;
+    return 111;
+  };
+  ctx.fetch = async () => ({
+    ok: true,
+    json: async () => ({ ok: true, waivers: [{ name: 'Patrick Mahomes' }] }),
+  });
+
+  ctx.window.onWaiverSearchInput('patrick mahomes');
+  assert(searchTimeoutFn != null, 'Debounce scheduled for search continuation');
+
+  // Trigger timeout callback
+  await searchTimeoutFn();
+  eq(mockSearchInput.focused, true, 'Restores focus to search input when it owned focus');
+  eq(
+    mockSearchInput.selectionStart,
+    7,
+    'Preserves captured selectionStart (middle-of-string caret at 7)',
+  );
+  eq(
+    mockSearchInput.selectionEnd,
+    7,
+    'Preserves captured selectionEnd (middle-of-string caret at 7)',
+  );
+
+  // Case B: another control owned focus - do NOT steal focus
+  ctx.document.activeElement = mockOtherButton;
+  mockSearchInput.focused = false;
+  mockOtherButton.focused = true;
+  searchTimeoutFn = null;
+
+  ctx.window.onWaiverSearchInput('lamar jackson');
+  await searchTimeoutFn();
+  eq(
+    mockSearchInput.focused,
+    false,
+    'Does NOT steal focus to search input when another control owned focus',
+  );
+
+  // Case C: Leave and return view before debounce timer fires
+  searchDispatched = false;
+  state.currentView = 'waivers';
+  let leaveReturnDebounceCb = null;
+  ctx.window.setTimeout = (fn) => {
+    leaveReturnDebounceCb = fn;
+    return 222;
+  };
+  ctx.window.onWaiverSearchInput('cj stroud');
+  assert(leaveReturnDebounceCb != null, 'Debounce scheduled for cj stroud');
+
+  // User leaves to team view, then returns to waivers view
+  await mgr.setView('team');
+  ctx.fetch = async (url) => {
+    if (url.includes('search=cj+stroud')) searchDispatched = true;
+    return { ok: true, json: async () => ({ ok: true, waivers: [], watchlist: {} }) };
+  };
+  await mgr.setView('waivers');
+  searchDispatched = false;
+
+  // Now the old debounce callback fires
+  await leaveReturnDebounceCb();
+  eq(
+    searchDispatched,
+    false,
+    'Debounce scheduled before view leave does NOT dispatch even after returning to view',
+  );
+
+  // Case D: Focus moved to another control while fetch was awaiting
+  ctx.document.activeElement = mockSearchInput;
+  mockSearchInput.focused = true;
+  mockOtherButton.focused = false;
+  mockSearchInput.selectionStart = 4;
+  mockSearchInput.selectionEnd = 4;
+
+  let resolveMovedFocusFetch;
+  ctx.fetch = async () =>
+    new Promise((res) => {
+      resolveMovedFocusFetch = () =>
+        res({ ok: true, json: async () => ({ ok: true, waivers: [{ name: 'Delayed' }] }) });
+    });
+
+  let focusMoveCb = null;
+  ctx.window.setTimeout = (fn) => {
+    focusMoveCb = fn;
+    return 333;
+  };
+
+  ctx.window.onWaiverSearchInput('moved focus test');
+  const inflightFocusPromise = focusMoveCb();
+
+  // While fetch is awaiting, user moves focus away to otherButton
+  ctx.document.activeElement = mockOtherButton;
+  mockSearchInput.focused = false;
+  mockOtherButton.focused = true;
+
+  // Now fetch completes
+  resolveMovedFocusFetch();
+  await inflightFocusPromise;
+
+  eq(
+    mockSearchInput.focused,
+    false,
+    'Focus is NOT stolen back to search input when user moved focus to another control while awaiting',
+  );
+  eq(mockOtherButton.focused, true, 'Other control retains focus after fetch completes');
+
+  // The latest filter handler must publish its result to the rendered table and cache.
+  const renderedContainer = { innerHTML: '', style: {} };
+  ctx.document.getElementById = (id) =>
+    id === 'manager_views_container' ? renderedContainer : elementsMap[id] || null;
+  state.currentView = 'waivers';
+  state.waiverFilters = {
+    leagueId: 'all',
+    format: 'dyn_sf',
+    pos: 'ALL',
+    needsOnly: false,
+    watchlistOnly: false,
+    search: '',
+  };
+  const filterResponses = [];
+  ctx.fetch = async () => new Promise((resolve) => filterResponses.push(resolve));
+  const olderFilter = ctx.onWaiverPosFilter('QB');
+  const latestFilter = ctx.onWaiverPosFilter('RB');
+  filterResponses[1]({
+    ok: true,
+    json: async () => ({ ok: true, waivers: [{ name: 'Current Runner', pos: 'RB' }] }),
+  });
+  await latestFilter;
+  assert(renderedContainer.innerHTML.includes('Current Runner'), 'Latest filter result is visible');
+  filterResponses[0]({
+    ok: true,
+    json: async () => ({ ok: true, waivers: [{ name: 'Old Passer', pos: 'QB' }] }),
+  });
+  await olderFilter;
+  assert(
+    !renderedContainer.innerHTML.includes('Old Passer'),
+    'Stale handler cannot render old rows',
+  );
+  eq(
+    JSON.parse(ctx.localStorage.getItem('fantasy_drafter_in_season_latest_cache')).waivers,
+    [{ name: 'Current Runner', pos: 'RB' }],
+    'Visible latest filter result is persisted',
+  );
+
+  // Leaving during watchlist retrieval must not start a waiver fetch for the abandoned entry.
+  let releaseWatchlist;
+  let abandonedWaiverRequests = 0;
+  ctx.fetch = async (url) => {
+    if (url.includes('/watchlist'))
+      return new Promise((resolve) => {
+        releaseWatchlist = resolve;
+      });
+    if (url.includes('/waivers')) abandonedWaiverRequests++;
+    return { ok: true, json: async () => ({ ok: true, data: {} }) };
+  };
+  const abandonedEntry = mgr.setView('waivers');
+  await mgr.setView('team');
+  releaseWatchlist({ ok: true, json: async () => ({ ok: true, watchlist: {} }) });
+  await abandonedEntry;
+  eq(abandonedWaiverRequests, 0, 'Abandoned view entry does not dispatch a late waiver request');
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }

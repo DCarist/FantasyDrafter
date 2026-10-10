@@ -1127,21 +1127,6 @@ if (typeof window !== 'undefined' && !window.global) {
     }
     posPillsHtml += '</div>';
 
-    function normalizePlayerName(name) {
-      let str = String(name || '')
-        .toLowerCase()
-        .trim();
-      for (const ch of ['.', "'", '’', '-', ',', '/', '`']) {
-        str = str.replaceAll(ch, '');
-      }
-      for (const suffix of [' jr', ' sr', ' ii', ' iii', ' iv', ' v']) {
-        if (str.endsWith(suffix)) {
-          str = str.slice(0, -suffix.length).trim();
-        }
-      }
-      return str.split(/\s+/).join(' ');
-    }
-
     // Filter displayed waivers if needsOnly or watchlistOnly is active
     let displayedWaivers = waivers;
     if (wf.needsOnly) {
@@ -1151,12 +1136,8 @@ if (typeof window !== 'undefined' && !window.global) {
     }
     if (wf.watchlistOnly) {
       displayedWaivers = displayedWaivers.filter((item) => {
-        const pNorm = normalizePlayerName(item.name || item.player?.name);
-        return (
-          Boolean(item.is_watchlisted) ||
-          watchlist[pNorm] !== undefined ||
-          watchlist[pNorm.replace(/\s+/g, '')] !== undefined
-        );
+        const pNorm = global.inSeasonManager.normalizePlayerName(item.name || item.player?.name);
+        return Boolean(item.is_watchlisted) || watchlist[pNorm] !== undefined;
       });
     }
 
@@ -1169,15 +1150,12 @@ if (typeof window !== 'undefined' && !window.global) {
       const team = item.team || p.team || '';
       const score = item.score != null ? Math.round(item.score) : '—';
       const rank = item.rank != null ? `#${item.rank}` : '';
-      const normName = normalizePlayerName(name);
+      const normName = global.inSeasonManager.normalizePlayerName(name);
       const isPriority = item.is_priority;
       const isWatchlisted = Boolean(
-        item.is_watchlisted ||
-          (watchlist &&
-            (watchlist[normName] !== undefined ||
-              watchlist[normName.replace(/\s+/g, '')] !== undefined)),
+        item.is_watchlisted || (watchlist && watchlist[normName] !== undefined),
       );
-      const note = item.watchlist_note || watchlist[normName] || '';
+      const note = item.watchlist_note || watchlist?.[normName] || '';
 
       // Available leagues badges with deep-links
       let availHtml = '';
@@ -1471,6 +1449,8 @@ if (typeof window !== 'undefined' && !window.global) {
         btn.textContent = '🔄 Syncing...';
       }
 
+      const viewGeneration = global.inSeasonManager.getViewGeneration();
+      let ownerToken = global.inSeasonManager.getWaiverGeneration();
       try {
         if (s.activeLeagueId) {
           const syncRes = await global.inSeasonManager.syncLeague(s.activeLeagueId);
@@ -1481,10 +1461,21 @@ if (typeof window !== 'undefined' && !window.global) {
 
         if (v === 'team') await global.inSeasonManager.fetchTeamView();
         else if (v === 'leagues') await global.inSeasonManager.fetchLeagues();
-        else if (v === 'waivers') await global.inSeasonManager.fetchWaivers();
-        else if (v === 'rankings') await global.inSeasonManager.fetchPowerRankings();
+        else if (v === 'waivers') {
+          if (viewGeneration !== global.inSeasonManager.getViewGeneration()) return;
+          const request = global.inSeasonManager.fetchWaivers();
+          ownerToken = global.inSeasonManager.getWaiverGeneration();
+          await request;
+        } else if (v === 'rankings') await global.inSeasonManager.fetchPowerRankings();
       } finally {
-        renderManagerView();
+        if (
+          s.currentView === v &&
+          (v !== 'waivers' ||
+            (viewGeneration === global.inSeasonManager.getViewGeneration() &&
+              ownerToken === global.inSeasonManager.getWaiverGeneration()))
+        ) {
+          renderManagerView();
+        }
         for (let i = 0; i < syncBtns.length; i++) {
           if (syncBtns[i]) {
             syncBtns[i].disabled = false;
@@ -2290,6 +2281,7 @@ if (typeof window !== 'undefined' && !window.global) {
     const modal = document.getElementById('playerModalbox');
     const overlay = document.getElementById('playerOverlay');
     if (!modal || !overlay) return;
+    if (currentModalKind !== 'dossier') return;
 
     const d = global.inSeasonState.activePlayerDetails;
     if (!d?.player) return;
@@ -2297,7 +2289,7 @@ if (typeof window !== 'undefined' && !window.global) {
     const p = d.player;
     const activeTab = global.inSeasonState.activePlayerModalTab || 'overview';
 
-    const normName = normalizePlayerName(p.name);
+    const normName = global.inSeasonManager.normalizePlayerName(p.name);
     const isWatchlisted = Boolean(
       p.is_watchlisted || global.inSeasonState.watchlist[normName] !== undefined,
     );
@@ -2417,8 +2409,24 @@ if (typeof window !== 'undefined' && !window.global) {
     `;
   }
 
+  let modalSessionId = 0;
+  let currentModalKind = null;
+  let currentModalPlayer = null;
+
   global.openPlayerModal = async (playerName, initialTab = 'overview') => {
+    const sessionId = ++modalSessionId;
+    currentModalKind = 'dossier';
+    currentModalPlayer = playerName;
     if (typeof global._bumpAiSummaryEpoch === 'function') global._bumpAiSummaryEpoch();
+
+    const initialCacheGen = global.inSeasonManager.getDetailsCacheGeneration();
+
+    global.inSeasonState.activePlayerModalTab = initialTab || 'overview';
+    if (global.inSeasonState.activePlayerDetails) {
+      global.inSeasonState.activePlayerDetails.ai_summary_loading = false;
+      global.inSeasonState.activePlayerDetails = null;
+    }
+
     const modal = document.getElementById('playerModalbox');
     const overlay = document.getElementById('playerOverlay');
     if (!modal || !overlay) return;
@@ -2433,12 +2441,32 @@ if (typeof window !== 'undefined' && !window.global) {
     overlay.style.display = 'flex';
     overlay.classList.add('show');
 
-    const details = await global.inSeasonManager.fetchPlayerDetails(playerName);
-    if (!details?.player) {
+    if (typeof global.inSeasonManager?.migrateWatchlistNotes === 'function') {
+      global.inSeasonManager.migrateWatchlistNotes([playerName]);
+    }
+
+    let details = await global.inSeasonManager.fetchPlayerDetails(playerName);
+
+    if (
+      sessionId !== modalSessionId ||
+      currentModalKind !== 'dossier' ||
+      currentModalPlayer !== playerName
+    ) {
+      return;
+    }
+
+    const currentCacheGen = global.inSeasonManager.getDetailsCacheGeneration();
+    if (currentCacheGen !== initialCacheGen) {
+      details = null;
+    }
+
+    const reqNorm = global.inSeasonManager.normalizePlayerName(playerName);
+    const detailsNorm = global.inSeasonManager.normalizePlayerName(details?.player?.name);
+    if (!details?.player || detailsNorm !== reqNorm) {
       modal.innerHTML = `
         <div class="dossier-header">
           <h3>🏈 ${esc(playerName)}</h3>
-          <button class="close" onclick="global.closePlayerModal()">×</button>
+          <button type="button" class="close dossier-close-btn" onclick="global.closePlayerModal()">×</button>
         </div>
         <div style="padding:20px">
           <p class="meta">No extended dossier data found for this player.</p>
@@ -2452,7 +2480,6 @@ if (typeof window !== 'undefined' && !window.global) {
     }
 
     global.inSeasonState.activePlayerDetails = details;
-    global.inSeasonState.activePlayerModalTab = initialTab || 'overview';
     renderPlayerDossierModal();
     if ((initialTab || 'overview') === 'news' && global.inSeasonState.newsAiEnabled) {
       global.loadPlayerNewsSummary(playerName);
@@ -2460,6 +2487,14 @@ if (typeof window !== 'undefined' && !window.global) {
   };
 
   global.closePlayerModal = () => {
+    ++modalSessionId;
+    currentModalKind = null;
+    currentModalPlayer = null;
+    if (typeof global._bumpAiSummaryEpoch === 'function') global._bumpAiSummaryEpoch();
+    if (global.inSeasonState.activePlayerDetails) {
+      global.inSeasonState.activePlayerDetails.ai_summary_loading = false;
+      global.inSeasonState.activePlayerDetails = null;
+    }
     const overlay = document.getElementById('playerOverlay');
     if (overlay) {
       overlay.style.display = 'none';
@@ -2468,6 +2503,7 @@ if (typeof window !== 'undefined' && !window.global) {
   };
 
   global.setPlayerModalTab = (tabKey) => {
+    if (currentModalKind !== 'dossier') return;
     global.inSeasonState.activePlayerModalTab = tabKey;
     renderPlayerDossierModal();
     if (tabKey === 'news' && global.inSeasonState.newsAiEnabled) {
@@ -2487,33 +2523,35 @@ if (typeof window !== 'undefined' && !window.global) {
     const s = global.inSeasonState;
     if (!s.newsAiEnabled) return;
     const d = s.activePlayerDetails;
-    if (!d?.player || normalizePlayerName(d.player.name) !== normalizePlayerName(playerName))
+    if (currentModalKind !== 'dossier') return;
+    const normPlayer = global.inSeasonManager.normalizePlayerName(playerName);
+    if (!d?.player || global.inSeasonManager.normalizePlayerName(d.player.name) !== normPlayer)
       return;
     if (d.ai_summary || d.ai_summary_loading) return;
 
     aiSummaryRequestId++;
     const currentRequestId = aiSummaryRequestId;
     const targetDetails = d;
+    const targetSessionId = modalSessionId;
+    targetDetails._aiSummaryRequestId = currentRequestId;
 
     d.ai_summary_loading = true;
     renderPlayerDossierModal();
 
     try {
       const summary = await global.inSeasonManager.fetchPlayerNewsSummary(playerName);
-      // Guard against race conditions:
-      // 1. User opted out while request was in-flight (!s.newsAiEnabled)
-      // 2. A newer request was started or epoch bumped (currentRequestId !== aiSummaryRequestId)
-      // 3. Active player details object changed (s.activePlayerDetails !== targetDetails)
-      // 4. Target details player name mismatch
       if (
         !s.newsAiEnabled ||
         currentRequestId !== aiSummaryRequestId ||
+        modalSessionId !== targetSessionId ||
+        currentModalKind !== 'dossier' ||
         s.activePlayerDetails !== targetDetails ||
         !targetDetails?.player ||
-        normalizePlayerName(targetDetails.player.name) !== normalizePlayerName(playerName)
+        global.inSeasonManager.normalizePlayerName(targetDetails.player.name) !== normPlayer
       ) {
-        delete targetDetails.ai_summary;
-        targetDetails.ai_summary_loading = false;
+        if (targetDetails._aiSummaryRequestId === currentRequestId) {
+          targetDetails.ai_summary_loading = false;
+        }
         return;
       }
 
@@ -2526,12 +2564,15 @@ if (typeof window !== 'undefined' && !window.global) {
       if (
         !s.newsAiEnabled ||
         currentRequestId !== aiSummaryRequestId ||
+        modalSessionId !== targetSessionId ||
+        currentModalKind !== 'dossier' ||
         s.activePlayerDetails !== targetDetails ||
         !targetDetails?.player ||
-        normalizePlayerName(targetDetails.player.name) !== normalizePlayerName(playerName)
+        global.inSeasonManager.normalizePlayerName(targetDetails.player.name) !== normPlayer
       ) {
-        delete targetDetails.ai_summary;
-        targetDetails.ai_summary_loading = false;
+        if (targetDetails._aiSummaryRequestId === currentRequestId) {
+          targetDetails.ai_summary_loading = false;
+        }
         return;
       }
       targetDetails.ai_summary = { status: 'unavailable', error: err.message };
@@ -2543,13 +2584,37 @@ if (typeof window !== 'undefined' && !window.global) {
   };
 
   global.toggleDossierWatchlist = async (playerName) => {
-    await global.toggleWatchlist(playerName);
-    const normKey = normalizePlayerName(playerName);
-    const isNow = Boolean(global.inSeasonState.watchlist[normKey] !== undefined);
-    if (global.inSeasonState.activePlayerDetails?.player) {
+    const sessionId = modalSessionId;
+    const targetKind = currentModalKind;
+    const targetPlayer = currentModalPlayer;
+    const normKey = global.inSeasonManager.normalizePlayerName(playerName);
+
+    const togglePromise = global.inSeasonManager.toggleWatchlist(playerName);
+
+    const isNow = Boolean(global.inSeasonState.watchlist?.[normKey] !== undefined);
+    if (
+      sessionId === modalSessionId &&
+      targetKind === currentModalKind &&
+      targetPlayer === currentModalPlayer &&
+      global.inSeasonState.activePlayerDetails?.player
+    ) {
       global.inSeasonState.activePlayerDetails.player.is_watchlisted = isNow;
+      renderPlayerDossierModal();
     }
-    renderPlayerDossierModal();
+
+    const res = await togglePromise;
+
+    if (
+      sessionId === modalSessionId &&
+      targetKind === currentModalKind &&
+      targetPlayer === currentModalPlayer &&
+      global.inSeasonState.activePlayerDetails?.player
+    ) {
+      const finalIs = Boolean(global.inSeasonState.watchlist?.[normKey] !== undefined);
+      global.inSeasonState.activePlayerDetails.player.is_watchlisted = finalIs;
+      renderPlayerDossierModal();
+    }
+    return res;
   };
 
   global.openPlayerNewsModal = (playerName) => {
@@ -2914,16 +2979,51 @@ if (typeof window !== 'undefined' && !window.global) {
   };
 
   let waiverSearchTimeout = null;
+
   global.onWaiverSearchInput = (val) => {
     global.inSeasonState.waiverFilters.search = val;
     clearTimeout(waiverSearchTimeout);
+    const ownerToken = global.inSeasonManager.bumpWaiverGeneration();
+
     waiverSearchTimeout = setTimeout(async () => {
-      await global.inSeasonManager.fetchWaivers();
+      if (
+        ownerToken !== global.inSeasonManager.getWaiverGeneration() ||
+        global.inSeasonState.currentView !== 'waivers'
+      ) {
+        return;
+      }
+      const request = global.inSeasonManager.fetchWaivers();
+      const requestToken = global.inSeasonManager.getWaiverGeneration();
+      await request;
+      if (
+        requestToken !== global.inSeasonManager.getWaiverGeneration() ||
+        global.inSeasonState.currentView !== 'waivers'
+      ) {
+        return;
+      }
+
+      // Check original focused input immediately before render and capture latest caret then
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      const searchInput =
+        typeof document !== 'undefined' ? document.getElementById('waiver_search_input') : null;
+      const isStillFocused = activeEl && searchInput && activeEl === searchInput;
+      const latestStart = isStillFocused ? searchInput.selectionStart : null;
+      const latestEnd = isStillFocused ? searchInput.selectionEnd : null;
+
       renderManagerView();
-      const inp = document.getElementById('waiver_search_input');
-      if (inp) {
-        inp.focus();
-        inp.selectionStart = inp.selectionEnd = inp.value.length;
+
+      if (isStillFocused && typeof document !== 'undefined') {
+        const inp = document.getElementById('waiver_search_input');
+        if (inp && typeof inp.focus === 'function') {
+          inp.focus();
+          if (
+            latestStart != null &&
+            latestEnd != null &&
+            typeof inp.setSelectionRange === 'function'
+          ) {
+            inp.setSelectionRange(latestStart, latestEnd);
+          }
+        }
       }
     }, 250);
   };
@@ -2946,8 +3046,16 @@ if (typeof window !== 'undefined' && !window.global) {
         }
       }
     }
-    await global.inSeasonManager.fetchWaivers({ leagueId });
-    renderManagerView();
+    clearTimeout(waiverSearchTimeout);
+    const request = global.inSeasonManager.fetchWaivers({ leagueId });
+    const ownerToken = global.inSeasonManager.getWaiverGeneration();
+    await request;
+    if (
+      ownerToken === global.inSeasonManager.getWaiverGeneration() &&
+      s.currentView === 'waivers'
+    ) {
+      renderManagerView();
+    }
   };
 
   global.onWaiverFormatFilter = async (format) => {
@@ -2962,31 +3070,65 @@ if (typeof window !== 'undefined' && !window.global) {
         }
       }
     }
-    await global.inSeasonManager.fetchWaivers({ format, leagueId: s.waiverFilters.leagueId });
-    renderManagerView();
+    clearTimeout(waiverSearchTimeout);
+    const request = global.inSeasonManager.fetchWaivers({
+      format,
+      leagueId: s.waiverFilters.leagueId,
+    });
+    const ownerToken = global.inSeasonManager.getWaiverGeneration();
+    await request;
+    if (
+      ownerToken === global.inSeasonManager.getWaiverGeneration() &&
+      s.currentView === 'waivers'
+    ) {
+      renderManagerView();
+    }
   };
 
   global.onWaiverPosFilter = async (pos) => {
-    await global.inSeasonManager.fetchWaivers({ pos });
-    renderManagerView();
+    clearTimeout(waiverSearchTimeout);
+    const request = global.inSeasonManager.fetchWaivers({ pos });
+    const ownerToken = global.inSeasonManager.getWaiverGeneration();
+    await request;
+    if (
+      ownerToken === global.inSeasonManager.getWaiverGeneration() &&
+      global.inSeasonState.currentView === 'waivers'
+    ) {
+      renderManagerView();
+    }
   };
 
   global.onWaiverNeedsToggle = async () => {
+    clearTimeout(waiverSearchTimeout);
     const cur = global.inSeasonState.waiverFilters.needsOnly;
     global.inSeasonState.waiverFilters.needsOnly = !cur;
     renderManagerView();
-    await global.inSeasonManager.fetchWaivers({ needsOnly: !cur });
-    renderManagerView();
+    const request = global.inSeasonManager.fetchWaivers({ needsOnly: !cur });
+    const ownerToken = global.inSeasonManager.getWaiverGeneration();
+    await request;
+    if (
+      ownerToken === global.inSeasonManager.getWaiverGeneration() &&
+      global.inSeasonState.currentView === 'waivers'
+    ) {
+      renderManagerView();
+    }
   };
 
   global.onWaiverWatchlistToggle = async () => {
+    clearTimeout(waiverSearchTimeout);
     const cur = global.inSeasonState.waiverFilters.watchlistOnly;
     global.inSeasonState.waiverFilters.watchlistOnly = !cur;
     renderManagerView();
-    await global.inSeasonManager.fetchWaivers({ watchlistOnly: !cur });
-    renderManagerView();
+    const request = global.inSeasonManager.fetchWaivers({ watchlistOnly: !cur });
+    const ownerToken = global.inSeasonManager.getWaiverGeneration();
+    await request;
+    if (
+      ownerToken === global.inSeasonManager.getWaiverGeneration() &&
+      global.inSeasonState.currentView === 'waivers'
+    ) {
+      renderManagerView();
+    }
   };
-
   global.toggleWaiverWatchlist = async (playerName) => {
     await global.inSeasonManager.toggleWatchlist(playerName);
     renderManagerView();
@@ -2997,37 +3139,54 @@ if (typeof window !== 'undefined' && !window.global) {
     const overlay = document.getElementById('playerOverlay');
     if (!modal || !overlay) return;
 
-    const norm = playerName.toLowerCase().replace(/[^a-z0-9]/g, '');
+    ++modalSessionId;
+    currentModalKind = 'note';
+    currentModalPlayer = playerName;
+    if (typeof global._bumpAiSummaryEpoch === 'function') global._bumpAiSummaryEpoch();
+
+    if (global.inSeasonState.activePlayerDetails) {
+      global.inSeasonState.activePlayerDetails.ai_summary_loading = false;
+      global.inSeasonState.activePlayerDetails = null;
+    }
+
+    global.inSeasonManager.migrateWatchlistNotes([playerName]);
+
+    const norm = global.inSeasonManager.normalizePlayerName(playerName);
     const currentNote = global.inSeasonState.watchlist?.[norm] || '';
     const isWatchlisted = Boolean(global.inSeasonState.watchlist?.[norm] !== undefined);
 
+    modal.className = 'modal player-dossier-modal';
     modal.innerHTML = `
-      <h3>📝 Waiver Note: ${esc(playerName)}
-        <button class="close" onclick="document.getElementById('playerOverlay').style.display='none'">×</button>
-      </h3>
+      <div class="dossier-header">
+        <h3>📝 Waiver Note: ${esc(playerName)}</h3>
+        <button type="button" class="close dossier-close-btn" onclick="global.closePlayerModal()">×</button>
+      </div>
       <div style="padding:14px 0">
         <p class="meta" style="margin-top:0">Save private notes or waiver bidding targets for this player across your leagues.</p>
         <textarea id="waiver_note_textarea" class="waiver-note-input" rows="4" style="width:100%; box-sizing:border-box; background:rgba(0,0,0,0.3); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:10px; font-size:13px; resize:vertical" placeholder="e.g. Must-add if lead back is ruled out; bid $15 FAAB">${esc(currentNote)}</textarea>
         <div style="display:flex; justify-content:space-between; align-items:center; margin-top:14px">
-          <button type="button" class="act" onclick="global.toggleWaiverWatchlist('${escJs(playerName)}'); document.getElementById('playerOverlay').style.display='none';">⭐ ${isWatchlisted ? 'Un-Watchlist' : 'Add to Watchlist'}</button>
+          <button type="button" class="act" onclick="global.toggleWaiverWatchlist('${escJs(playerName)}'); global.closePlayerModal();">⭐ ${isWatchlisted ? 'Un-Watchlist' : 'Add to Watchlist'}</button>
           <div style="display:flex; gap:8px">
-            <button type="button" class="act" onclick="document.getElementById('playerOverlay').style.display='none'">Cancel</button>
+            <button type="button" class="act" onclick="global.closePlayerModal()">Cancel</button>
             <button type="button" class="act primary" onclick="global.saveWaiverNote('${escJs(playerName)}')">Save Note</button>
           </div>
         </div>
       </div>
     `;
     overlay.style.display = 'flex';
+    overlay.classList.add('show');
     const ta = document.getElementById('waiver_note_textarea');
-    if (ta) ta.focus();
+    if (ta && typeof ta.focus === 'function') ta.focus();
   };
 
   global.saveWaiverNote = async (playerName) => {
+    const sessionId = modalSessionId;
     const ta = document.getElementById('waiver_note_textarea');
     const note = ta ? ta.value.trim() : '';
     await global.inSeasonManager.saveWatchlistNote(playerName, note);
-    const overlay = document.getElementById('playerOverlay');
-    if (overlay) overlay.style.display = 'none';
+    if (sessionId === modalSessionId) {
+      global.closePlayerModal();
+    }
     renderManagerView();
   };
 

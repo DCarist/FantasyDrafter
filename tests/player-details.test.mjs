@@ -5,10 +5,14 @@
 
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import vm from 'node:vm';
 import { assert, eq, finishSuite, printSuiteHeader, resetFailures } from './test-helper.mjs';
+
+const require = createRequire(import.meta.url);
+const draftLogic = require('../draft-logic.js');
 
 resetFailures();
 printSuiteHeader('Player Details Intelligence Dossier & Matchup Engine');
@@ -224,6 +228,23 @@ print(json.dumps({
     const modalbox = createElement('playerModalbox');
     const overlay = createElement('playerOverlay');
     overlay.style.display = 'none';
+    let modalHtml = '';
+    Object.defineProperty(modalbox, 'innerHTML', {
+      get: () => modalHtml,
+      set(html) {
+        modalHtml = html;
+        const match = html.match(/<textarea id="waiver_note_textarea"[^>]*>([\s\S]*?)<\/textarea>/);
+        if (match) {
+          const textarea =
+            elements.waiver_note_textarea || createElement('waiver_note_textarea', 'textarea');
+          textarea.value = match[1]
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&quot;/g, '"')
+            .replace(/&amp;/g, '&');
+        }
+      },
+    });
 
     const doc = {
       getElementById(id) {
@@ -266,6 +287,9 @@ print(json.dumps({
       confirm: () => true,
       URLSearchParams: globalThis.URLSearchParams,
       console: console,
+      toggleWatchlist: draftLogic.toggleWatchlist,
+      isWatched: draftLogic.isWatched,
+      state: { watchlist: [101, 102], log: [{ overall: 1, playerId: 101 }] },
     };
     win.window = win;
     win.global = win;
@@ -282,6 +306,7 @@ print(json.dumps({
 
   vm.runInContext(stateCode, context);
   vm.runInContext(uiCode, context);
+  const realFetchPlayerDetails = context.inSeasonManager.fetchPlayerDetails;
 
   // Mock fetchPlayerDetails to return qbDossier
   context.inSeasonManager.fetchPlayerDetails = async (playerName) => {
@@ -842,14 +867,86 @@ print(json.dumps({
   // Reset fetch to mock
   context.fetch = async () => ({ ok: true, json: async () => ({ ok: true }) });
 
-  // Test Watchlist Toggle from Dossier
-  context.toggleWatchlist = async () => {};
+  // Test Watchlist Toggle from Dossier with real manager transport and draft state loaded
+  context.fetch = async (url, opts) => {
+    if (url.includes('/api/manager/watchlist/toggle')) {
+      const body = opts?.body ? JSON.parse(opts.body) : {};
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          player_name: body.player_name,
+          is_watchlisted: true,
+          note: body.note || '',
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  const draftWlBefore = [...context.state.watchlist];
   await context.toggleDossierWatchlist('Baker Mayfield');
+  eq(
+    context.state.watchlist,
+    draftWlBefore,
+    'Draft state watchlist is untouched by manager dossier watchlist toggle',
+  );
+  eq(context.state.log, [{ overall: 1, playerId: 101 }], 'Draft picks remain unchanged');
+  eq(
+    context.inSeasonState.watchlist['baker mayfield'],
+    '',
+    'Manager canonical key added to manager watchlist',
+  );
+  eq(
+    context.inSeasonState.activePlayerDetails.player.is_watchlisted,
+    true,
+    'toggleDossierWatchlist updates player watchlist status to true',
+  );
   assert(
-    context.inSeasonState.activePlayerDetails.player.is_watchlisted !== undefined,
-    'toggleDossierWatchlist updates player watchlist status',
+    modalbox.innerHTML.includes('★') && modalbox.innerHTML.includes('primary'),
+    'Dossier renders active starred watchlist button with primary class',
   );
 
+  // Toggle off from dossier
+  context.fetch = async (url, opts) => {
+    if (url.includes('/api/manager/watchlist/toggle')) {
+      const body = opts?.body ? JSON.parse(opts.body) : {};
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          player_name: body.player_name,
+          is_watchlisted: false,
+          note: '',
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  await context.toggleDossierWatchlist('Baker Mayfield');
+  eq(
+    context.state.watchlist,
+    draftWlBefore,
+    'Draft state watchlist remains untouched after toggle off',
+  );
+  eq(
+    context.state.log,
+    [{ overall: 1, playerId: 101 }],
+    'Draft picks remain unchanged after removal',
+  );
+  eq(
+    context.inSeasonState.watchlist['baker mayfield'],
+    undefined,
+    'Manager canonical key removed from manager watchlist',
+  );
+  eq(
+    context.inSeasonState.activePlayerDetails.player.is_watchlisted,
+    false,
+    'toggleDossierWatchlist updates player watchlist status to false',
+  );
+  assert(
+    modalbox.innerHTML.includes('☆') && !modalbox.innerHTML.includes('primary'),
+    'Dossier renders unstarred watchlist button without primary class',
+  );
   // Test Modal Close
   context.closePlayerModal();
   eq(overlay.style.display, 'none', 'closePlayerModal hides overlay');
@@ -1062,20 +1159,42 @@ print(json.dumps({
     'Depth chart tab renders sub-player links',
   );
 
-  // Test watchlist toggling for Tre' Harris
-  context.inSeasonManager.toggleWatchlist = async (playerName) => {
-    const norm = context.normalizePlayerName(playerName);
-    if (context.inSeasonState.watchlist[norm] !== undefined) {
-      delete context.inSeasonState.watchlist[norm];
-    } else {
-      context.inSeasonState.watchlist[norm] = 'Target';
+  // Test real manager watchlist toggling for Tre' Harris
+  context.fetch = async (url, opts) => {
+    if (url.includes('/api/manager/watchlist/toggle')) {
+      const body = opts?.body ? JSON.parse(opts.body) : {};
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          player_name: body.player_name,
+          is_watchlisted: true,
+          note: body.note || '',
+        }),
+      };
     }
+    if (url.includes('/api/manager/watchlist/note')) {
+      const body = opts?.body ? JSON.parse(opts.body) : {};
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          player_name: body.player_name,
+          note: body.note || '',
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
   };
-  context.toggleWatchlist = context.inSeasonManager.toggleWatchlist;
   await context.toggleDossierWatchlist("Tre' Harris");
   assert(
     context.inSeasonState.activePlayerDetails.player.is_watchlisted,
     "toggleDossierWatchlist toggles Tre' Harris watchlist status to true",
+  );
+  eq(
+    context.inSeasonState.watchlist['tre harris'],
+    '',
+    "Tre' Harris stored under exact canonical key 'tre harris'",
   );
 
   // Test openPlayerModal for De'Zhaun Stribling
@@ -1087,13 +1206,10 @@ print(json.dumps({
   );
   context.closePlayerModal();
 
-  // Test Waiver Note Modal for Tre' Harris
-  context.inSeasonManager.saveWatchlistNote = async (playerName, note) => {
-    const norm = context.normalizePlayerName(playerName);
-    context.inSeasonState.watchlist[norm] = note;
-  };
+  // Test Waiver Note Modal for Tre' Harris with real manager implementation
   context.openWaiverNoteModal("Tre' Harris");
   eq(overlay.style.display, 'flex', 'openWaiverNoteModal opens overlay');
+  assert(overlay.classList.contains('show'), 'openWaiverNoteModal adds show class');
   assert(
     modalbox.innerHTML.includes("Waiver Note: Tre' Harris"),
     'Modal title includes player name',
@@ -1106,12 +1222,758 @@ print(json.dumps({
   elements.waiver_note_textarea.value = 'High priority waiver stash';
   await context.saveWaiverNote("Tre' Harris");
   eq(overlay.style.display, 'none', 'saveWaiverNote closes overlay');
-  const normKey = context.normalizePlayerName("Tre' Harris");
+  assert(!overlay.classList.contains('show'), 'saveWaiverNote removes show class');
   eq(
-    context.inSeasonState.watchlist[normKey],
+    context.inSeasonState.watchlist['tre harris'],
     'High priority waiver stash',
-    "Watchlist note saved for Tre' Harris",
+    "Watchlist note saved for Tre' Harris under canonical key",
   );
+
+  // Reopen note modal and verify retrieved value
+  context.openWaiverNoteModal("Tre' Harris");
+  eq(
+    elements.waiver_note_textarea.value,
+    'High priority waiver stash',
+    'Reopening waiver note modal retrieves note using canonical key',
+  );
+  context.closePlayerModal();
+
+  // ----------------------------------------------------------------------------
+  // 7. R04 Canonical Notes, Punctuation/Suffix Names & Legacy Migration
+  // ----------------------------------------------------------------------------
+  const canonicalTestNames = [
+    { raw: 'Baker Mayfield', expectedKey: 'baker mayfield', note: 'QB starter' },
+    { raw: "Tre' Harris", expectedKey: 'tre harris', note: 'WR sleeper' },
+    { raw: 'Amon-Ra St. Brown', expectedKey: 'amonra st brown', note: 'Elite slot target' },
+    { raw: 'Marvin Harrison Jr.', expectedKey: 'marvin harrison', note: 'Dynasty centerpiece' },
+    {
+      raw: 'De’Zhaun Stribling',
+      expectedKey: 'dezhaun stribling',
+      note: 'Unicode apostrophe test',
+    },
+  ];
+  context.inSeasonManager.fetchPlayerDetails = realFetchPlayerDetails;
+  const noteTransport = context.fetch;
+  context.fetch = async (url, opts) => {
+    if (url.includes('/api/manager/player/details')) {
+      const { name } = JSON.parse(opts.body);
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          details: { ...qbDossier, player: { ...qbDossier.player, name } },
+        }),
+      };
+    }
+    return noteTransport(url, opts);
+  };
+
+  for (const item of canonicalTestNames) {
+    context.inSeasonState.waivers = [{ name: item.raw, pos: 'WR', score: 70, need_matches: [] }];
+    context.openWaiverNoteModal(item.raw);
+    elements.waiver_note_textarea.value = item.note;
+    await context.saveWaiverNote(item.raw);
+    eq(
+      context.inSeasonState.watchlist[item.expectedKey],
+      item.note,
+      `saveWatchlistNote saves ${item.raw} under canonical key "${item.expectedKey}"`,
+    );
+
+    // Open note modal and verify textarea and modal HTML
+    context.openWaiverNoteModal(item.raw);
+    eq(
+      elements.waiver_note_textarea.value,
+      item.note,
+      `openWaiverNoteModal retrieves note for ${item.raw} under canonical key`,
+    );
+    assert(
+      modalbox.innerHTML.includes(item.note),
+      `openWaiverNoteModal renders note in modal HTML for ${item.raw}`,
+    );
+    context.closePlayerModal();
+
+    context.renderManagerView();
+    assert(
+      containerEl.innerHTML.includes(item.note),
+      `Waivers row renders note chip for ${item.raw}`,
+    );
+    await context.openPlayerModal(item.raw);
+    eq(
+      context.inSeasonState.activePlayerDetails.player.name,
+      item.raw,
+      'Dossier opens the noted player',
+    );
+    assert(modalbox.innerHTML.includes('★'), 'Dossier uses canonical manager watchlist entry');
+    context.closePlayerModal();
+
+    // Verify agreement with persisted cache
+    const persisted = JSON.parse(
+      context.localStorage.getItem('fantasy_drafter_in_season_latest_cache') || '{}',
+    );
+    eq(
+      persisted.watchlist?.[item.expectedKey],
+      item.note,
+      `Persisted cache agrees on note for ${item.raw} under canonical key`,
+    );
+  }
+
+  // Legacy migration: recognized old key migrates
+  context.inSeasonState.watchlist.treharris = 'Historic Tre alphanumeric note';
+  delete context.inSeasonState.watchlist['tre harris'];
+  const migrated1 = context.inSeasonManager.migrateWatchlistNotes(["Tre' Harris"]);
+  eq(migrated1, 1, 'migrateWatchlistNotes migrates 1 recognized key');
+  eq(
+    context.inSeasonState.watchlist['tre harris'],
+    'Historic Tre alphanumeric note',
+    'Recognized old alphanumeric key migrates to canonical key',
+  );
+  eq(
+    context.inSeasonState.watchlist.treharris,
+    undefined,
+    'Old alphanumeric key removed after migration',
+  );
+
+  // Legacy migration: two different canonical names sharing a compact key remain unresolved
+  context.inSeasonState.watchlist.kenwalker = 'Ambiguous note for Ken Walker or Kenwal Ker';
+  delete context.inSeasonState.watchlist['ken walker'];
+  delete context.inSeasonState.watchlist['kenwal ker'];
+  const migratedAmbiguous = context.inSeasonManager.migrateWatchlistNotes([
+    'Ken Walker',
+    'Kenwal Ker',
+  ]);
+  eq(migratedAmbiguous, 0, 'Ambiguous legacy candidate is not migrated');
+  eq(
+    context.inSeasonState.watchlist.kenwalker,
+    'Ambiguous note for Ken Walker or Kenwal Ker',
+    'Ambiguous legacy entry preserved unchanged',
+  );
+  eq(
+    context.inSeasonState.watchlist['ken walker'],
+    undefined,
+    'Ambiguous candidate not guessed for Ken Walker',
+  );
+  eq(
+    context.inSeasonState.watchlist['kenwal ker'],
+    undefined,
+    'Ambiguous candidate not guessed for Kenwal Ker',
+  );
+
+  // Legacy migration: existing canonical entry wins conflict and is not overwritten
+  context.inSeasonState.watchlist['tre harris'] = 'Canonical note wins';
+  context.inSeasonState.watchlist.treharris = 'Old note that must not overwrite';
+  const migratedConflict = context.inSeasonManager.migrateWatchlistNotes(["Tre' Harris"]);
+  eq(migratedConflict, 0, 'Conflicting legacy entry does not overwrite existing canonical entry');
+  eq(
+    context.inSeasonState.watchlist['tre harris'],
+    'Canonical note wins',
+    'Existing canonical note preserved intact',
+  );
+  eq(
+    context.inSeasonState.watchlist.treharris,
+    'Old note that must not overwrite',
+    'Unmigrated conflicting entry preserved intact',
+  );
+  delete context.inSeasonState.watchlist.treharris;
+
+  // Legacy migration: unmatched note retained
+  context.inSeasonState.watchlist.unmatchedlegacy = 'Unmatched note';
+  context.inSeasonManager.migrateWatchlistNotes(["Tre' Harris"]);
+  eq(
+    context.inSeasonState.watchlist.unmatchedlegacy,
+    'Unmatched note',
+    'Unmatched legacy note retained without guessing',
+  );
+  delete context.inSeasonState.watchlist.unmatchedlegacy;
+
+  // Legacy migration: canonical single-word key protection
+  context.inSeasonState.watchlist.abcd = 'Single-word canonical note';
+  context.window.PLAYERS = [{ name: 'Abcd' }, { name: 'Ab Cd' }];
+  const migratedAbcd = context.inSeasonManager.migrateWatchlistNotes(['Abcd', 'Ab Cd']);
+  eq(migratedAbcd, 0, 'Canonical single-word key is never migrated or stolen');
+  eq(
+    context.inSeasonState.watchlist.abcd,
+    'Single-word canonical note',
+    'Single-word canonical key retains own note',
+  );
+  eq(context.inSeasonState.watchlist['ab cd'], undefined, 'No note stolen for Ab Cd');
+  delete context.inSeasonState.watchlist.abcd;
+
+  // ----------------------------------------------------------------------------
+  // 8. R06 Shared Modal Session and Cache Ownership Regressions
+  // ----------------------------------------------------------------------------
+
+  // Reload real manager state and UI scripts to ensure clean, un-stubbed transport
+  const stateCodeReload = readFileSync(resolve('js/roster-manager-state.js'), 'utf-8');
+  vm.runInContext(stateCodeReload, context);
+  const uiCodeReload = readFileSync(resolve('js/roster-manager-ui.js'), 'utf-8');
+  vm.runInContext(uiCodeReload, context);
+
+  // Wire real manager transport mock via context.fetch
+  let resolveDossierA = null;
+  let resolveDossierB = null;
+  let resolveCloseA = null;
+  let resolveNoteA = null;
+  let resolveNoDataA = null;
+
+  context.fetch = async (url, opts) => {
+    if (url.includes('/api/manager/player/details')) {
+      const body = opts?.body ? JSON.parse(opts.body) : {};
+      if (body.name === 'Baker Mayfield') {
+        if (resolveDossierA) {
+          return new Promise((res) => {
+            const cb = resolveDossierA;
+            resolveDossierA = null;
+            cb(() => res({ ok: true, json: async () => ({ ok: true, details: qbDossier }) }));
+          });
+        }
+        if (resolveCloseA) {
+          return new Promise((res) => {
+            const cb = resolveCloseA;
+            resolveCloseA = null;
+            cb(() => res({ ok: true, json: async () => ({ ok: true, details: qbDossier }) }));
+          });
+        }
+        if (resolveNoteA) {
+          return new Promise((res) => {
+            const cb = resolveNoteA;
+            resolveNoteA = null;
+            cb(() => res({ ok: true, json: async () => ({ ok: true, details: qbDossier }) }));
+          });
+        }
+        return { ok: true, json: async () => ({ ok: true, details: qbDossier }) };
+      }
+      if (body.name === 'CeeDee Lamb') {
+        if (resolveDossierB) {
+          return new Promise((res) => {
+            const cb = resolveDossierB;
+            resolveDossierB = null;
+            cb(() => res({ ok: true, json: async () => ({ ok: true, details: wrDossier }) }));
+          });
+        }
+        return { ok: true, json: async () => ({ ok: true, details: wrDossier }) };
+      }
+      if (body.name === 'Unknown Player') {
+        if (resolveNoDataA) {
+          return new Promise((res) => {
+            const cb = resolveNoDataA;
+            resolveNoDataA = null;
+            cb(() => res({ ok: false, status: 404, json: async () => ({ ok: false }) }));
+          });
+        }
+        return { ok: false, status: 404, json: async () => ({ ok: false }) };
+      }
+      return { ok: true, json: async () => ({ ok: true, details: qbDossier }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+
+  // Scenario 1: A->B reversed completions
+  let triggerA;
+  let triggerB;
+  resolveDossierA = (cb) => {
+    triggerA = cb;
+  };
+  resolveDossierB = (cb) => {
+    triggerB = cb;
+  };
+
+  context.inSeasonState.playerDetailsCache = {};
+  const pA = context.openPlayerModal('Baker Mayfield');
+  const pB = context.openPlayerModal('CeeDee Lamb');
+
+  // B completes first
+  triggerB();
+  await pB;
+  eq(
+    context.inSeasonState.activePlayerDetails?.player?.name,
+    'CeeDee Lamb',
+    'B completes and sets activePlayerDetails',
+  );
+  assert(modalbox.innerHTML.includes('CeeDee Lamb'), 'B renders in modal');
+
+  // A completes late
+  triggerA();
+  await pA;
+  eq(
+    context.inSeasonState.activePlayerDetails?.player?.name,
+    'CeeDee Lamb',
+    'Stale A completion does NOT overwrite B activePlayerDetails',
+  );
+  assert(
+    !modalbox.innerHTML.includes('Baker Mayfield'),
+    'Stale A completion does NOT render into modal over B',
+  );
+  context.closePlayerModal();
+
+  // Scenario 2: A->close
+  let triggerCloseA;
+  resolveCloseA = (cb) => {
+    triggerCloseA = cb;
+  };
+  context.inSeasonManager.invalidatePlayerDetailsCache();
+  const pCloseA = context.openPlayerModal('Baker Mayfield');
+  context.closePlayerModal();
+  eq(overlay.style.display, 'none', 'Modal closed before A settles');
+  triggerCloseA();
+  await pCloseA;
+  eq(overlay.style.display, 'none', 'Modal remains closed after late A settles');
+  eq(
+    context.inSeasonState.activePlayerDetails,
+    null,
+    'Active details remains null after late A settles',
+  );
+
+  // Scenario 3: A->note
+  let triggerNoteA;
+  resolveNoteA = (cb) => {
+    triggerNoteA = cb;
+  };
+  context.inSeasonManager.invalidatePlayerDetailsCache();
+  const pNoteA = context.openPlayerModal('Baker Mayfield');
+  context.openWaiverNoteModal("Tre' Harris");
+  eq(overlay.style.display, 'flex', 'Note modal open');
+  assert(modalbox.innerHTML.includes("Waiver Note: Tre' Harris"), 'Note modal content present');
+  triggerNoteA();
+  await pNoteA;
+  assert(
+    modalbox.innerHTML.includes("Waiver Note: Tre' Harris"),
+    'Late A completion does NOT replace open note modal',
+  );
+  eq(
+    context.inSeasonState.activePlayerDetails,
+    null,
+    'Active details remains null when note modal open',
+  );
+  context.closePlayerModal();
+
+  // Scenario 4: old no-data->B
+  let triggerNoDataA;
+  resolveNoDataA = (cb) => {
+    triggerNoDataA = cb;
+  };
+  const pNoDataA = context.openPlayerModal('Unknown Player');
+  await context.openPlayerModal('CeeDee Lamb');
+  eq(context.inSeasonState.activePlayerDetails?.player?.name, 'CeeDee Lamb', 'CeeDee Lamb active');
+  triggerNoDataA();
+  await pNoDataA;
+  eq(
+    context.inSeasonState.activePlayerDetails?.player?.name,
+    'CeeDee Lamb',
+    'CeeDee Lamb remains active after old no-data resolves',
+  );
+  assert(
+    !modalbox.innerHTML.includes('No extended dossier data found'),
+    'Old no-data branch does not overwrite active modal',
+  );
+  context.closePlayerModal();
+
+  // Scenario 5: summary->note/close allows legitimate later retry
+  await context.inSeasonManager.toggleNewsAi(true);
+  const loadSummary = context.loadPlayerNewsSummary;
+  let summaryUiTask;
+  context.loadPlayerNewsSummary = (...args) => {
+    summaryUiTask = loadSummary(...args);
+    return summaryUiTask;
+  };
+  let resolveSummaryNews;
+  let summaryNewsCalls = 0;
+  context.inSeasonManager.fetchPlayerNewsSummary = async () => {
+    summaryNewsCalls++;
+    return new Promise((res) => {
+      resolveSummaryNews = res;
+    });
+  };
+  delete qbDossier.ai_summary;
+  delete qbDossier.ai_summary_loading;
+  delete qbDossier._aiSummaryRequestId;
+  await context.openPlayerModal('Baker Mayfield', 'news');
+  eq(summaryNewsCalls, 1, 'First summary fetch triggered');
+  context.closePlayerModal();
+  resolveSummaryNews({
+    status: 'ok',
+    pros: [{ text: 'Late pro', article_ids: [101] }],
+    cons: [],
+  });
+  await summaryUiTask;
+  eq(overlay.style.display, 'none', 'Modal is closed');
+
+  // Legitimate later retry: reopen news modal
+  await context.openPlayerModal('Baker Mayfield', 'news');
+  eq(summaryNewsCalls, 2, 'Subsequent openPlayerModal allows legitimate later summary retry');
+  resolveSummaryNews({ status: 'unavailable' });
+  await summaryUiTask;
+  context.closePlayerModal();
+
+  // Summary->note: summary completing while note open does not replace note modal
+  let resolveSummaryNote;
+  context.inSeasonManager.fetchPlayerNewsSummary = async () =>
+    new Promise((res) => {
+      resolveSummaryNote = res;
+    });
+  delete qbDossier.ai_summary;
+  delete qbDossier.ai_summary_loading;
+  delete qbDossier._aiSummaryRequestId;
+  await context.openPlayerModal('Baker Mayfield', 'news');
+  context.openWaiverNoteModal('Baker Mayfield');
+  assert(modalbox.innerHTML.includes('Waiver Note: Baker Mayfield'), 'Note modal is open');
+  resolveSummaryNote({
+    status: 'ok',
+    pros: [{ text: 'Late summary pro', article_ids: [101] }],
+    cons: [],
+  });
+  await summaryUiTask;
+  assert(
+    modalbox.innerHTML.includes('Waiver Note: Baker Mayfield'),
+    'Late summary completion does not replace note modal',
+  );
+  eq(qbDossier.ai_summary_loading, false, 'Loading flag is reset when note modal opened');
+  context.closePlayerModal();
+
+  // Close->reopen BEFORE settling old summary: new request starts, old completion arrives first
+  let resolveOldSummary;
+  let resolveNewSummary;
+  let summarySeq = 0;
+  context.inSeasonManager.fetchPlayerNewsSummary = async () => {
+    summarySeq++;
+    if (summarySeq === 1) {
+      return new Promise((res) => {
+        resolveOldSummary = res;
+      });
+    }
+    return new Promise((res) => {
+      resolveNewSummary = res;
+    });
+  };
+  delete qbDossier.ai_summary;
+  delete qbDossier.ai_summary_loading;
+  delete qbDossier._aiSummaryRequestId;
+  await context.openPlayerModal('Baker Mayfield', 'news');
+  eq(summarySeq, 1, 'First summary request started');
+  const oldSummaryUiTask = summaryUiTask;
+  context.closePlayerModal();
+  eq(qbDossier.ai_summary_loading, false, 'Loading flag reset on close');
+  await context.openPlayerModal('Baker Mayfield', 'news');
+  eq(summarySeq, 2, 'Second summary request started on reopen');
+  const newSummaryUiTask = summaryUiTask;
+  eq(qbDossier.ai_summary_loading, true, 'Second request is marked loading');
+  resolveOldSummary({
+    status: 'ok',
+    pros: [{ text: 'Old Stale Summary #1', article_ids: [1] }],
+    cons: [],
+  });
+  await oldSummaryUiTask;
+  eq(qbDossier.ai_summary_loading, true, 'Loading flag remains true when stale summary completes');
+  assert(
+    !modalbox.innerHTML.includes('Old Stale Summary #1'),
+    'Stale summary #1 is discarded and not rendered',
+  );
+  resolveNewSummary({
+    status: 'ok',
+    pros: [{ text: 'Fresh Newer Summary #2', article_ids: [2] }],
+    cons: [],
+  });
+  await newSummaryUiTask;
+  eq(qbDossier.ai_summary_loading, false, 'Loading flag cleared when newer summary settles');
+  assert(
+    modalbox.innerHTML.includes('Fresh Newer Summary #2'),
+    'Newer summary #2 is rendered into modal',
+  );
+  context.closePlayerModal();
+  context.loadPlayerNewsSummary = loadSummary;
+
+  // Scenario 6: old watchlist toggle->B does not mutate B
+  let resolveToggleA;
+  context.fetch = async (url) => {
+    if (url.includes('/api/manager/player/details')) {
+      return { ok: true, json: async () => ({ ok: true, details: wrDossier }) };
+    }
+    if (url.includes('/api/manager/watchlist/toggle')) {
+      return new Promise((res) => {
+        resolveToggleA = () =>
+          res({
+            ok: true,
+            json: async () => ({ ok: true, player_name: 'Baker Mayfield', is_watchlisted: true }),
+          });
+      });
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  await context.openPlayerModal('Baker Mayfield');
+  const togglePromiseA = context.toggleDossierWatchlist('Baker Mayfield');
+  await context.openPlayerModal('CeeDee Lamb');
+  eq(
+    context.inSeasonState.activePlayerDetails?.player?.name,
+    'CeeDee Lamb',
+    'CeeDee Lamb opened while Baker toggle pending',
+  );
+  resolveToggleA();
+  await togglePromiseA;
+  eq(
+    context.inSeasonState.activePlayerDetails?.player?.name,
+    'CeeDee Lamb',
+    'CeeDee Lamb remains active details after Baker toggle completes',
+  );
+  assert(modalbox.innerHTML.includes('CeeDee Lamb'), 'Modal continues to display CeeDee Lamb');
+  context.closePlayerModal();
+
+  // Old-watchlist->note: toggle watchlist on Baker, while inflight open note modal
+  let resolveToggleNoteA;
+  context.fetch = async (url) => {
+    if (url.includes('/api/manager/player/details')) {
+      return { ok: true, json: async () => ({ ok: true, details: qbDossier }) };
+    }
+    if (url.includes('/api/manager/watchlist/toggle')) {
+      return new Promise((res) => {
+        resolveToggleNoteA = () =>
+          res({
+            ok: true,
+            json: async () => ({ ok: true, player_name: 'Baker Mayfield', is_watchlisted: true }),
+          });
+      });
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  await context.openPlayerModal('Baker Mayfield');
+  const toggleNotePromise = context.toggleDossierWatchlist('Baker Mayfield');
+  context.openWaiverNoteModal('Baker Mayfield');
+  assert(
+    modalbox.innerHTML.includes('Waiver Note: Baker Mayfield'),
+    'Note modal open while toggle pending',
+  );
+  resolveToggleNoteA();
+  await toggleNotePromise;
+  assert(
+    modalbox.innerHTML.includes('Waiver Note: Baker Mayfield'),
+    'Note modal not destroyed when toggle settles',
+  );
+  eq(context.inSeasonState.watchlist['baker mayfield'], '', 'Manager watchlist was updated');
+  context.closePlayerModal();
+
+  // Scenario 7: old note save->new dossier does NOT close new dossier
+  let resolveSaveNoteA;
+  context.fetch = async (url) => {
+    if (url.includes('/api/manager/player/details')) {
+      return { ok: true, json: async () => ({ ok: true, details: wrDossier }) };
+    }
+    if (url.includes('/api/manager/watchlist/note')) {
+      return new Promise((res) => {
+        resolveSaveNoteA = () =>
+          res({
+            ok: true,
+            json: async () => ({ ok: true, player_name: 'Baker Mayfield', note: 'Delayed note' }),
+          });
+      });
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  context.openWaiverNoteModal('Baker Mayfield');
+  elements.waiver_note_textarea.value = 'Delayed note';
+  const savePromiseA = context.saveWaiverNote('Baker Mayfield');
+  await context.openPlayerModal('CeeDee Lamb');
+  eq(overlay.style.display, 'flex', 'CeeDee Lamb modal open while note save pending');
+  resolveSaveNoteA();
+  await savePromiseA;
+  eq(
+    overlay.style.display,
+    'flex',
+    'CeeDee Lamb modal is NOT closed by stale note save completion',
+  );
+  eq(
+    context.inSeasonState.activePlayerDetails?.player?.name,
+    'CeeDee Lamb',
+    'Active details remains CeeDee Lamb',
+  );
+  eq(
+    context.inSeasonState.watchlist['baker mayfield'],
+    'Delayed note',
+    'Note was correctly persisted to manager state',
+  );
+  context.closePlayerModal();
+
+  // Old-note-save->new-note: saving note for Baker while inflight opening note modal for Tre
+  let resolveSaveNoteTre;
+  context.fetch = async (url) => {
+    if (url.includes('/api/manager/watchlist/note')) {
+      return new Promise((res) => {
+        resolveSaveNoteTre = () =>
+          res({
+            ok: true,
+            json: async () => ({ ok: true, player_name: 'Baker Mayfield', note: 'Baker Note' }),
+          });
+      });
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  context.openWaiverNoteModal('Baker Mayfield');
+  elements.waiver_note_textarea.value = 'Baker Note';
+  const saveBakerPromise = context.saveWaiverNote('Baker Mayfield');
+  context.openWaiverNoteModal("Tre' Harris");
+  assert(modalbox.innerHTML.includes("Waiver Note: Tre' Harris"), 'Tre Harris note modal open');
+  resolveSaveNoteTre();
+  await saveBakerPromise;
+  eq(overlay.style.display, 'flex', 'Tre Harris note modal remains open after Baker save settles');
+  assert(
+    modalbox.innerHTML.includes("Waiver Note: Tre' Harris"),
+    'Tre Harris note modal was NOT closed by Baker save completion',
+  );
+  context.closePlayerModal();
+
+  // Scenario 8: pre-sync request resolving after invalidation cannot cache or select
+  let resolvePreSyncTransport;
+  context.fetch = async (url) => {
+    if (url.includes('/api/manager/player/details')) {
+      return new Promise((res) => {
+        resolvePreSyncTransport = () =>
+          res({
+            ok: true,
+            json: async () => ({ ok: true, details: qbDossier }),
+          });
+      });
+    }
+    if (url.includes('/api/manager/sync')) {
+      return { ok: true, json: async () => ({ ok: true, sync: { rosters: 1 } }) };
+    }
+    if (url.includes('/api/manager/leagues')) {
+      return { ok: true, json: async () => ({ ok: true, leagues: [] }) };
+    }
+    if (url.includes('/api/manager/roster')) {
+      return { ok: true, json: async () => ({ ok: true, data: {} }) };
+    }
+    if (url.includes('/api/manager/waivers')) {
+      return { ok: true, json: async () => ({ ok: true, waivers: [] }) };
+    }
+    if (url.includes('/api/manager/rankings')) {
+      return { ok: true, json: async () => ({ ok: true, rankings: {} }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  context.inSeasonState.playerDetailsCache = {};
+  const preSyncFetchPromise = context.inSeasonManager.fetchPlayerDetails('Baker Mayfield');
+  await context.inSeasonManager.syncLeague('lg_1');
+  resolvePreSyncTransport();
+  const preSyncResult = await preSyncFetchPromise;
+  eq(preSyncResult, null, 'Pre-sync fetchPlayerDetails resolving after invalidation returns null');
+  eq(
+    context.inSeasonState.playerDetailsCache['baker mayfield'],
+    undefined,
+    'Pre-sync result cannot repopulate invalidated playerDetailsCache',
+  );
+
+  // Scenario 9: every invalidation advances cache ownership
+  let resolveInvalidatedDetails;
+  context.fetch = async (url) => {
+    if (url.includes('/api/manager/player/details')) {
+      return new Promise((resolve) => {
+        resolveInvalidatedDetails = () =>
+          resolve({ ok: true, json: async () => ({ ok: true, details: wrDossier }) });
+      });
+    }
+    if (url.includes('/api/manager/status')) {
+      return { ok: true, json: async () => ({ ok: true, manager_api_version: 2 }) };
+    }
+    if (url.includes('/api/manager/news/refresh')) {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          refresh: {
+            status: 'ok',
+            provider_status: { espn: { status: 'ok' } },
+            items_ingested: 1,
+          },
+        }),
+      };
+    }
+    if (url.includes('/api/manager/news/summaries/clear')) {
+      return { ok: true, json: async () => ({ ok: true, cleared: 1 }) };
+    }
+    if (url.includes('/api/manager/sync')) {
+      return { ok: true, json: async () => ({ ok: true, sync: { rosters: 1 } }) };
+    }
+    if (url.includes('/api/manager/leagues/team')) {
+      return { ok: true, json: async () => ({ ok: true, league: { id: 'lg_1' } }) };
+    }
+    if (url.includes('/api/manager/leagues')) {
+      return { ok: true, json: async () => ({ ok: true, leagues: [] }) };
+    }
+    if (url.includes('/api/manager/roster')) {
+      return { ok: true, json: async () => ({ ok: true, data: {} }) };
+    }
+    if (url.includes('/api/manager/news')) {
+      return { ok: true, json: async () => ({ ok: true, news: [], meta: {} }) };
+    }
+    if (url.includes('/api/manager/waivers')) {
+      return { ok: true, json: async () => ({ ok: true, waivers: [] }) };
+    }
+    if (url.includes('/api/manager/rankings')) {
+      return { ok: true, json: async () => ({ ok: true, rankings: {} }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+
+  for (const [label, invalidate] of [
+    ['news refresh', () => context.inSeasonManager.refreshNews(false)],
+    ['ownership change', () => context.inSeasonManager.setLeagueTeam('lg_1', 'tm_1')],
+    ['AI opt-out', () => context.inSeasonManager.toggleNewsAi(false)],
+    ['league sync', () => context.inSeasonManager.syncLeague('lg_1')],
+  ]) {
+    context.inSeasonState.playerDetailsCache = { 'baker mayfield': qbDossier };
+    const pendingDetails = context.inSeasonManager.fetchPlayerDetails('CeeDee Lamb');
+    await invalidate();
+    resolveInvalidatedDetails();
+    eq(await pendingDetails, null, `${label} rejects details fetched before invalidation`);
+    eq(
+      context.inSeasonState.playerDetailsCache['baker mayfield'],
+      undefined,
+      `${label} removes previously cached details`,
+    );
+    eq(
+      context.inSeasonState.playerDetailsCache['ceedee lamb'],
+      undefined,
+      `${label} prevents stale cache publication`,
+    );
+  }
+
+  context.inSeasonState.playerDetailsCache['baker mayfield'] = qbDossier;
+  const cachedOpening = context.openPlayerModal('Baker Mayfield');
+  context.inSeasonManager.invalidatePlayerDetailsCache();
+  await cachedOpening;
+  eq(
+    context.inSeasonState.activePlayerDetails,
+    null,
+    'Invalidation between cached fetch and modal continuation rejects cached details',
+  );
+  assert(
+    !modalbox.innerHTML.includes('dossier-spinner'),
+    'Invalidated current request does not leave a perpetual loading surface',
+  );
+
+  // Scenario 10: current cache hit preserves chosen tab
+  context.fetch = async (url) => {
+    if (url.includes('/api/manager/player/details')) {
+      return { ok: true, json: async () => ({ ok: true, details: qbDossier }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  context.inSeasonState.playerDetailsCache['baker mayfield'] = qbDossier;
+  await context.openPlayerModal('Baker Mayfield', 'logs');
+  eq(
+    context.inSeasonState.activePlayerModalTab,
+    'logs',
+    'Current cache hit preserves requested logs tab',
+  );
+  assert(modalbox.innerHTML.includes('Pass Yds'), 'Renders game logs tab content on cache hit');
+  await context.openPlayerModal('Baker Mayfield', 'depth');
+  eq(
+    context.inSeasonState.activePlayerModalTab,
+    'depth',
+    'Current cache hit preserves requested depth tab',
+  );
+  assert(
+    modalbox.innerHTML.includes('Official QB Depth Chart'),
+    'Renders depth tab content on cache hit',
+  );
+  context.closePlayerModal();
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }

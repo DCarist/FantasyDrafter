@@ -1380,7 +1380,10 @@
     const overlay = $('overlay');
     if (overlay) overlay.classList.remove('show');
     const playerOverlay = $('playerOverlay');
-    if (playerOverlay) playerOverlay.classList.remove('show');
+    if (playerOverlay) {
+      if (typeof global.closePlayerModal === 'function') global.closePlayerModal();
+      else playerOverlay.classList.remove('show');
+    }
     if ($('modalbox')) $('modalbox').className = 'modal';
   }
 
@@ -1395,7 +1398,8 @@
   }
 
   function handleClosePlayerModal() {
-    closePlayerModal();
+    if (typeof global.closePlayerModal === 'function') global.closePlayerModal();
+    else closePlayerModal();
   }
 
   function openDraftBoardModal(initialTab) {
@@ -3387,6 +3391,7 @@
 
     const pBox = $('playerModalbox') || $('modalbox');
     const pOverlay = $('playerOverlay') || $('overlay');
+    if (typeof global.closePlayerModal === 'function') global.closePlayerModal();
 
     if (pBox) {
       pBox.className = 'modal player-modal';
@@ -3416,7 +3421,10 @@
         links;
     }
 
-    if (pOverlay) pOverlay.classList.add('show');
+    if (pOverlay) {
+      pOverlay.style.display = '';
+      pOverlay.classList.add('show');
+    }
   }
 
   function showUnlistedPlayer(overall) {
@@ -3453,6 +3461,7 @@
 
     const pBox = $('playerModalbox') || $('modalbox');
     const pOverlay = $('playerOverlay') || $('overlay');
+    if (typeof global.closePlayerModal === 'function') global.closePlayerModal();
 
     if (pBox) {
       pBox.className = 'modal player-modal';
@@ -3482,7 +3491,10 @@
         links;
     }
 
-    if (pOverlay) pOverlay.classList.add('show');
+    if (pOverlay) {
+      pOverlay.style.display = '';
+      pOverlay.classList.add('show');
+    }
   }
 
   function openUnlistedPickModal() {

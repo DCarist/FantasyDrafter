@@ -86,21 +86,168 @@ print(json.dumps({
 
   // 3. Lineup Optimization & Start/Sit Advice
   const lineupScript = `
-import json, sys, os
+import json, sys, os, tempfile, shutil, datetime
 sys.path.insert(0, os.path.abspath('.'))
 from scripts import in_season_manager as mgr
 
 db = os.environ["TEST_DB"]
 lid = 'league_demo_sleeper_dynasty'
 
-team_view = mgr.get_team_view_data(lid, team_id='1', db_path=db)
-print(json.dumps({
-    "team_id": team_view["team_id"],
-    "starters_count": len(team_view["starters"]),
-    "bench_count": len(team_view["bench"]),
-    "advice": team_view.get("start_sit_advice", []),
-    "drop_candidates": team_view.get("drop_candidates", [])
-}))
+fixed_now = datetime.datetime(2026, 10, 10, 12, 0, 0, tzinfo=datetime.timezone.utc)
+orig_datetime = mgr.datetime
+orig_players_json = mgr.PLAYERS_JSON
+orig_project_root = mgr.PROJECT_ROOT
+temp_lineup_dir = tempfile.mkdtemp(prefix="mgr_lineup_test_")
+
+class FixedDateTime(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        if tz is not None:
+            return fixed_now.astimezone(tz)
+        return fixed_now
+
+class PatchedDateTimeModule:
+    def __init__(self, orig):
+        self._orig = orig
+        self.datetime = FixedDateTime
+        self.timezone = orig.timezone
+        self.timedelta = orig.timedelta
+        self.date = orig.date
+        self.time = orig.time
+
+    def __getattr__(self, name):
+        return getattr(self._orig, name)
+
+def reset_mgr_globals():
+    mgr._PLAYERS_CACHE = None
+    mgr._PLAYER_BY_NAME = None
+    mgr._DEPTH_CHARTS_CACHE = None
+    mgr._SCHEDULES_CACHE = None
+    mgr._BYES_CACHE = None
+    mgr._INJURIES_UPDATED_DATE = None
+
+try:
+    mgr.datetime = PatchedDateTimeModule(orig_datetime)
+    mgr.PROJECT_ROOT = temp_lineup_dir
+
+    # Create isolated players dataset with current dated OUT injury for starter 0 (Ja'Marr Chase)
+    lineup_players_file = os.path.join(temp_lineup_dir, "players-data.json")
+    with open(lineup_players_file, "w", encoding="utf-8") as f:
+        json.dump({
+            "injuriesUpdated": "2026-10-10T12:00:00Z",
+            "players": [
+                {
+                    "name": "Ja'Marr Chase",
+                    "pos": "WR",
+                    "team": "CIN",
+                    "dynSF": 5.0,
+                    "score": 98.0,
+                    "injury": {"status": "OUT", "detail": "Hamstring strain - Ruled OUT"}
+                },
+                {
+                    "name": "Christian McCaffrey",
+                    "pos": "RB",
+                    "team": "SF",
+                    "dynSF": 3.0,
+                    "score": 96.0
+                },
+                {
+                    "name": "Justin Jefferson",
+                    "pos": "WR",
+                    "team": "MIN",
+                    "dynSF": 2.0,
+                    "score": 97.0
+                },
+                {
+                    "name": "CeeDee Lamb",
+                    "pos": "WR",
+                    "team": "DAL",
+                    "dynSF": 4.0,
+                    "score": 95.0
+                },
+                {
+                    "name": "Patrick Mahomes",
+                    "pos": "QB",
+                    "team": "KC",
+                    "dynSF": 15.0,
+                    "score": 88.0
+                },
+                {
+                    "name": "Breece Hall",
+                    "pos": "RB",
+                    "team": "NYJ",
+                    "dynSF": 5.0,
+                    "score": 94.0
+                },
+                {
+                    "name": "Amon-Ra St. Brown",
+                    "pos": "WR",
+                    "team": "DET",
+                    "dynSF": 8.0,
+                    "score": 92.0
+                },
+                {
+                    "name": "Garrett Wilson",
+                    "pos": "WR",
+                    "team": "NYJ",
+                    "dynSF": 10.0,
+                    "score": 90.0
+                },
+                {
+                    "name": "Travis Kelce",
+                    "pos": "TE",
+                    "team": "KC",
+                    "dynSF": 32.0,
+                    "score": 82.0
+                },
+                {
+                    "name": "Sam LaPorta",
+                    "pos": "TE",
+                    "team": "DET",
+                    "dynSF": 25.0,
+                    "score": 85.0
+                },
+            ]
+        }, f)
+    mgr.PLAYERS_JSON = lineup_players_file
+    reset_mgr_globals()
+
+    with mgr._PROJECTIONS_CACHE_LOCK:
+        mgr._PROJECTIONS_CACHE.clear()
+        mgr._PROJECTIONS_CACHE[("2026", 1)] = {
+            "timestamp": 9999999999.0,
+            "context": {
+                "status": "unavailable",
+                "reason": "SOURCE_UNAVAILABLE",
+                "season": "2026",
+                "week": 1,
+                "source": "Sleeper",
+                "fetched_at": "2026-10-10T12:00:00Z",
+                "projections_by_player_id": {}
+            }
+        }
+        mgr._NFL_STATE_CACHE["timestamp"] = 9999999999.0
+        mgr._NFL_STATE_CACHE["data"] = {"season": "2026", "week": 1, "season_type": "regular"}
+
+    team_view = mgr.get_team_view_data(lid, team_id='1', db_path=db)
+    out_data = {
+        "team_id": team_view["team_id"],
+        "starters_count": len(team_view["starters"]),
+        "bench_count": len(team_view["bench"]),
+        "advice": team_view.get("start_sit_advice", []),
+        "drop_candidates": team_view.get("drop_candidates", [])
+    }
+finally:
+    mgr.datetime = orig_datetime
+    mgr.PLAYERS_JSON = orig_players_json
+    mgr.PROJECT_ROOT = orig_project_root
+    reset_mgr_globals()
+    with mgr._PROJECTIONS_CACHE_LOCK:
+        mgr._PROJECTIONS_CACHE.clear()
+        mgr._NFL_STATE_CACHE.clear()
+    shutil.rmtree(temp_lineup_dir, ignore_errors=True)
+
+print(json.dumps(out_data))
 `;
 
   const res3 = pyRunner(lineupScript);
@@ -113,9 +260,20 @@ print(json.dumps({
 
   // 3b. Start/Sit Weekly Projections & Mixed-Scale Regression Test Suite
   const startSitRegressionScript = `
-import json, sys, os
+import json, sys, os, datetime, types
 sys.path.insert(0, os.path.abspath('.'))
 from scripts import in_season_manager as mgr
+
+class FixedDateTime(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        value = cls(2026, 9, 24, 12, tzinfo=datetime.timezone.utc)
+        return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+mgr.datetime = types.SimpleNamespace(
+    datetime=FixedDateTime, date=datetime.date,
+    timezone=datetime.timezone, timedelta=datetime.timedelta
+)
 
 db = os.environ["TEST_DB"]
 
@@ -396,6 +554,605 @@ print(json.dumps({
   eq(res6.top_team_tier, 'Contender', 'Rank 1 is tiered as Contender');
   assert(res6.has_grades, 'Calculates positional room grades for QB, RB, WR, TE');
 
+  // 6b. R01 Injury Metadata & Clock-Isolated Dataset Resolution
+  const r01InjuryScript = `
+import json, sys, os, tempfile, shutil, datetime
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+fixed_now = datetime.datetime(2026, 10, 10, 12, 0, 0, tzinfo=datetime.timezone.utc)
+orig_datetime = mgr.datetime
+
+class FixedDateTime(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        if tz is not None:
+            return fixed_now.astimezone(tz)
+        return fixed_now
+
+class PatchedDateTimeModule:
+    def __init__(self, orig):
+        self._orig = orig
+        self.datetime = FixedDateTime
+        self.timezone = orig.timezone
+        self.timedelta = orig.timedelta
+        self.date = orig.date
+        self.time = orig.time
+
+    def __getattr__(self, name):
+        return getattr(self._orig, name)
+
+def reset_mgr_globals():
+    mgr._PLAYERS_CACHE = None
+    mgr._PLAYER_BY_NAME = None
+    mgr._DEPTH_CHARTS_CACHE = None
+    mgr._SCHEDULES_CACHE = None
+    mgr._BYES_CACHE = None
+    mgr._INJURIES_UPDATED_DATE = None
+
+results = {}
+orig_players_json = mgr.PLAYERS_JSON
+orig_project_root = mgr.PROJECT_ROOT
+temp_test_dir = tempfile.mkdtemp(prefix="mgr_r01_test_")
+
+try:
+    mgr.datetime = PatchedDateTimeModule(orig_datetime)
+    mgr.PROJECT_ROOT = temp_test_dir
+
+    # Case 1: Current OUT via injuriesUpdated (today)
+    reset_mgr_globals()
+    file_c1 = os.path.join(temp_test_dir, "c1.json")
+    with open(file_c1, "w", encoding="utf-8") as f:
+        json.dump({
+            "injuriesUpdated": "2026-10-10T12:00:00Z",
+            "players": [{"name": "Injured Player", "injury": {"status": "OUT"}}]
+        }, f)
+    mgr.PLAYERS_JSON = file_c1
+    status, conf = mgr.resolve_player_injury_status({"name": "Injured Player"})
+    results["c1_current_out_injuriesUpdated"] = {
+        "status": status,
+        "conf": conf,
+        "date_global": mgr._INJURIES_UPDATED_DATE
+    }
+
+    # Case 2: Current OUT via generated fallback (today)
+    reset_mgr_globals()
+    file_c2 = os.path.join(temp_test_dir, "c2.json")
+    with open(file_c2, "w", encoding="utf-8") as f:
+        json.dump({
+            "generated": "2026-10-10T08:30:00Z",
+            "players": [{"name": "Injured Player", "injury": {"status": "OUT"}}]
+        }, f)
+    mgr.PLAYERS_JSON = file_c2
+    status, conf = mgr.resolve_player_injury_status({"name": "Injured Player"})
+    results["c2_current_out_generated"] = {
+        "status": status,
+        "conf": conf,
+        "date_global": mgr._INJURIES_UPDATED_DATE
+    }
+
+    # Case 3: Stale OUT (yesterday's date)
+    reset_mgr_globals()
+    file_c3 = os.path.join(temp_test_dir, "c3.json")
+    with open(file_c3, "w", encoding="utf-8") as f:
+        json.dump({
+            "injuriesUpdated": "2026-10-09T12:00:00Z",
+            "players": [{"name": "Injured Player", "injury": {"status": "OUT"}}]
+        }, f)
+    mgr.PLAYERS_JSON = file_c3
+    status, conf = mgr.resolve_player_injury_status({"name": "Injured Player"})
+    results["c3_stale_out"] = {
+        "status": status,
+        "conf": conf,
+        "date_global": mgr._INJURIES_UPDATED_DATE
+    }
+
+    # Case 4: Absent date in valid file
+    reset_mgr_globals()
+    file_c4 = os.path.join(temp_test_dir, "c4.json")
+    with open(file_c4, "w", encoding="utf-8") as f:
+        json.dump({
+            "players": [{"name": "Injured Player", "injury": {"status": "OUT"}}]
+        }, f)
+    mgr.PLAYERS_JSON = file_c4
+    status, conf = mgr.resolve_player_injury_status({"name": "Injured Player"})
+    results["c4_absent_date"] = {
+        "status": status,
+        "conf": conf,
+        "date_global": mgr._INJURIES_UPDATED_DATE
+    }
+
+    # Case 5: Absent file
+    reset_mgr_globals()
+    mgr.PLAYERS_JSON = os.path.join(temp_test_dir, "non_existent_file.json")
+    status, conf = mgr.resolve_player_injury_status({"name": "Injured Player"})
+    results["c5_absent_file"] = {
+        "status": status,
+        "conf": conf,
+        "date_global": mgr._INJURIES_UPDATED_DATE
+    }
+
+    # Case 6: Malformed dataset clearing prior date
+    mgr._INJURIES_UPDATED_DATE = "2026-10-10T12:00:00Z"
+    mgr._PLAYERS_CACHE = None
+    file_c6 = os.path.join(temp_test_dir, "c6_malformed.json")
+    with open(file_c6, "w", encoding="utf-8") as f:
+        f.write("{invalid json content")
+    mgr.PLAYERS_JSON = file_c6
+    status, conf = mgr.resolve_player_injury_status({"name": "Injured Player"})
+    results["c6_malformed_clearing_date"] = {
+        "status": status,
+        "conf": conf,
+        "date_global": mgr._INJURIES_UPDATED_DATE
+    }
+
+    # Case 7: Explicit healthy feed overriding dated OUT
+    reset_mgr_globals()
+    file_c7 = os.path.join(temp_test_dir, "c7.json")
+    with open(file_c7, "w", encoding="utf-8") as f:
+        json.dump({
+            "injuriesUpdated": "2026-10-10T12:00:00Z",
+            "players": [{"name": "Injured Player", "injury": {"status": "OUT"}}]
+        }, f)
+    mgr.PLAYERS_JSON = file_c7
+    status, conf = mgr.resolve_player_injury_status(
+        {"name": "Injured Player"},
+        proj_row={"status": "ACTIVE"}
+    )
+    results["c7_healthy_feed_override"] = {
+        "status": status,
+        "conf": conf
+    }
+
+    # Case 8: Feed injury overriding dated dataset
+    reset_mgr_globals()
+    mgr.PLAYERS_JSON = file_c7
+    status, conf = mgr.resolve_player_injury_status(
+        {"name": "Injured Player"},
+        proj_row={"player": {"injury_status": "QUESTIONABLE"}}
+    )
+    results["c8_feed_injury_override"] = {
+        "status": status,
+        "conf": conf
+    }
+
+    # Case 9: Unconfirmed roster fallback when dataset is stale/absent
+    reset_mgr_globals()
+    mgr.PLAYERS_JSON = file_c3  # stale file from yesterday
+    status, conf = mgr.resolve_player_injury_status({
+        "name": "Roster Injured Player",
+        "injury": {"status": "QUESTIONABLE"}
+    })
+    results["c9_roster_fallback"] = {
+        "status": status,
+        "conf": conf
+    }
+
+    # Case 10: Neither feed nor dataset nor roster has injury
+    reset_mgr_globals()
+    mgr.PLAYERS_JSON = file_c3
+    status, conf = mgr.resolve_player_injury_status({"name": "Completely Healthy Player"})
+    results["c10_none"] = {
+        "status": status,
+        "conf": conf
+    }
+
+finally:
+    mgr.datetime = orig_datetime
+    mgr.PLAYERS_JSON = orig_players_json
+    mgr.PROJECT_ROOT = orig_project_root
+    reset_mgr_globals()
+    shutil.rmtree(temp_test_dir, ignore_errors=True)
+
+print(json.dumps(results))
+`;
+
+  const resR01 = pyRunner(r01InjuryScript);
+  // Assertions for R01 injury metadata
+  eq(
+    resR01.c1_current_out_injuriesUpdated.status,
+    'OUT',
+    'R01: Current OUT returns status OUT via injuriesUpdated',
+  );
+  eq(
+    resR01.c1_current_out_injuriesUpdated.conf,
+    'dated',
+    'R01: Current OUT returns confidence dated via injuriesUpdated',
+  );
+  eq(
+    resR01.c1_current_out_injuriesUpdated.date_global,
+    '2026-10-10T12:00:00Z',
+    'R01: Global date published from injuriesUpdated',
+  );
+
+  eq(
+    resR01.c2_current_out_generated.status,
+    'OUT',
+    'R01: Current OUT returns status OUT via generated fallback',
+  );
+  eq(
+    resR01.c2_current_out_generated.conf,
+    'dated',
+    'R01: Current OUT returns confidence dated via generated fallback',
+  );
+  eq(
+    resR01.c2_current_out_generated.date_global,
+    '2026-10-10T08:30:00Z',
+    'R01: Global date published from generated fallback',
+  );
+
+  eq(
+    resR01.c3_stale_out.status,
+    null,
+    'R01: Stale OUT does not acquire dated confidence (status is null)',
+  );
+  eq(
+    resR01.c3_stale_out.conf,
+    'none',
+    'R01: Stale OUT returns confidence none when no roster/feed present',
+  );
+  eq(
+    resR01.c3_stale_out.date_global,
+    '2026-10-09T12:00:00Z',
+    'R01: Stale dataset publishes its date to module state',
+  );
+
+  eq(resR01.c4_absent_date.status, null, 'R01: Absent date field returns status null');
+  eq(resR01.c4_absent_date.conf, 'none', 'R01: Absent date field returns confidence none');
+  eq(resR01.c4_absent_date.date_global, null, 'R01: Absent date field sets global date to None');
+
+  eq(resR01.c5_absent_file.status, null, 'R01: Absent file returns status null');
+  eq(resR01.c5_absent_file.conf, 'none', 'R01: Absent file returns confidence none');
+  eq(resR01.c5_absent_file.date_global, null, 'R01: Absent file sets global date to None');
+
+  eq(
+    resR01.c6_malformed_clearing_date.date_global,
+    null,
+    'R01: Malformed dataset clears old date to None',
+  );
+  eq(
+    resR01.c6_malformed_clearing_date.conf,
+    'none',
+    'R01: Malformed dataset returns confidence none',
+  );
+
+  eq(
+    resR01.c7_healthy_feed_override.status,
+    null,
+    'R01: Explicit healthy feed overrides dated OUT',
+  );
+  eq(
+    resR01.c7_healthy_feed_override.conf,
+    'feed',
+    'R01: Explicit healthy feed provides feed confidence',
+  );
+
+  eq(
+    resR01.c8_feed_injury_override.status,
+    'QUESTIONABLE',
+    'R01: Feed injury overrides dated dataset',
+  );
+  eq(resR01.c8_feed_injury_override.conf, 'feed', 'R01: Feed injury provides feed confidence');
+
+  eq(
+    resR01.c9_roster_fallback.status,
+    'QUESTIONABLE',
+    'R01: Roster fallback triggers when dataset stale',
+  );
+  eq(
+    resR01.c9_roster_fallback.conf,
+    'roster_unconfirmed',
+    'R01: Roster fallback returns roster_unconfirmed confidence',
+  );
+
+  eq(resR01.c10_none.status, null, 'R01: Healthy player with no injury returns null');
+  eq(resR01.c10_none.conf, 'none', 'R01: Healthy player returns confidence none');
+
+  // 6c. R02 Room Populations & Trade Matching Deterministic Suite
+  const r02PowerRankingsScript = `
+import json, sys, os, tempfile, shutil
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+db = os.environ["TEST_DB"]
+orig_players_json = mgr.PLAYERS_JSON
+orig_project_root = mgr.PROJECT_ROOT
+temp_r02_dir = tempfile.mkdtemp(prefix="mgr_r02_test_")
+
+def reset_mgr_globals():
+    mgr._PLAYERS_CACHE = None
+    mgr._PLAYER_BY_NAME = None
+    mgr._DEPTH_CHARTS_CACHE = None
+    mgr._SCHEDULES_CACHE = None
+    mgr._BYES_CACHE = None
+    mgr._INJURIES_UPDATED_DATE = None
+
+try:
+    mgr.PROJECT_ROOT = temp_r02_dir
+    # Create master consensus dataset with explicit ranks:
+    # rank 1   -> score 100.0
+    # rank 31  -> score 90.0
+    # rank 61  -> score 80.0
+    # rank 91  -> score 70.0
+    # rank 121 -> score 60.0
+    # rank 151 -> score 50.0
+    # rank 181 -> score 40.0
+    # rank 211 -> score 30.0
+    # rank 241 -> score 20.0
+    # rank 271 -> score 10.0
+    master_players = [
+        {"name": "QB Alpha", "pos": "QB", "dynSF": 1},      # 100.0
+        {"name": "QB Beta", "pos": "QB", "dynSF": 151},     # 50.0
+        {"name": "QB Gamma", "pos": "QB", "dynSF": 271},    # 10.0
+        {"name": "RB Alpha", "pos": "RB", "dynSF": 1},      # 100.0
+        {"name": "RB Beta", "pos": "RB", "dynSF": 91},      # 70.0
+        {"name": "RB Gamma", "pos": "RB", "dynSF": 271},    # 10.0
+        {"name": "WR Alpha", "pos": "WR", "dynSF": 1},      # 100.0
+        {"name": "WR Beta", "pos": "WR", "dynSF": 151},     # 50.0
+        {"name": "WR Gamma", "pos": "WR", "dynSF": 271},    # 10.0
+        {"name": "TE Alpha", "pos": "TE", "dynSF": 1},      # 100.0
+        {"name": "TE Beta", "pos": "TE", "dynSF": 151},     # 50.0
+        {"name": "TE Gamma", "pos": "TE", "dynSF": 271},    # 10.0
+        {"name": "Solo QB", "pos": "QB", "dynSF": 31},      # 90.0
+        {"name": "Solo RB", "pos": "RB", "dynSF": 61},      # 80.0
+        {"name": "Solo WR Bench", "pos": "WR", "dynSF": 121}, # 60.0
+        {"name": "P_WR_30", "pos": "WR", "dynSF": 211},     # 30.0
+        {"name": "P_TE_30", "pos": "TE", "dynSF": 211},     # 30.0
+        {"name": "P_RB_80", "pos": "RB", "dynSF": 61},      # 80.0
+        {"name": "P_RB_90", "pos": "RB", "dynSF": 31},      # 90.0
+        {"name": "P_RB_100", "pos": "RB", "dynSF": 1},     # 100.0
+    ]
+    # RB 10, 20, 30, 40, 50, 60, 70:
+    for score, rank in [(10.0, 271), (20.0, 241), (30.0, 211), (40.0, 181), (50.0, 151), (60.0, 121), (70.0, 91)]:
+        master_players.append({"name": f"P_RB_{int(score)}", "pos": "RB", "dynSF": rank})
+
+    r02_players_file = os.path.join(temp_r02_dir, "players-data.json")
+    with open(r02_players_file, "w", encoding="utf-8") as f:
+        json.dump({"players": master_players}, f)
+    mgr.PLAYERS_JSON = r02_players_file
+    reset_mgr_globals()
+
+    # 1. Seed 3-team league with unambiguous strongest and weakest rooms
+    # t1 (my_team): QB=100.0 (less=2 -> 100th, A), RB=10.0 (less=0 -> 0th, D), WR=50.0 (less=1 -> 50th, C), TE=50.0 (less=1 -> 50th, C)
+    # Surplus: QB (100th), Deficit: RB (0th). WR & TE are strictly > 0th (less=1 with t3 at 10.0).
+    # t2 (partner): QB=10.0 (less=0 -> 0th, D), RB=100.0 (less=2 -> 100th, A), WR=50.0 (less=1 -> 50th, C), TE=50.0 (less=1 -> 50th, C)
+    # t3 (baseline): QB=50.0 (less=1 -> 50th, C), RB=70.0 (less=1 -> 50th, C), WR=10.0 (less=0 -> 0th, D), TE=10.0 (less=0 -> 0th, D)
+    mgr.save_league(
+        league_id="league_r02_trade",
+        platform="sleeper",
+        name="R02 Trade Match League",
+        my_team_id="t1",
+        settings={"leagueType": "dynasty", "roster_positions": ["SUPER_FLEX"]},
+        db_path=db
+    )
+    t1_roster = {
+        "team_id": "t1",
+        "team_name": "Team One",
+        "starters": [
+            {"name": "QB Alpha", "pos": "QB"},
+            {"name": "RB Gamma", "pos": "RB"},
+            {"name": "WR Beta", "pos": "WR"},
+            {"name": "TE Beta", "pos": "TE"},
+        ],
+        "bench": []
+    }
+    t2_roster = {
+        "team_id": "t2",
+        "team_name": "Team Two",
+        "starters": [
+            {"name": "QB Gamma", "pos": "QB"},
+            {"name": "RB Alpha", "pos": "RB"},
+            {"name": "WR Beta", "pos": "WR"},
+            {"name": "TE Beta", "pos": "TE"},
+        ],
+        "bench": []
+    }
+    t3_roster = {
+        "team_id": "t3",
+        "team_name": "Team Three",
+        "starters": [
+            {"name": "QB Beta", "pos": "QB"},
+            {"name": "RB Beta", "pos": "RB"},
+            {"name": "WR Gamma", "pos": "WR"},
+            {"name": "TE Gamma", "pos": "TE"},
+        ],
+        "bench": []
+    }
+    mgr.save_roster_snapshots("league_r02_trade", [t1_roster, t2_roster, t3_roster], db_path=db)
+    pr_trade = mgr.get_league_power_rankings("league_r02_trade", db_path=db)
+
+    # 2. Seed single-team league
+    mgr.save_league(
+        league_id="league_r02_single",
+        platform="sleeper",
+        name="R02 Single Team League",
+        my_team_id="single_1",
+        settings={"leagueType": "dynasty", "roster_positions": ["SUPER_FLEX"]},
+        db_path=db
+    )
+    single_roster = {
+        "team_id": "single_1",
+        "team_name": "Solo Team",
+        "starters": [
+            {"name": "Solo QB", "pos": "QB"},
+            {"name": "Solo RB", "pos": "RB"},
+        ],
+        "bench": [
+            {"name": "Solo WR Bench", "pos": "WR"}
+        ]
+    }
+    mgr.save_roster_snapshots("league_r02_single", [single_roster], db_path=db)
+    pr_single = mgr.get_league_power_rankings("league_r02_single", db_path=db)
+
+    # 3. Seed 11-team league:
+    # n=11 (divisor 10). my_team has QB=100 (less=9 with opp_nq tie -> 90th percentile), RB=0 (less=0 -> 0th), WR/TE=30 (less=4 -> 40th).
+    # 5 qualifying opponents (opp_1..opp_5) have QB=10 (less=0 -> 0th) and RB 70..100 (less=6..9 -> 60..90th >= 60).
+    # opp_nq has QB=100 (90th > 40), and low_10..40 have RB 10..40 (percentiles 10..40 < 60), excluding them from recommendations.
+    mgr.save_league(
+        league_id="league_r02_multi",
+        platform="sleeper",
+        name="R02 Multi Team League",
+        my_team_id="my_team",
+        settings={"leagueType": "dynasty", "roster_positions": ["SUPER_FLEX"]},
+        db_path=db
+    )
+    multi_rosters = [
+        {
+            "team_id": "my_team",
+            "team_name": "My Team",
+            "starters": [
+                {"name": "QB Alpha", "pos": "QB"},
+                {"name": "P_WR_30", "pos": "WR"},
+                {"name": "P_TE_30", "pos": "TE"},
+            ],
+            "bench": []
+        },
+        {
+            "team_id": "opp_nq",
+            "team_name": "Nonqualifying Opponent",
+            "starters": [
+                {"name": "QB Alpha", "pos": "QB"},
+                {"name": "P_RB_50", "pos": "RB"},
+                {"name": "P_WR_30", "pos": "WR"},
+                {"name": "P_TE_30", "pos": "TE"},
+            ],
+            "bench": []
+        },
+    ]
+    for score in (10, 20, 30, 40):
+        multi_rosters.append({
+            "team_id": f"low_{score}",
+            "team_name": f"Low {score}",
+            "starters": [
+                {"name": "QB Gamma", "pos": "QB"},
+                {"name": f"P_RB_{score}", "pos": "RB"},
+            ],
+            "bench": []
+        })
+    # 5 qualifying opponents with increasing/tied RB scores
+    for idx, score in enumerate([70, 80, 90, 100, 100], 1):
+        multi_rosters.append({
+            "team_id": f"opp_{idx}",
+            "team_name": f"Opponent {idx}",
+            "starters": [
+                {"name": "QB Gamma", "pos": "QB"},
+                {"name": f"P_RB_{score}", "pos": "RB"},
+                {"name": "P_WR_30", "pos": "WR"},
+                {"name": "P_TE_30", "pos": "TE"},
+            ],
+            "bench": []
+        })
+    mgr.save_roster_snapshots("league_r02_multi", multi_rosters, db_path=db)
+    pr_multi = mgr.get_league_power_rankings("league_r02_multi", db_path=db)
+
+    print(json.dumps({
+        "pr_trade": pr_trade,
+        "pr_single": pr_single,
+        "pr_multi": pr_multi,
+    }))
+finally:
+    mgr.PLAYERS_JSON = orig_players_json
+    mgr.PROJECT_ROOT = orig_project_root
+    reset_mgr_globals()
+    shutil.rmtree(temp_r02_dir, ignore_errors=True)
+`;
+
+  const resR02 = pyRunner(r02PowerRankingsScript);
+
+  // Assertions for Complementary Trade Fixture (3-team league)
+  const tradeMatches = resR02.pr_trade.trade_matches;
+  eq(tradeMatches.length, 1, 'R02: Exactly 1 trade recommendation between complementary teams');
+  eq(tradeMatches[0].target_team_id, 't2', 'R02: Trade target is complementary opponent t2');
+  eq(tradeMatches[0].my_give_pos, 'QB', 'R02: My give position is surplus QB');
+  eq(tradeMatches[0].my_receive_pos, 'RB', 'R02: My receive position is deficit RB');
+
+  const t1Grades = resR02.pr_trade.teams.find((t) => t.team_id === 't1').room_grades;
+  const t2Grades = resR02.pr_trade.teams.find((t) => t.team_id === 't2').room_grades;
+  eq(t1Grades.QB.percentile, 100, 'R02: Team 1 QB percentile is 100');
+  eq(t1Grades.QB.grade, 'A', 'R02: Team 1 QB grade is A');
+  eq(t1Grades.RB.percentile, 0, 'R02: Team 1 RB percentile is 0');
+  eq(t1Grades.RB.grade, 'D', 'R02: Team 1 RB grade is D');
+  eq(t1Grades.WR.percentile, 50, 'R02: Team 1 WR percentile is 50');
+  eq(t1Grades.WR.grade, 'C', 'R02: Team 1 WR grade is C');
+  eq(t1Grades.TE.percentile, 50, 'R02: Team 1 TE percentile is 50');
+  eq(t1Grades.TE.grade, 'C', 'R02: Team 1 TE grade is C');
+
+  eq(t2Grades.QB.percentile, 0, 'R02: Team 2 QB percentile is 0');
+  eq(t2Grades.QB.grade, 'D', 'R02: Team 2 QB grade is D');
+  eq(t2Grades.RB.percentile, 100, 'R02: Team 2 RB percentile is 100');
+  eq(t2Grades.RB.grade, 'A', 'R02: Team 2 RB grade is A');
+  eq(t2Grades.WR.percentile, 50, 'R02: Team 2 WR percentile is 50');
+  eq(t2Grades.WR.grade, 'C', 'R02: Team 2 WR grade is C');
+  eq(t2Grades.TE.percentile, 50, 'R02: Team 2 TE percentile is 50');
+  eq(t2Grades.TE.grade, 'C', 'R02: Team 2 TE grade is C');
+  // Assertions for Single-Team League Fallback
+  const singleTeam = resR02.pr_single.teams[0];
+  eq(singleTeam.room_grades.QB.percentile, 50, 'R02: Single team QB percentile defaults to 50');
+  eq(singleTeam.room_grades.QB.grade, 'C', 'R02: Single team QB grade defaults to C');
+  eq(singleTeam.room_grades.RB.percentile, 50, 'R02: Single team RB percentile defaults to 50');
+  eq(singleTeam.room_grades.RB.grade, 'C', 'R02: Single team RB grade defaults to C');
+  eq(singleTeam.room_grades.WR.percentile, 50, 'R02: Single team WR percentile defaults to 50');
+  eq(singleTeam.room_grades.WR.grade, 'C', 'R02: Single team WR grade defaults to C');
+  eq(singleTeam.room_grades.TE.percentile, 50, 'R02: Single team TE percentile defaults to 50');
+  eq(singleTeam.room_grades.TE.grade, 'C', 'R02: Single team TE grade defaults to C');
+  // Check full bench weighting: starter_score = 90 + 80 = 170.0, depth_score = 60.0 (full bench score), room WR total = 30.0 (50% bench weight), composite = 170*0.7 + 60*0.3 = 137.0
+  eq(singleTeam.starter_score, 170.0, 'R02: Single team starter score 90 + 80 = 170.0');
+  eq(singleTeam.depth_score, 60.0, 'R02: Single team depth score remains full bench score 60.0');
+  eq(singleTeam.pos_totals.WR, 30.0, 'R02: Single team room WR total weights bench at 50% = 30.0');
+  eq(
+    singleTeam.composite_score,
+    137.0,
+    'R02: Single team composite 70/30 weighting = 137.0 (170*0.7 + 60*0.3)',
+  );
+  eq(resR02.pr_single.trade_matches.length, 0, 'R02: Single team has 0 trade matches');
+
+  // Assertions for Multi-Team League: Cap, Ordering, Nonqualifying Opponent, Tied/Zero Rooms
+  const multiMatches = resR02.pr_multi.trade_matches;
+  eq(multiMatches.length, 4, 'R02: Trade recommendations capped at 4 results');
+  assert(
+    !multiMatches.some((m) => m.target_team_id === 'opp_nq'),
+    'R02: Nonqualifying opponent opp_nq is excluded from trade matches',
+  );
+  assert(
+    !multiMatches.some((m) => m.target_team_id.startsWith('low_')),
+    'R02: Low RB opponents are excluded from trade matches',
+  );
+  // Verify order of matches corresponds to team order in evaluations (descending composite score: opp_4, opp_5, opp_3, opp_2)
+  eq(multiMatches[0].target_team_id, 'opp_4', 'R02: First trade match is opp_4 (composite 112.0)');
+  eq(multiMatches[1].target_team_id, 'opp_5', 'R02: Second trade match is opp_5 (composite 112.0)');
+  eq(multiMatches[2].target_team_id, 'opp_3', 'R02: Third trade match is opp_3 (composite 105.0)');
+  eq(multiMatches[3].target_team_id, 'opp_2', 'R02: Fourth trade match is opp_2 (composite 98.0)');
+  // Verify my_team room percentiles: QB ties opp_nq at 100.0 (less=9/10 -> 90th percentile), WR/TE have less=4/10 -> 40th percentile
+  const myTeamGrades = resR02.pr_multi.teams.find((t) => t.team_id === 'my_team').room_grades;
+  eq(
+    myTeamGrades.QB.percentile,
+    90,
+    'R02: my_team QB percentile is 90 (ties opp_nq at 100.0, less=9/10)',
+  );
+  eq(myTeamGrades.QB.grade, 'A', 'R02: my_team QB grade is A');
+  eq(
+    myTeamGrades.WR.percentile,
+    40,
+    'R02: my_team WR percentile is 40 (less=4 from zero-WR low teams, strictly > 0)',
+  );
+  eq(myTeamGrades.WR.grade, 'C', 'R02: my_team WR grade is C');
+  eq(
+    myTeamGrades.TE.percentile,
+    40,
+    'R02: my_team TE percentile is 40 (less=4 from zero-TE low teams, strictly > 0)',
+  );
+  eq(myTeamGrades.TE.grade, 'C', 'R02: my_team TE grade is C');
+  eq(myTeamGrades.RB.score, 0.0, 'R02: Zero room score is exactly 0.0');
+  eq(myTeamGrades.RB.percentile, 0, 'R02: Zero room percentile is 0');
+  eq(myTeamGrades.RB.grade, 'D', 'R02: Zero room grade is D');
+
+  // Verify qualifying opponents distribution and grades
+  const opp4Grades = resR02.pr_multi.teams.find((t) => t.team_id === 'opp_4').room_grades;
+  const opp1Grades = resR02.pr_multi.teams.find((t) => t.team_id === 'opp_1').room_grades;
+  eq(opp4Grades.RB.percentile, 90, 'R02: opp_4 RB percentile is 90 (less=9/10)');
+  eq(opp4Grades.RB.grade, 'A', 'R02: opp_4 RB grade is A');
+  eq(opp1Grades.RB.percentile, 60, 'R02: opp_1 RB percentile is 60 (less=6/10)');
+  eq(opp1Grades.RB.grade, 'B', 'R02: opp_1 RB grade is B');
   // 7. Client-Side Browser State & UI Scripts Compilation Integrity
   const stateCode = execFileSync(
     process.execPath,

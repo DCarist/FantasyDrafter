@@ -55,6 +55,41 @@ if (typeof window !== 'undefined' && !window.global) {
     lastSyncTimestamp: null,
     loading: false,
   };
+  let detailsCacheGeneration = 0;
+  let waiverRequestGen = 0;
+  let viewSessionId = 0;
+
+  function getDetailsCacheGeneration() {
+    return detailsCacheGeneration;
+  }
+
+  function invalidatePlayerDetailsCache() {
+    detailsCacheGeneration++;
+    inSeasonState.playerDetailsCache = {};
+  }
+
+  function bumpWaiverGeneration() {
+    return ++waiverRequestGen;
+  }
+
+  function getWaiverGeneration() {
+    return waiverRequestGen;
+  }
+
+  function getViewGeneration() {
+    return viewSessionId;
+  }
+
+  function getWaiverFilterSignature(wf) {
+    return JSON.stringify([
+      wf?.leagueId || 'all',
+      wf?.format || 'dyn_sf',
+      wf?.pos || 'ALL',
+      Boolean(wf?.needsOnly),
+      Boolean(wf?.watchlistOnly),
+      (wf?.search || '').trim(),
+    ]);
+  }
 
   function loadLocalCache() {
     try {
@@ -94,6 +129,7 @@ if (typeof window !== 'undefined' && !window.global) {
               cached.watchlist && typeof cached.watchlist === 'object' ? cached.watchlist : {};
             inSeasonState.powerRankings = cached.powerRankings || null;
             inSeasonState.lastSyncTimestamp = cached.lastSyncTimestamp || null;
+            migrateWatchlistNotes();
           }
         }
         const aiPref = localStorage.getItem('fantasy_drafter_ai_news_enabled');
@@ -298,6 +334,7 @@ if (typeof window !== 'undefined' && !window.global) {
       inSeasonState.rosterData = res.data;
       inSeasonState.activeTeamId = res.data.team_id || null;
       saveLocalCache();
+      migrateWatchlistNotes();
     } else {
       if (inSeasonState.rosterData && inSeasonState.rosterData.league_id !== leagueId) {
         inSeasonState.rosterData = null;
@@ -581,7 +618,7 @@ if (typeof window !== 'undefined' && !window.global) {
         feedsSucceeded ||
         (syncRosters && inSeasonState.newsLeagueStatuses.some((status) => status.ok))
       ) {
-        inSeasonState.playerDetailsCache = {};
+        invalidatePlayerDetailsCache();
       }
       if (syncRosters && res?.ok) {
         await fetchLeagues();
@@ -689,7 +726,7 @@ if (typeof window !== 'undefined' && !window.global) {
       });
       if (res?.ok) {
         // Invalidate dossier cache after selection refresh
-        inSeasonState.playerDetailsCache = {};
+        invalidatePlayerDetailsCache();
         await fetchLeagues();
         if (inSeasonState.activeLeagueId === leagueId) {
           await fetchTeamView(leagueId, teamId);
@@ -720,7 +757,7 @@ if (typeof window !== 'undefined' && !window.global) {
 
     if (!isEnabled) {
       // Opt-out: restores raw news and clears cache on opt-out
-      inSeasonState.playerDetailsCache = {};
+      invalidatePlayerDetailsCache();
       if (inSeasonState.activePlayerDetails) {
         delete inSeasonState.activePlayerDetails.ai_summary;
         delete inSeasonState.activePlayerDetails.ai_summary_loading;
@@ -791,11 +828,16 @@ if (typeof window !== 'undefined' && !window.global) {
   }
 
   async function fetchWaivers(filters = {}) {
-    inSeasonState.loading = true;
     if (filters && typeof filters === 'object') {
       inSeasonState.waiverFilters = { ...inSeasonState.waiverFilters, ...filters };
     }
+    const reqGen = ++waiverRequestGen;
     const wf = inSeasonState.waiverFilters;
+    const reqSignature = getWaiverFilterSignature(wf);
+    const reqView = inSeasonState.currentView;
+
+    inSeasonState.loading = true;
+
     const params = new URLSearchParams();
     params.set('limit', '100');
     if (wf.leagueId && wf.leagueId !== 'all') {
@@ -817,10 +859,28 @@ if (typeof window !== 'undefined' && !window.global) {
       params.set('search', wf.search.trim());
     }
 
-    const res = await apiRequest(`/api/manager/waivers?${params.toString()}`);
+    let res = null;
+    let fetchError = null;
+    try {
+      res = await apiRequest(`/api/manager/waivers?${params.toString()}`);
+    } catch (err) {
+      fetchError = err;
+    }
+
+    const isCurrent =
+      reqGen === waiverRequestGen &&
+      reqSignature === getWaiverFilterSignature(inSeasonState.waiverFilters) &&
+      reqView === inSeasonState.currentView;
+
+    if (!isCurrent) {
+      return inSeasonState.waivers;
+    }
+
     inSeasonState.loading = false;
-    if (res?.ok && Array.isArray(res.waivers)) {
+
+    if (!fetchError && res?.ok && Array.isArray(res.waivers)) {
       inSeasonState.waivers = res.waivers;
+      migrateWatchlistNotes(res.waivers.map((w) => w.name || w.player?.name).filter(Boolean));
       saveLocalCache();
     }
     return inSeasonState.waivers;
@@ -831,6 +891,7 @@ if (typeof window !== 'undefined' && !window.global) {
     if (res?.ok && res.watchlist && typeof res.watchlist === 'object') {
       inSeasonState.watchlist = res.watchlist;
       saveLocalCache();
+      migrateWatchlistNotes();
     }
     return inSeasonState.watchlist;
   }
@@ -848,6 +909,136 @@ if (typeof window !== 'undefined' && !window.global) {
       }
     }
     return s.split(/\s+/).join(' ');
+  }
+
+  function migrateWatchlistNotes(additionalKnownNames = []) {
+    if (!inSeasonState.watchlist || typeof inSeasonState.watchlist !== 'object') {
+      return 0;
+    }
+
+    const knownNames = new Set();
+
+    // Full draft / global player pool if available
+    const pool = (typeof window !== 'undefined' ? window.PLAYERS : null) || global.PLAYERS;
+    if (Array.isArray(pool)) {
+      for (const p of pool) {
+        if (p?.name && typeof p.name === 'string') knownNames.add(p.name);
+      }
+    }
+    const draftSt =
+      (typeof window !== 'undefined' ? window.state : null) || global.state || global.draftState;
+    if (draftSt?.playerSnapshots && typeof draftSt.playerSnapshots === 'object') {
+      for (const snap of Object.values(draftSt.playerSnapshots)) {
+        if (snap?.name && typeof snap.name === 'string') knownNames.add(snap.name);
+      }
+    }
+
+    if (Array.isArray(additionalKnownNames)) {
+      for (const n of additionalKnownNames) {
+        if (n && typeof n === 'string') knownNames.add(n);
+      }
+    }
+    if (Array.isArray(inSeasonState.waivers)) {
+      for (const w of inSeasonState.waivers) {
+        const n = w.name || w.player?.name;
+        if (n && typeof n === 'string') knownNames.add(n);
+      }
+    }
+    if (inSeasonState.rosterData) {
+      const allRoster = [
+        ...(inSeasonState.rosterData.starters || []),
+        ...(inSeasonState.rosterData.bench || []),
+        ...(inSeasonState.rosterData.taxi || []),
+        ...(inSeasonState.rosterData.ir || []),
+      ];
+      for (const p of allRoster) {
+        if (p?.name && typeof p.name === 'string') knownNames.add(p.name);
+      }
+    }
+    if (inSeasonState.playerDetailsCache) {
+      for (const d of Object.values(inSeasonState.playerDetailsCache)) {
+        if (d?.player?.name && typeof d.player.name === 'string') {
+          knownNames.add(d.player.name);
+        }
+      }
+    }
+    if (inSeasonState.activePlayerDetails?.player?.name) {
+      knownNames.add(inSeasonState.activePlayerDetails.player.name);
+    }
+
+    if (knownNames.size === 0) {
+      return 0;
+    }
+
+    // Compute full known canonical keys to protect single-word and existing canonical identities
+    const knownCanonicalKeys = new Set();
+    for (const raw of knownNames) {
+      const canon = normalizePlayerName(raw);
+      if (canon) knownCanonicalKeys.add(canon);
+    }
+
+    const legacyToCanonicals = new Map();
+    for (const raw of knownNames) {
+      const canon = normalizePlayerName(raw);
+      if (!canon) continue;
+
+      const leg1 = String(raw)
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+      const leg2 = canon.replace(/\s+/g, '');
+
+      for (const leg of [leg1, leg2]) {
+        // Never map a key as legacy if it is itself a known canonical identity
+        if (leg && leg !== canon && !knownCanonicalKeys.has(leg)) {
+          let s = legacyToCanonicals.get(leg);
+          if (!s) {
+            s = new Set();
+            legacyToCanonicals.set(leg, s);
+          }
+          s.add(canon);
+        }
+      }
+    }
+
+    let migrated = 0;
+    const watchlistKeys = Object.keys(inSeasonState.watchlist);
+    for (const key of watchlistKeys) {
+      // Never migrate a key that itself is a known canonical identity
+      if (knownCanonicalKeys.has(key)) {
+        continue;
+      }
+
+      const canonicals = legacyToCanonicals.get(key);
+      if (canonicals?.size !== 1) {
+        // Unattributed or ambiguous across full pool: preserve unchanged
+        continue;
+      }
+
+      const targetCanon = Array.from(canonicals)[0];
+      if (inSeasonState.watchlist[targetCanon] !== undefined) {
+        // Existing canonical entry wins: do not overwrite
+        continue;
+      }
+
+      inSeasonState.watchlist[targetCanon] = inSeasonState.watchlist[key];
+      delete inSeasonState.watchlist[key];
+      migrated++;
+
+      if (Array.isArray(inSeasonState.waivers)) {
+        for (const w of inSeasonState.waivers) {
+          const pNorm = normalizePlayerName(w.name || w.player?.name);
+          if (pNorm === targetCanon) {
+            w.watchlist_note = inSeasonState.watchlist[targetCanon];
+            w.is_watchlisted = true;
+          }
+        }
+      }
+    }
+
+    if (migrated > 0) {
+      saveLocalCache();
+    }
+    return migrated;
   }
 
   async function toggleWatchlist(playerName, note = '') {
@@ -976,7 +1167,7 @@ if (typeof window !== 'undefined' && !window.global) {
       if (res?.ok) {
         inSeasonState.lastSyncTimestamp = new Date().toISOString();
         // Invalidate dossier cache after roster refresh
-        inSeasonState.playerDetailsCache = {};
+        invalidatePlayerDetailsCache();
         await fetchLeagues();
         if (inSeasonState.activeLeagueId === targetId) {
           await fetchTeamView(targetId);
@@ -1140,6 +1331,8 @@ if (typeof window !== 'undefined' && !window.global) {
 
   async function setView(viewName) {
     inSeasonState.currentView = viewName;
+    bumpWaiverGeneration();
+    const thisSession = ++viewSessionId;
     if (typeof document !== 'undefined') {
       // Update top tabs
       const tabs = document.querySelectorAll('.nav-tab');
@@ -1209,9 +1402,15 @@ if (typeof window !== 'undefined' && !window.global) {
           }
         } else if (viewName === 'waivers') {
           await fetchWatchlist();
+          if (thisSession !== viewSessionId || inSeasonState.currentView !== 'waivers') return;
           await fetchWaivers();
+          if (thisSession !== viewSessionId || inSeasonState.currentView !== 'waivers') return;
         } else if (viewName === 'rankings') {
           await fetchPowerRankings();
+        }
+
+        if (thisSession !== viewSessionId) {
+          return;
         }
 
         if (typeof global.renderManagerView === 'function') {
@@ -1225,17 +1424,20 @@ if (typeof window !== 'undefined' && !window.global) {
     if (!playerName) return null;
     const normKey = normalizePlayerName(playerName);
     if (inSeasonState.playerDetailsCache[normKey]) {
-      inSeasonState.activePlayerDetails = inSeasonState.playerDetailsCache[normKey];
-      return inSeasonState.activePlayerDetails;
+      return inSeasonState.playerDetailsCache[normKey];
     }
+    const reqCacheGen = detailsCacheGeneration;
     try {
       const res = await apiRequest('/api/manager/player/details', 'POST', {
         name: playerName,
         league_id: leagueId || inSeasonState.activeLeagueId || null,
       });
+      // If invalidated while in-flight, return null and do not cache
+      if (reqCacheGen !== detailsCacheGeneration) {
+        return null;
+      }
       if (res?.ok && res.details) {
         inSeasonState.playerDetailsCache[normKey] = res.details;
-        inSeasonState.activePlayerDetails = res.details;
         return res.details;
       }
     } catch (err) {
@@ -1268,7 +1470,13 @@ if (typeof window !== 'undefined' && !window.global) {
     fetchPlayerDetails,
     normalizePlayerName,
     seedDemoData,
+    getWaiverGeneration,
+    getViewGeneration,
     saveLocalCache,
+    bumpWaiverGeneration,
+    getDetailsCacheGeneration,
+    invalidatePlayerDetailsCache,
+    migrateWatchlistNotes,
     getUnsyncedDraftLeagues,
     pullDraftLeagues,
   };

@@ -68,6 +68,13 @@ Fantasy Drafter is a fast, responsive fantasy football draft board designed for 
 - **Roster & Board Injury Badges**: Visible status tags in table rows, roster slots, and dedicated collapsible injury drawers in player modals.
 - **32-Team ESPN Depth Charts**: Real-time positional depth chart strings (e.g. `RB1 · Starter`, `WR2 · Slot`) embedded directly into player profile cards.
 
+### In-Season Manager Correctness
+- **Injury confidence**: Current feed status (including an explicit healthy status) takes precedence over player-dataset injuries dated to the current UTC day. Stale dataset injuries do not receive dated confidence; roster-only injuries remain unconfirmed warnings.
+- **Positional rooms and trade matches**: QB/RB/WR/TE percentiles compare each team's room total against league team totals, with bench players contributing 50% to their room. Composite power scoring remains 70% starters and 30% full bench value; complementary trade recommendations retain power-ranking order and a four-match cap.
+- **Separate manager watchlist**: Dossier stars and waiver notes use the manager API and canonical player-name keys, without changing draft watchlists or picks. Recognized legacy compact keys migrate only when attribution is unambiguous and no canonical note would be overwritten; unresolved entries are preserved.
+- **Latest waiver request wins**: Filter changes invalidate older requests immediately, including during search debounce. Only the current request can publish rows or persist its response; stale completions cannot restore focus after a view change. Current searches preserve focus and caret selection without reclaiming focus from another control.
+- **Shared modal ownership**: Selecting a dossier, opening a waiver note, or closing the player overlay supersedes older work. Delayed dossier, summary, watchlist, and note-save completions cannot replace or close a newer surface. Cache invalidation rejects late dossier results, including after league sync or ownership changes.
+
 ### ⚙️ League Formats & Dynamic Data Pipeline
 - **League Type Setting**: Tailor composite draft scores and ranking blends specifically for **Dynasty** vs. **Redraft** formats in League Setup.
 - **In-App On-Demand Refresh**: One-click **🔄 Refresh Data Now** button in League Setup communicating directly with the Python server to update consensus rankings, depth charts, and injury reports without leaving the browser.
