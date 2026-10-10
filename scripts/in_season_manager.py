@@ -10,6 +10,7 @@ import contextlib
 import datetime
 import email.utils
 import hashlib
+import heapq
 import html
 import json
 import logging
@@ -23,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from typing import Any
 
 logger = logging.getLogger("in_season_manager")
@@ -2471,18 +2473,45 @@ def parse_rss_feed_xml(xml_content: str | bytes) -> list[dict[str, Any]]:
     return items
 
 
-def match_feed_item_to_players(
-    item: dict[str, Any],
-    owned_players: dict[str, dict[str, Any]],
-) -> list[tuple[dict[str, Any], str]]:
-    """Matches an RSS item's title and description against the owned player index.
-    Returns list of (player_dict, impact_label).
-    """
-    text = f"{item.get('title', '')} {item.get('description', '')}"
-    if not text.strip():
-        return []
+_NEWS_INJURY_PATTERN = re.compile(
+    r"\b(injur(?:y|ed|ies)|out|doubtful|questionable|reserve/injured|placed on ir|hamstring|ankle|knee|concussion|torn|sprain|fracture|surgery|ruled out)\b",
+    re.IGNORECASE,
+)
+_NEWS_BREAKING_PATTERN = re.compile(
+    r"\b(breaking|traded?|releases?|released|waived?|signs?|signed|suspends?|suspended)\b",
+    re.IGNORECASE,
+)
+_NEWS_SUFFIX_PATTERN = re.compile(
+    r"\s+(?:jr\.?|sr\.?|iii|ii|iv)(?=\W|$)",
+    re.IGNORECASE,
+)
+_NEWS_DST_NAME_PATTERN = re.compile(
+    r"\b(?:d/st|dst|defen[sc]e|special teams)\b",
+    re.IGNORECASE,
+)
+_NEWS_DST_CONTEXT_PATTERN = re.compile(
+    r"^\W{0,3}(?:d/st|dst|defen[sc]e|defensive unit|special teams)\b",
+    re.IGNORECASE,
+)
 
-    # Group owned players by normalized name
+
+@dataclass(frozen=True)
+class PreparedNewsPlayer:
+    """Precompiled match patterns and context metadata for a single owned player."""
+
+    player: dict[str, Any]
+    patterns: tuple[re.Pattern[str], ...]
+    is_dst: bool
+    dst_in_name: bool
+
+
+PreparedNewsMatcher = tuple[PreparedNewsPlayer, ...]
+
+
+def prepare_news_matcher(
+    owned_players: dict[str, dict[str, Any]],
+) -> PreparedNewsMatcher:
+    """Prepares full-name patterns once, excluding ambiguous normalized identities."""
     name_to_players: dict[str, list[dict[str, Any]]] = {}
     for p in owned_players.values():
         pname = p.get("name", "")
@@ -2491,61 +2520,72 @@ def match_feed_item_to_players(
         norm = normalize_name(pname)
         name_to_players.setdefault(norm, []).append(p)
 
-    matched_players: list[tuple[dict[str, Any], str]] = []
-
-    injury_pattern = re.compile(
-        r"\b(injur(?:y|ed|ies)|out|doubtful|questionable|reserve/injured|placed on ir|hamstring|ankle|knee|concussion|torn|sprain|fracture|surgery|ruled out)\b",
-        re.IGNORECASE,
-    )
-    breaking_pattern = re.compile(
-        r"\b(breaking|traded?|releases?|released|waived?|signs?|signed|suspends?|suspended)\b",
-        re.IGNORECASE,
-    )
-
-    impact = "info"
-    if injury_pattern.search(text):
-        impact = "injury"
-    elif breaking_pattern.search(text):
-        impact = "breaking"
-
+    prepared_list: list[PreparedNewsPlayer] = []
     for plist in name_to_players.values():
-        # If multiple owned players share the exact same full name, attach neither
         if len(plist) > 1:
             continue
 
         p = plist[0]
         pname = p.get("name", "")
-        if len(pname.split()) < 2 and p.get("pos") != "DST":
+        is_dst = p.get("pos") == "DST"
+        if len(pname.split()) < 2 and not is_dst:
             continue
 
-        # Token boundary matching for full name and clean variants (e.g. without suffix)
         variants = [pname, pname.rstrip(".")]
-        no_suffix = re.sub(
-            r"\s+(?:jr\.?|sr\.?|iii|ii|iv)(?=\W|$)", "", pname, flags=re.IGNORECASE
-        ).rstrip(" .")
+        no_suffix = _NEWS_SUFFIX_PATTERN.sub("", pname).rstrip(" .")
         if no_suffix != pname and len(no_suffix.split()) >= 2:
             variants.append(no_suffix)
 
-        matched = False
+        unique_variants: list[str] = []
         for v in variants:
-            pattern = re.compile(r"\b" + re.escape(v) + r"\b", re.IGNORECASE)
+            if v and v not in unique_variants:
+                unique_variants.append(v)
+
+        patterns = tuple(
+            re.compile(r"\b" + re.escape(v) + r"\b", re.IGNORECASE) for v in unique_variants
+        )
+        dst_in_name = bool(_NEWS_DST_NAME_PATTERN.search(pname)) if is_dst else False
+
+        prepared_list.append(
+            PreparedNewsPlayer(
+                player=p,
+                patterns=patterns,
+                is_dst=is_dst,
+                dst_in_name=dst_in_name,
+            )
+        )
+
+    return tuple(prepared_list)
+
+
+def match_feed_item_to_players(
+    item: dict[str, Any],
+    prepared_matcher: PreparedNewsMatcher,
+) -> list[tuple[dict[str, Any], str]]:
+    """Matches all prepared players in owned order; injury takes impact precedence."""
+    text = f"{item.get('title', '')} {item.get('description', '')}"
+    if not text.strip():
+        return []
+
+    impact = "info"
+    if _NEWS_INJURY_PATTERN.search(text):
+        impact = "injury"
+    elif _NEWS_BREAKING_PATTERN.search(text):
+        impact = "breaking"
+
+    matched_players: list[tuple[dict[str, Any], str]] = []
+    for prep in prepared_matcher:
+        for pattern in prep.patterns:
             occurrence = pattern.search(text)
             if not occurrence:
                 continue
-            if p.get("pos") == "DST" and not (
-                re.search(r"\b(?:d/st|dst|defen[sc]e|special teams)\b", pname, re.IGNORECASE)
-                or re.match(
-                    r"^\W{0,3}(?:d/st|dst|defen[sc]e|defensive unit|special teams)\b",
-                    text[occurrence.end() : occurrence.end() + 32],
-                    re.IGNORECASE,
-                )
+            if prep.is_dst and not (
+                prep.dst_in_name
+                or _NEWS_DST_CONTEXT_PATTERN.match(text[occurrence.end() : occurrence.end() + 32])
             ):
                 continue
-            matched = True
+            matched_players.append((prep.player, impact))
             break
-
-        if matched:
-            matched_players.append((p, impact))
 
     return matched_players
 
@@ -2577,6 +2617,7 @@ def refresh_player_news(
 
     owned_index = get_owned_player_index(db_path=db_path)
     owned_players = owned_index["players"]
+    prepared_matcher = prepare_news_matcher(owned_players)
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     now_iso = now_utc.isoformat()
@@ -2664,7 +2705,7 @@ def refresh_player_news(
                     news_to_insert = []
                     matched_keys_by_guid: dict[str, set[str]] = {}
                     for item in parsed_items:
-                        matched = match_feed_item_to_players(item, owned_players)
+                        matched = match_feed_item_to_players(item, prepared_matcher)
                         matched_keys_by_guid.setdefault(item["guid"], set()).update(
                             p["canonical_key"] for p, _ in matched
                         )
@@ -3474,12 +3515,21 @@ def get_waiver_matrix(
                         injured_starters_by_pos.setdefault(spos, []).append(s)
 
             # B. Owned RBs by NFL team (for direct handcuff matching)
-            owned_rbs_by_team: dict[str, list[str]] = {}
+            raw_rbs_by_team: dict[str, list[tuple[str, str]]] = {}
             for p in my_starters + my_bench:
                 if isinstance(p, dict) and str(p.get("pos", "")).upper() == "RB":
                     tm = str(p.get("team", "")).upper()
                     if tm and tm != "FA":
-                        owned_rbs_by_team.setdefault(tm, []).append(p.get("name", "RB"))
+                        rb_name = p.get("name", "RB")
+                        raw_rbs_by_team.setdefault(tm, []).append(
+                            (rb_name, normalize_name(rb_name))
+                        )
+
+            owned_rbs_by_team: dict[str, tuple[tuple[str, str], tuple[str, str] | None]] = {}
+            for tm, rb_list in raw_rbs_by_team.items():
+                first_rb = rb_list[0]
+                second_rb = next((rb for rb in rb_list if rb[1] != first_rb[1]), None)
+                owned_rbs_by_team[tm] = (first_rb, second_rb)
 
             # Starters count by position
             starter_pos_counts: dict[str, int] = {}
@@ -3531,6 +3581,26 @@ def get_waiver_matrix(
                     ):
                         bench_lowest_by_pos[bpos] = b_enriched
 
+            # E. Starter bye needs and bench coverage precomputation
+            bench_byes_by_pos: dict[str, list[Any]] = {}
+            for b in my_bench:
+                if isinstance(b, dict):
+                    bpos = str(b.get("pos", "")).upper()
+                    binj = b.get("injury")
+                    if not (isinstance(binj, dict) and binj.get("status") in ("OUT", "IR")):
+                        bench_byes_by_pos.setdefault(bpos, []).append(b.get("bye"))
+
+            uncovered_starters_by_pos: dict[str, list[dict[str, Any]]] = {}
+            for s in my_starters:
+                if isinstance(s, dict):
+                    spos = str(s.get("pos", "")).upper()
+                    s_bye = s.get("bye")
+                    if s_bye:
+                        eligible_bench_byes = bench_byes_by_pos.get(spos, [])
+                        bench_covers = any(b_bye != s_bye for b_bye in eligible_bench_byes)
+                        if not bench_covers:
+                            uncovered_starters_by_pos.setdefault(spos, []).append(s)
+
             league_contexts.append(
                 {
                     "id": lid,
@@ -3540,13 +3610,12 @@ def get_waiver_matrix(
                     "is_dynasty": is_dynasty_league(lg),
                     "owned_names": owned_names,
                     "explicit_fa": explicit_fa,
-                    "my_starters": my_starters,
-                    "my_bench": my_bench,
                     "injured_starters_by_pos": injured_starters_by_pos,
                     "owned_rbs_by_team": owned_rbs_by_team,
                     "starter_pos_counts": starter_pos_counts,
                     "required_pos_counts": required_pos_counts,
                     "bench_lowest_by_pos": bench_lowest_by_pos,
+                    "uncovered_starters_by_pos": uncovered_starters_by_pos,
                 }
             )
     finally:
@@ -3554,13 +3623,25 @@ def get_waiver_matrix(
 
     # Load master player pool
     pool = load_players_data()
-    recommendations = []
+    recommendations: list[dict[str, Any]] = []
+    is_positive_limit = limit > 0
+    top_heap: list[tuple[tuple[Any, ...], int, dict[str, Any]]] = []
     clean_search = search.lower().strip() if search else None
     clean_pos_filter = (
         pos_filter.upper().strip() if pos_filter and pos_filter.upper() != "ALL" else None
     )
 
-    for p in pool:
+    def _waiver_sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
+        avail = int(item.get("available_count", 0))
+        score_val = float(item.get("score") or 0.0)
+        rank_val = float(item.get("rank") or 999.0)
+        matches = item.get("need_matches") or []
+        has_needs = len(matches) > 0
+        if needs_only:
+            return (has_needs, -rank_val, score_val, avail)
+        return (-rank_val, score_val, has_needs, avail)
+
+    for ord_idx, p in enumerate(pool):
         p_name = p.get("name", "")
         norm = normalize_name(p_name)
         if not norm:
@@ -3626,16 +3707,16 @@ def get_waiver_matrix(
 
             # Tier D: Direct Handcuff (RB on same NFL team as owned RB)
             if p_pos == "RB" and p_team in ctx["owned_rbs_by_team"]:
-                owned_rbs = ctx["owned_rbs_by_team"][p_team]
-                other_rbs = [o for o in owned_rbs if normalize_name(o) != norm]
-                if other_rbs:
+                first_rb, second_rb = ctx["owned_rbs_by_team"][p_team]
+                target_rb = first_rb if norm != first_rb[1] else second_rb
+                if target_rb is not None:
                     need_matches.append(
                         {
                             "league_id": ctx["id"],
                             "league_name": ctx["name"],
                             "type": "HANDCUFF",
                             "icon": "🛡️",
-                            "tag": f"Direct handcuff for {other_rbs[0]} ({p_team})",
+                            "tag": f"Direct handcuff for {target_rb[0]} ({p_team})",
                             "severity": "medium",
                         }
                     )
@@ -3666,33 +3747,21 @@ def get_waiver_matrix(
 
             # Tier B: Upcoming Bye Week Filler
             p_bye = p.get("bye")
-            if p_bye is not None and ctx["my_starters"]:
-                for s in ctx["my_starters"]:
-                    if isinstance(s, dict) and str(s.get("pos", "")).upper() == p_pos:
-                        s_bye = s.get("bye")
-                        if s_bye and s_bye != p_bye:
-                            bench_covers = any(
-                                isinstance(b, dict)
-                                and str(b.get("pos", "")).upper() == p_pos
-                                and b.get("bye") != s_bye
-                                and not (
-                                    b.get("injury")
-                                    and b.get("injury", {}).get("status") in ("OUT", "IR")
-                                )
-                                for b in ctx["my_bench"]
-                            )
-                            if not bench_covers:
-                                need_matches.append(
-                                    {
-                                        "league_id": ctx["id"],
-                                        "league_name": ctx["name"],
-                                        "type": "BYE_FILLER",
-                                        "icon": "⏰",
-                                        "tag": f"Bye cover for {s.get('name')} (Week {s_bye})",
-                                        "severity": "info",
-                                    }
-                                )
-                                break
+            if p_bye is not None and p_pos in ctx["uncovered_starters_by_pos"]:
+                for s in ctx["uncovered_starters_by_pos"][p_pos]:
+                    s_bye = s.get("bye")
+                    if s_bye != p_bye:
+                        need_matches.append(
+                            {
+                                "league_id": ctx["id"],
+                                "league_name": ctx["name"],
+                                "type": "BYE_FILLER",
+                                "icon": "⏰",
+                                "tag": f"Bye cover for {s.get('name')} (Week {s_bye})",
+                                "severity": "info",
+                            }
+                        )
+                        break
 
             # Tier E: Empty Starting Slot (only if league requires this starting position)
             req_count = ctx["required_pos_counts"].get(p_pos, 0)
@@ -3719,35 +3788,35 @@ def get_waiver_matrix(
         if needs_only and not need_matches:
             continue
 
-        recommendations.append(
-            {
-                "player": p,
-                "name": p_name,
-                "pos": p_pos,
-                "team": p_team,
-                "bye": p.get("bye"),
-                "score": score,
-                "rank": rank,
-                "format_key": format_key,
-                "injury": p.get("injury"),
-                "available_in": available_in,
-                "available_count": len(available_in),
-                "need_matches": need_matches,
-                "is_priority": len(need_matches) > 0 or score > 60,
-                "is_watchlisted": is_watchlisted,
-                "watchlist_note": watchlist.get(norm, ""),
-            }
-        )
+        rec = {
+            "player": p,
+            "name": p_name,
+            "pos": p_pos,
+            "team": p_team,
+            "bye": p.get("bye"),
+            "score": score,
+            "rank": rank,
+            "format_key": format_key,
+            "injury": p.get("injury"),
+            "available_in": available_in,
+            "available_count": len(available_in),
+            "need_matches": need_matches,
+            "is_priority": len(need_matches) > 0 or score > 60,
+            "is_watchlisted": is_watchlisted,
+            "watchlist_note": watchlist.get(norm, ""),
+        }
+        if is_positive_limit:
+            entry = (_waiver_sort_key(rec), -ord_idx, rec)
+            if len(top_heap) < limit:
+                heapq.heappush(top_heap, entry)
+            else:
+                heapq.heappushpop(top_heap, entry)
+        else:
+            recommendations.append(rec)
 
-    def _waiver_sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
-        avail = int(item.get("available_count", 0))
-        score_val = float(item.get("score") or 0.0)
-        rank_val = float(item.get("rank") or 999.0)
-        matches = item.get("need_matches") or []
-        has_needs = len(matches) > 0
-        if needs_only:
-            return (has_needs, -rank_val, score_val, avail)
-        return (-rank_val, score_val, has_needs, avail)
+    if is_positive_limit:
+        top_heap.sort(reverse=True)
+        return [entry[2] for entry in top_heap]
 
     recommendations.sort(key=_waiver_sort_key, reverse=True)
     return recommendations[:limit]

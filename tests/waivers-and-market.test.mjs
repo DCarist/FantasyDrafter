@@ -877,6 +877,558 @@ print(json.dumps({
   releaseWatchlist({ ok: true, json: async () => ({ ok: true, watchlist: {} }) });
   await abandonedEntry;
   eq(abandonedWaiverRequests, 0, 'Abandoned view entry does not dispatch a late waiver request');
+
+  // ----------------------------------------------------------------------------
+  // 11. Bounded Top-K Heap Selection, Limits & Stable Tie-Breaking (R07)
+  // ----------------------------------------------------------------------------
+  const r07SelectionScript = `
+import json, os, sys, tempfile
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+with tempfile.TemporaryDirectory(prefix='r07-selection-') as td:
+    db = os.path.join(td, 'selection.db')
+    mgr.init_db(db)
+    mgr.save_league(
+        'lg1', 'manual', 'Dynasty 1',
+        settings={'leagueType': 'dynasty', 'roster_positions': ['QB', 'RB', 'WR', 'TE']},
+        my_team_id='t1', db_path=db
+    )
+    mgr.save_roster_snapshots('lg1', [{'team_id': 't1', 'starters': [], 'bench': []}], snapshot_date='2026-09-01', db_path=db)
+
+    # Master pool:
+    # p0: rank 10, score 97.0
+    # p1: rank 20, score 93.7
+    # p2: rank 20, score 93.7 (exact tie with p1 in sort key)
+    # p3: rank 30, score 90.3
+    # p_zero: rank 0 (float(rank or 999.0) preserves zero as 999.0 in sort key, so p0 beats p_zero!)
+    pool = [
+        {'id': 'p0', 'name': 'Player Zero', 'pos': 'QB', 'team': 'BUF', 'dynSF': 10, 'dyn1QB': 10, 'redraft': 10},
+        {'id': 'p1', 'name': 'Player One', 'pos': 'WR', 'team': 'MIA', 'dynSF': 20, 'dyn1QB': 20, 'redraft': 20},
+        {'id': 'p2', 'name': 'Player Two', 'pos': 'WR', 'team': 'NE', 'dynSF': 20, 'dyn1QB': 20, 'redraft': 20},
+        {'id': 'p3', 'name': 'Player Three', 'pos': 'TE', 'team': 'NYJ', 'dynSF': 30, 'dyn1QB': 30, 'redraft': 30},
+        {'id': 'p_zero', 'name': 'Player Rank Zero', 'pos': 'QB', 'team': 'BAL', 'adp': 0},
+    ]
+    mgr._PLAYERS_CACHE = pool
+    mgr._PLAYER_BY_NAME = {mgr.normalize_name(p['name']): p for p in pool}
+
+    res_1 = mgr.get_waiver_matrix(limit=1, db_path=db)
+    res_2 = mgr.get_waiver_matrix(limit=2, db_path=db)
+    res_3 = mgr.get_waiver_matrix(limit=3, db_path=db)
+    res_exceed = mgr.get_waiver_matrix(limit=100, db_path=db)
+    res_0 = mgr.get_waiver_matrix(limit=0, db_path=db)
+    res_neg1 = mgr.get_waiver_matrix(limit=-1, db_path=db)
+    res_neg2 = mgr.get_waiver_matrix(limit=-2, db_path=db)
+    res_neg5 = mgr.get_waiver_matrix(limit=-5, db_path=db)
+    needs_limits = {
+        str(limit): [r['player']['id'] for r in mgr.get_waiver_matrix(limit=limit, needs_only=True, db_path=db)]
+        for limit in (1, 2, 3, 100, 0, -1, -2, -5)
+    }
+
+    first_rec_keys = sorted(list(res_1[0].keys())) if res_1 else []
+
+    # Fill QB, RB, WR slots with healthy starters so ONLY TE has an unfilled/injured need!
+    mgr.save_roster_snapshots(
+        'lg1',
+        [{'team_id': 't1', 'starters': [
+            {'name': 'Healthy QB', 'pos': 'QB', 'team': 'BUF', 'bye': 5},
+            {'name': 'Healthy RB', 'pos': 'RB', 'team': 'KC', 'bye': 6},
+            {'name': 'Healthy WR', 'pos': 'WR', 'team': 'DAL', 'bye': 7},
+            {'name': 'Injured TE', 'pos': 'TE', 'team': 'SF', 'bye': 8, 'injury': {'status': 'OUT'}},
+        ], 'bench': []}],
+        snapshot_date='2026-09-02', db_path=db
+    )
+    needs_normal = mgr.get_waiver_matrix(limit=10, needs_only=False, db_path=db)
+    needs_only_res = mgr.get_waiver_matrix(limit=10, needs_only=True, db_path=db)
+
+    # Boundary ties testing:
+    # Add a second league lg2 to test available_count ties
+    mgr.save_league(
+        'lg2', 'manual', 'Dynasty 2',
+        settings={'leagueType': 'dynasty', 'roster_positions': []},
+        my_team_id='t2', db_path=db
+    )
+    mgr.save_roster_snapshots(
+        'lg2',
+        [{'team_id': 't2', 'starters': [], 'bench': [{'name': 'Rostered B', 'pos': 'WR', 'team': 'MIA'}]}],
+        snapshot_date='2026-09-02', db_path=db
+    )
+    tie_pool = [
+        {'id': 'tie_need', 'name': 'Tie Need', 'pos': 'TE', 'team': 'NYJ', 'dynSF': 25, 'dyn1QB': 25, 'redraft': 25},
+        {'id': 'tie_a', 'name': 'Tie High Avail', 'pos': 'WR', 'team': 'NE', 'dynSF': 25, 'dyn1QB': 25, 'redraft': 25},
+        {'id': 'tie_b', 'name': 'Rostered B', 'pos': 'WR', 'team': 'MIA', 'dynSF': 25, 'dyn1QB': 25, 'redraft': 25},
+    ]
+    mgr._PLAYERS_CACHE = tie_pool
+    mgr._PLAYER_BY_NAME = {mgr.normalize_name(p['name']): p for p in tie_pool}
+
+    tie_normal = mgr.get_waiver_matrix(limit=3, needs_only=False, db_path=db)
+    tie_needs = mgr.get_waiver_matrix(limit=3, needs_only=True, db_path=db)
+
+    print(json.dumps({
+        'ids_1': [r['player']['id'] for r in res_1],
+        'ids_2': [r['player']['id'] for r in res_2],
+        'ids_3': [r['player']['id'] for r in res_3],
+        'ids_exceed': [r['player']['id'] for r in res_exceed],
+        'count_0': len(res_0),
+        'ids_neg1': [r['player']['id'] for r in res_neg1],
+        'ids_neg2': [r['player']['id'] for r in res_neg2],
+        'count_neg5': len(res_neg5),
+        'needs_limits': needs_limits,
+        'first_rec_keys': first_rec_keys,
+        'p1_rank': res_2[1]['rank'],
+        'p1_score': res_2[1]['score'],
+        'needs_normal_first_id': needs_normal[0]['player']['id'] if needs_normal else None,
+        'needs_only_ids': [r['player']['id'] for r in needs_only_res],
+        'needs_only_first_tag': needs_only_res[0]['need_matches'][0]['tag'] if needs_only_res and needs_only_res[0]['need_matches'] else None,
+        'tie_normal_ids': [r['player']['id'] for r in tie_normal],
+        'tie_needs_ids': [r['player']['id'] for r in tie_needs],
+    }))
+`;
+
+  const selRes = pyRunner(r07SelectionScript);
+  eq(selRes.ids_1, ['p0'], 'Limit 1 retains only the top candidate');
+  eq(
+    selRes.ids_2,
+    ['p0', 'p1'],
+    'Equal sort keys tie-break stably by original pool ordinal (p1 beats p2)',
+  );
+  eq(selRes.ids_3, ['p0', 'p1', 'p2'], 'Limit 3 retains top 3 in descending rank order');
+  eq(
+    selRes.ids_exceed,
+    ['p0', 'p1', 'p2', 'p3', 'p_zero'],
+    'Limit exceeding candidate pool count returns all candidates in correct order, preserving rank zero as 999',
+  );
+  eq(selRes.count_0, 0, 'Limit 0 returns empty candidate list');
+  eq(
+    selRes.ids_neg1,
+    ['p0', 'p1', 'p2', 'p3'],
+    'Negative limit -1 retains Python slice semantics (all but last 1)',
+  );
+  eq(
+    selRes.ids_neg2,
+    ['p0', 'p1', 'p2'],
+    'Negative limit -2 retains Python slice semantics (all but last 2)',
+  );
+  eq(selRes.count_neg5, 0, 'Negative limit -5 exceeding length returns empty list');
+  eq(
+    selRes.needs_limits,
+    {
+      1: ['p0'],
+      2: ['p0', 'p1'],
+      3: ['p0', 'p1', 'p2'],
+      100: ['p0', 'p1', 'p2', 'p3', 'p_zero'],
+      0: [],
+      '-1': ['p0', 'p1', 'p2', 'p3'],
+      '-2': ['p0', 'p1', 'p2'],
+      '-5': [],
+    },
+    'Needs-only selection preserves stable ties and positive/nonpositive limit boundaries',
+  );
+  eq(
+    selRes.first_rec_keys,
+    [
+      'available_count',
+      'available_in',
+      'bye',
+      'format_key',
+      'injury',
+      'is_priority',
+      'is_watchlisted',
+      'name',
+      'need_matches',
+      'player',
+      'pos',
+      'rank',
+      'score',
+      'team',
+      'watchlist_note',
+    ],
+    'Recommendation payload matches exact public contract keys without internal keys',
+  );
+  eq(selRes.p1_rank, 20.0, 'Candidate rank is preserved');
+  eq(selRes.p1_score, 93.7, 'Candidate score is preserved');
+  eq(selRes.needs_normal_first_id, 'p0', 'Normal mode orders by rank/score before need matches');
+  eq(
+    selRes.needs_only_ids,
+    ['p3'],
+    'Needs-only mode filters to only candidates filling an active roster need',
+  );
+  eq(
+    selRes.needs_only_first_tag,
+    'Fills Injured TE (OUT) starter hole',
+    'Injury sub need match has expected tag',
+  );
+  eq(
+    selRes.tie_normal_ids,
+    ['tie_need', 'tie_a', 'tie_b'],
+    'Normal mode breaks ties: has_needs first, then higher available_count',
+  );
+  eq(
+    selRes.tie_needs_ids,
+    ['tie_need'],
+    'Needs-only mode filters out candidates without active needs',
+  );
+
+  // ----------------------------------------------------------------------------
+  // 12. Precomputed Need Matching, Snapshot Semantics & Ownership Fallbacks (R07)
+  // ----------------------------------------------------------------------------
+  const r07NeedMatchingScript = `
+import json, os, sys, tempfile
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+with tempfile.TemporaryDirectory(prefix='r07-needs-') as td:
+    db = os.path.join(td, 'needs.db')
+    mgr.init_db(db)
+
+    mgr.save_league(
+        'lg_dyn', 'manual', 'Dynasty Superflex',
+        settings={'leagueType': 'dynasty', 'roster_positions': ['QB', 'RB', 'WR', 'WR', 'TE', 'SUPER_FLEX']},
+        my_team_id='mine', db_path=db
+    )
+    mgr.save_league(
+        'lg_red', 'manual', 'Redraft PPR',
+        settings={'leagueType': 'redraft', 'scoring': 'ppr', 'roster_positions': ['QB', 'RB', 'WR', 'TE']},
+        my_team_id='mine', db_path=db
+    )
+
+    starters_dyn = [
+        {'name': 'Starter QB', 'pos': 'QB', 'team': 'BUF', 'bye': 12},
+        {'name': 'Ken Walker', 'pos': 'RB', 'team': 'SEA', 'bye': 10},
+        {'name': 'Starter WR1', 'pos': 'WR', 'team': 'DAL', 'bye': 7},
+        {'name': 'Starter WR2', 'pos': 'WR', 'team': 'KC', 'bye': 8},
+        {'name': 'Starter TE', 'pos': 'TE', 'team': 'SF', 'bye': 9},
+    ]
+    bench_dyn = [
+        {'name': 'Zach Charbonnet', 'pos': 'RB', 'team': 'SEA', 'bye': 10},
+        {'name': 'Bench WR', 'pos': 'WR', 'team': 'GB', 'bye': 7},
+    ]
+    opponent_roster = {
+        'team_id': 'opp',
+        'starters': [],
+        'bench': [],
+        'taxi': [{'name': 'Taxi Prospect', 'pos': 'WR', 'team': 'CHI'}],
+        'ir': [{'name': 'IR Veteran', 'pos': 'RB', 'team': 'BAL'}]
+    }
+    mgr.save_roster_snapshots(
+        'lg_dyn',
+        [{'team_id': 'mine', 'starters': starters_dyn, 'bench': bench_dyn}, opponent_roster],
+        snapshot_date='2026-09-01', db_path=db
+    )
+
+    pool = [
+        {'id': 'cand_wr_bye9', 'name': 'Candidate WR9', 'pos': 'WR', 'team': 'MIA', 'bye': 9, 'dynSF': 50, 'redraft': 50},
+        {'id': 'cand_wr_bye7', 'name': 'Candidate WR7', 'pos': 'WR', 'team': 'NE', 'bye': 7, 'dynSF': 55, 'redraft': 55},
+        {'id': 'cand_rb_sea', 'name': 'Kenny McIntosh', 'pos': 'RB', 'team': 'SEA', 'bye': 10, 'dynSF': 60, 'redraft': 60},
+        {'id': 'taxi_guy', 'name': 'Taxi Prospect', 'pos': 'WR', 'team': 'CHI', 'dynSF': 70, 'redraft': 70},
+        {'id': 'ir_guy', 'name': 'IR Veteran', 'pos': 'RB', 'team': 'BAL', 'dynSF': 80, 'redraft': 80},
+        {'id': 'owned_star', 'name': 'Ken Walker', 'pos': 'RB', 'team': 'SEA', 'bye': 10, 'dynSF': 15, 'redraft': 15},
+    ]
+    mgr._PLAYERS_CACHE = pool
+    mgr._PLAYER_BY_NAME = {mgr.normalize_name(p['name']): p for p in pool}
+
+    res1 = mgr.get_waiver_matrix(league_id='lg_dyn', db_path=db)
+    wr9_rec = next(r for r in res1 if r['player']['id'] == 'cand_wr_bye9')
+    wr9_bye_tags = [m['tag'] for m in wr9_rec['need_matches'] if m['type'] == 'BYE_FILLER']
+
+    wr7_rec = next(r for r in res1 if r['player']['id'] == 'cand_wr_bye7')
+    wr7_bye_tags = [m['tag'] for m in wr7_rec['need_matches'] if m['type'] == 'BYE_FILLER']
+
+    mcintosh_rec = next(r for r in res1 if r['player']['id'] == 'cand_rb_sea')
+    handcuff_tags = [m['tag'] for m in mcintosh_rec['need_matches'] if m['type'] == 'HANDCUFF']
+
+    taxi_in_res = any(r['player']['id'] == 'taxi_guy' for r in res1)
+    ir_in_res = any(r['player']['id'] == 'ir_guy' for r in res1)
+
+    # With no healthy bench coverage, skip the candidate's own bye and label WR2.
+    mgr.save_roster_snapshots(
+        'lg_dyn',
+        [{'team_id': 'mine', 'starters': starters_dyn, 'bench': [
+            {'name': 'Bench WR', 'pos': 'WR', 'team': 'GB', 'bye': 7, 'injury': {'status': 'OUT'}},
+        ]}],
+        snapshot_date='2026-09-01', db_path=db
+    )
+    next_starter_rec = next(
+        r for r in mgr.get_waiver_matrix(league_id='lg_dyn', db_path=db)
+        if r['player']['id'] == 'cand_wr_bye7'
+    )
+    next_starter_tags = [m['tag'] for m in next_starter_rec['need_matches'] if m['type'] == 'BYE_FILLER']
+
+    # Coverage variants: differing bye covers
+    bench_dyn_differing = [
+        {'name': 'Zach Charbonnet', 'pos': 'RB', 'team': 'SEA', 'bye': 10},
+        {'name': 'Bench WR', 'pos': 'WR', 'team': 'GB', 'bye': 8},
+    ]
+    mgr.save_roster_snapshots(
+        'lg_dyn',
+        [{'team_id': 'mine', 'starters': [{'name': 'Starter WR1', 'pos': 'WR', 'team': 'DAL', 'bye': 7}], 'bench': bench_dyn_differing}],
+        snapshot_date='2026-09-02', db_path=db
+    )
+    res_differing = mgr.get_waiver_matrix(league_id='lg_dyn', db_path=db)
+    wr9_rec_diff = next(r for r in res_differing if r['player']['id'] == 'cand_wr_bye9')
+    wr9_diff_bye_tags = [m['tag'] for m in wr9_rec_diff['need_matches'] if m['type'] == 'BYE_FILLER']
+
+    # Missing bye covers
+    bench_dyn_missing = [
+        {'name': 'Zach Charbonnet', 'pos': 'RB', 'team': 'SEA', 'bye': 10},
+        {'name': 'Bench WR', 'pos': 'WR', 'team': 'GB', 'bye': None},
+    ]
+    mgr.save_roster_snapshots(
+        'lg_dyn',
+        [{'team_id': 'mine', 'starters': [{'name': 'Starter WR1', 'pos': 'WR', 'team': 'DAL', 'bye': 7}], 'bench': bench_dyn_missing}],
+        snapshot_date='2026-09-03', db_path=db
+    )
+    res_missing = mgr.get_waiver_matrix(league_id='lg_dyn', db_path=db)
+    wr9_rec_miss = next(r for r in res_missing if r['player']['id'] == 'cand_wr_bye9')
+    wr9_miss_bye_tags = [m['tag'] for m in wr9_rec_miss['need_matches'] if m['type'] == 'BYE_FILLER']
+
+    # Injury OUT does not cover
+    bench_dyn_out = [
+        {'name': 'Bench WR', 'pos': 'WR', 'team': 'GB', 'bye': 8, 'injury': {'status': 'OUT'}},
+    ]
+    mgr.save_roster_snapshots(
+        'lg_dyn',
+        [{'team_id': 'mine', 'starters': [{'name': 'Starter WR1', 'pos': 'WR', 'team': 'DAL', 'bye': 7}], 'bench': bench_dyn_out}],
+        snapshot_date='2026-09-04', db_path=db
+    )
+    res_out = mgr.get_waiver_matrix(league_id='lg_dyn', db_path=db)
+    wr9_rec_out = next(r for r in res_out if r['player']['id'] == 'cand_wr_bye9')
+    wr9_out_bye_tags = [m['tag'] for m in wr9_rec_out['need_matches'] if m['type'] == 'BYE_FILLER']
+
+    # Injury IR does not cover
+    bench_dyn_ir = [
+        {'name': 'Bench WR', 'pos': 'WR', 'team': 'GB', 'bye': 8, 'injury': {'status': 'IR'}},
+    ]
+    mgr.save_roster_snapshots(
+        'lg_dyn',
+        [{'team_id': 'mine', 'starters': [{'name': 'Starter WR1', 'pos': 'WR', 'team': 'DAL', 'bye': 7}], 'bench': bench_dyn_ir}],
+        snapshot_date='2026-09-05', db_path=db
+    )
+    res_ir = mgr.get_waiver_matrix(league_id='lg_dyn', db_path=db)
+    wr9_rec_ir = next(r for r in res_ir if r['player']['id'] == 'cand_wr_bye9')
+    wr9_ir_bye_tags = [m['tag'] for m in wr9_rec_ir['need_matches'] if m['type'] == 'BYE_FILLER']
+
+    # Injury DOUBTFUL covers
+    bench_dyn_doubtful = [
+        {'name': 'Bench WR', 'pos': 'WR', 'team': 'GB', 'bye': 8, 'injury': {'status': 'DOUBTFUL'}},
+    ]
+    mgr.save_roster_snapshots(
+        'lg_dyn',
+        [{'team_id': 'mine', 'starters': [{'name': 'Starter WR1', 'pos': 'WR', 'team': 'DAL', 'bye': 7}], 'bench': bench_dyn_doubtful}],
+        snapshot_date='2026-09-06', db_path=db
+    )
+    res_doubtful = mgr.get_waiver_matrix(league_id='lg_dyn', db_path=db)
+    wr9_rec_doubtful = next(r for r in res_doubtful if r['player']['id'] == 'cand_wr_bye9')
+    wr9_doubtful_bye_tags = [m['tag'] for m in wr9_rec_doubtful['need_matches'] if m['type'] == 'BYE_FILLER']
+
+    # Restore owned RB starter + two RB bench entries (including duplicate normalized starter variant Ken Walker III)
+    starters_walker = [
+        {'name': 'Ken Walker', 'pos': 'RB', 'team': 'SEA', 'bye': 10},
+    ]
+    bench_walker_variants = [
+        {'name': 'Ken Walker III', 'pos': 'RB', 'team': 'SEA', 'bye': 10},
+        {'name': 'Zach Charbonnet', 'pos': 'RB', 'team': 'SEA', 'bye': 10},
+    ]
+    mgr.save_roster_snapshots(
+        'lg_dyn',
+        [{'team_id': 'mine', 'starters': starters_walker, 'bench': bench_walker_variants}],
+        snapshot_date='2026-09-07', db_path=db
+    )
+
+    # Explicit waiver snapshot has ['Ken Walker'], overriding ownership
+    conn = mgr.get_db_connection(db)
+    conn.execute(
+        "INSERT INTO waiver_snapshots (snapshot_date, league_id, available_players_json, refreshed_at) VALUES (?, ?, ?, ?)",
+        ('2026-09-07', 'lg_dyn', json.dumps([{'name': 'Ken Walker'}]), '2026-09-07T00:00:00Z')
+    )
+    conn.commit()
+    conn.close()
+    res_explicit = mgr.get_waiver_matrix(league_id='lg_dyn', db_path=db)
+    walker_in_res = next((r for r in res_explicit if r['player']['id'] == 'owned_star'), None)
+    walker_avail_count = walker_in_res['available_count'] if walker_in_res else 0
+    walker_handcuff_tags = [m['tag'] for m in walker_in_res['need_matches'] if m['type'] == 'HANDCUFF'] if walker_in_res else []
+
+    # Newest explicit-empty snapshot falls back to roster ownership without scanning backward
+    conn = mgr.get_db_connection(db)
+    conn.execute(
+        "INSERT INTO waiver_snapshots (snapshot_date, league_id, available_players_json, refreshed_at) VALUES (?, ?, ?, ?)",
+        ('2026-09-08', 'lg_dyn', '[]', '2026-09-08T00:00:00Z')
+    )
+    conn.commit()
+    conn.close()
+    res_fallback_empty = mgr.get_waiver_matrix(league_id='lg_dyn', db_path=db)
+    walker_in_fallback = next((r for r in res_fallback_empty if r['player']['id'] == 'owned_star'), None)
+
+    # Missing selected-team fallback
+    mgr.save_league(
+        'lg_fallback', 'manual', 'Fallback League',
+        settings={'leagueType': 'dynasty'},
+        my_team_id='nonexistent', db_path=db
+    )
+    mgr.save_roster_snapshots(
+        'lg_fallback',
+        [{'team_id': 'mine', 'starters': [{'name': 'Injured QB', 'pos': 'QB', 'injury': {'status': 'OUT'}}], 'bench': []}],
+        snapshot_date='2026-09-01', db_path=db
+     )
+    mgr._PLAYERS_CACHE = [{'id': 'qb1', 'name': 'Test QB', 'pos': 'QB', 'dynSF': 10, 'redraft': 10}]
+    mgr._PLAYER_BY_NAME = {'test qb': mgr._PLAYERS_CACHE[0]}
+    res_fallback_team = mgr.get_waiver_matrix(league_id='lg_fallback', db_path=db)
+    fallback_needs = res_fallback_team[0]['need_matches'] if res_fallback_team else []
+
+    # Mixed format isolation and override
+    mgr._PLAYERS_CACHE = [{'id': 'p_mix', 'name': 'Player Mix', 'pos': 'RB', 'dynSF': 12, 'dyn1QB': 25, 'redraft': 45}]
+    mgr._PLAYER_BY_NAME = {'player mix': mgr._PLAYERS_CACHE[0]}
+    red_single = mgr.get_waiver_matrix(league_id='lg_red', format_key='dyn_sf', db_path=db)
+    dyn_all = mgr.get_waiver_matrix(format_key='dyn_sf', db_path=db)
+    red_all = mgr.get_waiver_matrix(format_key='red_ppr', db_path=db)
+
+    # Full ordered tag emission fixture (Finding 7)
+    # Single league, single candidate triggers all 5 tiers:
+    # 1) INJURY_SUB for Injured RB 1 (IR)
+    # 2) INJURY_SUB for Injured RB 2 (OUT)
+    # 3) HANDCUFF for Ken Walker (SEA)
+    # 4) UPGRADE over Bench RB Target (+200 rank upgrade)
+    # 5) BYE_FILLER for Ken Walker (Week 7)
+    # 6) EMPTY_SLOT for unfilled 4th starting RB slot
+    mgr.save_league(
+        'lg_all_needs', 'manual', 'All Needs League',
+        settings={'leagueType': 'dynasty', 'roster_positions': ['RB', 'RB', 'RB', 'RB']},
+        my_team_id='mine', db_path=db
+    )
+    starters_all = [
+        {'name': 'Injured RB 1', 'pos': 'RB', 'team': 'KC', 'bye': 5, 'injury': {'status': 'IR'}},
+        {'name': 'Injured RB 2', 'pos': 'RB', 'team': 'BUF', 'bye': 6, 'injury': {'status': 'OUT'}},
+        {'name': 'Ken Walker', 'pos': 'RB', 'team': 'SEA', 'bye': 7},
+    ]
+    bench_all = [
+        {'name': 'Bench RB Target', 'pos': 'RB', 'team': 'GB', 'bye': 7, 'dynSF': 250},
+    ]
+    mgr.save_roster_snapshots(
+        'lg_all_needs',
+        [{'team_id': 'mine', 'starters': starters_all, 'bench': bench_all}],
+        snapshot_date='2026-09-01', db_path=db
+    )
+    all_needs_candidate = [
+        {'id': 'all_needs_rb', 'name': 'All Needs RB', 'pos': 'RB', 'team': 'SEA', 'bye': 9, 'dynSF': 50, 'redraft': 50}
+    ]
+    mgr._PLAYERS_CACHE = all_needs_candidate
+    mgr._PLAYER_BY_NAME = {'all needs rb': all_needs_candidate[0]}
+    all_needs_res = mgr.get_waiver_matrix(league_id='lg_all_needs', db_path=db)
+    full_ordered_matches = [
+        {'type': m['type'], 'tag': m['tag']}
+        for m in all_needs_res[0]['need_matches']
+    ] if all_needs_res else []
+
+    print(json.dumps({
+        'wr9_bye_tag': wr9_bye_tags[0] if wr9_bye_tags else None,
+        'wr7_bye_tag': wr7_bye_tags[0] if wr7_bye_tags else None,
+        'next_starter_tags': next_starter_tags,
+        'handcuff_tag': handcuff_tags[0] if handcuff_tags else None,
+        'taxi_in_res': taxi_in_res,
+        'ir_in_res': ir_in_res,
+        'wr9_diff_bye_count': len(wr9_diff_bye_tags),
+        'wr9_miss_bye_count': len(wr9_miss_bye_tags),
+        'wr9_out_bye_tag': wr9_out_bye_tags[0] if wr9_out_bye_tags else None,
+        'wr9_ir_bye_tag': wr9_ir_bye_tags[0] if wr9_ir_bye_tags else None,
+        'wr9_doubtful_bye_count': len(wr9_doubtful_bye_tags),
+        'walker_avail_count': walker_avail_count,
+        'walker_handcuff_tag': walker_handcuff_tags[0] if walker_handcuff_tags else None,
+        'walker_in_fallback': walker_in_fallback is not None,
+        'fallback_team_need_type': fallback_needs[0]['type'] if fallback_needs else None,
+        'red_single_format': red_single[0]['format_key'] if red_single else None,
+        'red_single_rank': red_single[0]['rank'] if red_single else None,
+        'dyn_all_leagues': [avail['league_id'] for r in dyn_all for avail in r['available_in']],
+        'red_all_leagues': [avail['league_id'] for r in red_all for avail in r['available_in']],
+        'full_ordered_matches': full_ordered_matches,
+    }))
+`;
+
+  const needsRes = pyRunner(r07NeedMatchingScript);
+  eq(
+    needsRes.wr9_bye_tag,
+    'Bye cover for Starter WR1 (Week 7)',
+    'Same-bye healthy bench does not cover; first starter in roster order is labeled',
+  );
+  eq(
+    needsRes.wr7_bye_tag,
+    null,
+    'Candidate cannot fill the sole uncovered starter bye; the other starter is bench-covered',
+  );
+  eq(
+    needsRes.next_starter_tags,
+    ['Bye cover for Starter WR2 (Week 8)'],
+    'Without healthy bench coverage, same-bye candidate labels the next uncovered starter',
+  );
+  eq(
+    needsRes.handcuff_tag,
+    'Direct handcuff for Ken Walker (SEA)',
+    'Direct handcuff matches first owned RB in roster order (Ken Walker over Charbonnet)',
+  );
+  eq(needsRes.taxi_in_res, false, 'Taxi squad players are excluded by fallback roster ownership');
+  eq(needsRes.ir_in_res, false, 'IR players are excluded by fallback roster ownership');
+  eq(needsRes.wr9_diff_bye_count, 0, 'Healthy bench player with differing bye covers starter');
+  eq(needsRes.wr9_miss_bye_count, 0, 'Healthy bench player with missing bye covers starter');
+  eq(
+    needsRes.wr9_out_bye_tag,
+    'Bye cover for Starter WR1 (Week 7)',
+    'Bench player with OUT status does not cover starter',
+  );
+  eq(
+    needsRes.wr9_ir_bye_tag,
+    'Bye cover for Starter WR1 (Week 7)',
+    'Bench player with IR status does not cover starter',
+  );
+  eq(
+    needsRes.wr9_doubtful_bye_count,
+    0,
+    'Bench player with DOUBTFUL status covers starter (no bye filler emitted)',
+  );
+  eq(
+    needsRes.walker_avail_count,
+    1,
+    'Newest nonempty waiver snapshot overrides roster ownership, making owned player available',
+  );
+  eq(
+    needsRes.walker_handcuff_tag,
+    'Direct handcuff for Zach Charbonnet (SEA)',
+    'Waiver candidate owned on roster excludes self and duplicate-normalized variants to tag first different RB',
+  );
+  eq(
+    needsRes.walker_in_fallback,
+    false,
+    'Newest explicit-empty snapshot does not scan backward to older snapshot; falls back to ownership',
+  );
+  eq(
+    needsRes.fallback_team_need_type,
+    'INJURY_SUB',
+    'Missing selected team ID falls back to first league roster for need matching',
+  );
+  eq(
+    needsRes.red_single_format,
+    'red_ppr',
+    'Selected league format overrides passed dyn_sf format parameter',
+  );
+  eq(needsRes.red_single_rank, 45.0, 'Resolved rank uses selected league redraft format');
+  assert(
+    needsRes.dyn_all_leagues.includes('lg_dyn') && !needsRes.dyn_all_leagues.includes('lg_red'),
+    'Dynasty format evaluation isolates dynasty leagues from redraft',
+  );
+  assert(
+    needsRes.red_all_leagues.includes('lg_red') && !needsRes.red_all_leagues.includes('lg_dyn'),
+    'Redraft format evaluation isolates redraft leagues from dynasty',
+  );
+  eq(
+    needsRes.full_ordered_matches,
+    [
+      { type: 'INJURY_SUB', tag: 'Fills Injured RB 1 (IR) starter hole' },
+      { type: 'INJURY_SUB', tag: 'Fills Injured RB 2 (OUT) starter hole' },
+      { type: 'HANDCUFF', tag: 'Direct handcuff for Ken Walker (SEA)' },
+      { type: 'UPGRADE', tag: '+200 rank upgrade over Bench RB Target' },
+      { type: 'BYE_FILLER', tag: 'Bye cover for Ken Walker (Week 7)' },
+      { type: 'EMPTY_SLOT', tag: 'Fills empty RB starting slot' },
+    ],
+    'Need matches emitted in strict canonical tier order: all INJURY_SUB in starter order, HANDCUFF, UPGRADE, BYE_FILLER, EMPTY_SLOT',
+  );
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }

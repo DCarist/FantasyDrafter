@@ -1671,6 +1671,373 @@ print(json.dumps({
   eq(res9.sleeper_feed_count, 3, 'League filter matches stories relevant to league roster');
   assert(res9.paged_different, 'Pagination offsets yield stable distinct pages');
 
+  // 9.B Prepared News Matcher Direct Identity & Impact Contract Tests
+  const preparedNewsMatcherScript = `
+import json, sys, os
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+p_mahomes = {"id": "p1", "name": "Patrick Mahomes", "pos": "QB", "canonical_key": "k:p1"}
+p_kelce = {"id": "p2", "name": "Travis Kelce", "pos": "TE", "canonical_key": "k:p2"}
+p_harrison = {"id": "p3", "name": "Marvin Harrison Jr.", "pos": "WR", "canonical_key": "k:p3"}
+p_walker = {"id": "p4", "name": "Kenneth Walker III", "pos": "RB", "canonical_key": "k:p4"}
+p_aj = {"id": "p5", "name": "A.J. Brown", "pos": "WR", "canonical_key": "k:p5"}
+p_green = {"id": "p6", "name": "A.J. Green.", "pos": "WR", "canonical_key": "k:p6"}
+p_cowboys = {"id": "p7", "name": "Dallas Cowboys", "pos": "DST", "canonical_key": "k:p7"}
+p_bills = {"id": "p8", "name": "Buffalo Bills D/ST", "pos": "DST", "canonical_key": "k:p8"}
+p_lamar = {"id": "p9", "name": "Lamar", "pos": "QB", "canonical_key": "k:p9"}
+p_empty_name = {"id": "p10", "name": "", "pos": "RB", "canonical_key": "k:p10"}
+p_josh1 = {"id": "p11", "name": "Josh Allen", "pos": "QB", "canonical_key": "k:p11"}
+p_josh2 = {"id": "p12", "name": "Josh Allen", "pos": "LB", "canonical_key": "k:p12"}
+p_dj1 = {"id": "p13", "name": "D.J. Moore", "pos": "WR", "canonical_key": "k:p13"}
+p_dj2 = {"id": "p14", "name": "DJ Moore", "pos": "WR", "canonical_key": "k:p14"}
+p_broncos = {"id": "p_single_dst", "name": "Broncos", "pos": "DST", "canonical_key": "k:broncos"}
+
+owned = {
+    p["canonical_key"]: p
+    for p in [
+        p_mahomes, p_kelce, p_harrison, p_walker, p_aj, p_green,
+        p_cowboys, p_bills, p_lamar, p_empty_name,
+        p_josh1, p_josh2, p_dj1, p_dj2, p_broncos
+    ]
+}
+
+prep = mgr.prepare_news_matcher(owned)
+prep_rev = mgr.prepare_news_matcher({p["canonical_key"]: p for p in [p_kelce, p_mahomes]})
+
+def run_match(item, matcher=prep):
+    return [{"name": p["name"], "impact": imp} for p, imp in mgr.match_feed_item_to_players(item, matcher)]
+
+results = {
+    "full_name_title": run_match({"title": "Patrick Mahomes throws 5 touchdowns in dominant win", "description": ""}),
+    "full_name_body": run_match({"title": "Game Highlights", "description": "Chiefs tight end Travis Kelce recorded 10 receptions for 120 yards."}),
+    "case_insensitivity": run_match({"title": "patrick mahomes and TRAVIS KELCE celebrate after victory", "description": ""}),
+    "token_boundary": run_match({"title": "Patrick Mahomesian passes and Kelceesque catches amaze fans", "description": ""}),
+    "suffix_full": run_match({"title": "Marvin Harrison Jr. made an incredible toe-tap catch", "description": ""}),
+    "suffix_stripped": run_match({"title": "Marvin Harrison made an incredible catch, while Kenneth Walker rushed for 100 yards", "description": ""}),
+    "literal_punctuation": run_match({"title": "A.J. Brown catches game-winner", "description": ""}),
+    "punctuation_mismatch": run_match({"title": "AJ Brown catches game-winner", "description": ""}),
+    "trailing_period_stripped": run_match({"title": "Veteran A.J. Green announces retirement", "description": "Ten-time Pro Bowler steps away."}),
+    "empty_text": run_match({"title": "", "description": ""}),
+    "whitespace_only": run_match({"title": "   ", "description": "  " + chr(9) + chr(10) + "  "}),
+    "missing_keys": run_match({}),
+    "unnamed_and_single_token_excluded": run_match({"title": "Lamar ran for 80 yards", "description": ""}),
+    "normalized_collisions_excluded": run_match({"title": "Josh Allen passed for 300 yards and D.J. Moore had 8 catches", "description": ""}),
+    "surname_only_rejected": run_match({"title": "Mahomes led the drive, but Kelce was stopped short", "description": ""}),
+    "multiple_names_stable_owned_order": run_match({"title": "Travis Kelce and Patrick Mahomes connect on game-winner", "description": ""}),
+    "reverse_owned_order": run_match({"title": "Patrick Mahomes and Travis Kelce connect on game-winner", "description": ""}, matcher=prep_rev),
+    "dst_bare_name_rejected": run_match({"title": "Dallas Cowboys trade backup quarterback to rivals", "description": "Front office news."}),
+    "dst_accepted_defense_context": run_match({"title": "Dallas Cowboys defense held opponents to under 200 yards", "description": ""}),
+    "dst_accepted_dst_context": run_match({"title": "Dallas Cowboys D/ST scored two defensive touchdowns", "description": ""}),
+    "dst_accepted_special_teams_context": run_match({"title": "Dallas Cowboys special teams forced a crucial fumble", "description": ""}),
+    "dst_name_contains_dst_accepted": run_match({"title": "Buffalo Bills D/ST ranks first in fantasy points", "description": ""}),
+    "dst_first_occurrence_no_context_later_has_context": run_match({"title": "Dallas Cowboys traded a draft pick, but later Dallas Cowboys defense held strong.", "description": ""}),
+    "dst_distant_context_rejected": run_match({"title": "Dallas Cowboys were excellent in yesterday's big divisional game and their defense was dominant.", "description": ""}),
+    "dst_single_token_accepted": run_match({"title": "Broncos defense forced five turnovers in blowout victory", "description": ""}),
+    "impact_injury_only": run_match({"title": "Patrick Mahomes suffered an ankle sprain", "description": "Ruled out for week."}),
+    "impact_breaking_only": run_match({"title": "Breaking: Patrick Mahomes signed a record contract extension", "description": "Major transaction."}),
+    "impact_precedence_injury_over_breaking": run_match({"title": "Breaking: Patrick Mahomes placed on IR after surgery", "description": "Traded player is out."}),
+    "impact_info_only": run_match({"title": "Patrick Mahomes attends charity press conference", "description": "Speaking to media."}),
+}
+
+print(json.dumps(results))
+`;
+  const resMatcher = pyRunner(preparedNewsMatcherScript);
+  eq(
+    resMatcher.full_name_title,
+    [{ name: 'Patrick Mahomes', impact: 'info' }],
+    'Prepared news matcher matches full name in title',
+  );
+  eq(
+    resMatcher.full_name_body,
+    [{ name: 'Travis Kelce', impact: 'info' }],
+    'Prepared news matcher matches full name in description/body',
+  );
+  eq(
+    resMatcher.case_insensitivity,
+    [
+      { name: 'Patrick Mahomes', impact: 'info' },
+      { name: 'Travis Kelce', impact: 'info' },
+    ],
+    'Prepared news matcher matches case-insensitively in owned order',
+  );
+  eq(resMatcher.token_boundary, [], 'Prepared news matcher rejects sub-token / boundary mismatch');
+  eq(
+    resMatcher.suffix_full,
+    [{ name: 'Marvin Harrison Jr.', impact: 'info' }],
+    'Prepared news matcher matches full suffix',
+  );
+  eq(
+    resMatcher.suffix_stripped,
+    [
+      { name: 'Marvin Harrison Jr.', impact: 'info' },
+      { name: 'Kenneth Walker III', impact: 'info' },
+    ],
+    'Prepared news matcher matches stripped suffix variants',
+  );
+  eq(
+    resMatcher.literal_punctuation,
+    [{ name: 'A.J. Brown', impact: 'info' }],
+    'Prepared news matcher matches literal punctuation',
+  );
+  eq(resMatcher.punctuation_mismatch, [], 'Prepared news matcher rejects punctuation mismatch');
+  eq(
+    resMatcher.trailing_period_stripped,
+    [{ name: 'A.J. Green.', impact: 'info' }],
+    'Prepared news matcher matches trailing-period stripped name',
+  );
+  eq(
+    resMatcher.empty_text,
+    [],
+    'Prepared news matcher returns empty list for empty title and description',
+  );
+  eq(
+    resMatcher.whitespace_only,
+    [],
+    'Prepared news matcher returns empty list for whitespace-only text',
+  );
+  eq(
+    resMatcher.missing_keys,
+    [],
+    'Prepared news matcher handles feed item with missing keys gracefully',
+  );
+  eq(
+    resMatcher.unnamed_and_single_token_excluded,
+    [],
+    'Prepared news matcher excludes unnamed and single-token non-DST players',
+  );
+  eq(
+    resMatcher.normalized_collisions_excluded,
+    [],
+    'Prepared news matcher excludes players with normalized-name collisions',
+  );
+  eq(resMatcher.surname_only_rejected, [], 'Prepared news matcher rejects surname-only mentions');
+  eq(
+    resMatcher.multiple_names_stable_owned_order,
+    [
+      { name: 'Patrick Mahomes', impact: 'info' },
+      { name: 'Travis Kelce', impact: 'info' },
+    ],
+    'Prepared news matcher preserves stable owned order for multiple matches',
+  );
+  eq(
+    resMatcher.reverse_owned_order,
+    [
+      { name: 'Travis Kelce', impact: 'info' },
+      { name: 'Patrick Mahomes', impact: 'info' },
+    ],
+    'Prepared news matcher reflects reverse owned insertion order',
+  );
+  eq(
+    resMatcher.dst_bare_name_rejected,
+    [],
+    'Prepared news matcher rejects bare DST team name without defense context',
+  );
+  eq(
+    resMatcher.dst_accepted_defense_context,
+    [{ name: 'Dallas Cowboys', impact: 'info' }],
+    'Prepared news matcher accepts DST with following "defense" context',
+  );
+  eq(
+    resMatcher.dst_accepted_dst_context,
+    [{ name: 'Dallas Cowboys', impact: 'info' }],
+    'Prepared news matcher accepts DST with following "D/ST" context',
+  );
+  eq(
+    resMatcher.dst_accepted_special_teams_context,
+    [{ name: 'Dallas Cowboys', impact: 'info' }],
+    'Prepared news matcher accepts DST with following "special teams" context',
+  );
+  eq(
+    resMatcher.dst_name_contains_dst_accepted,
+    [{ name: 'Buffalo Bills D/ST', impact: 'info' }],
+    'Prepared news matcher accepts DST with D/ST in player name without following context',
+  );
+  eq(
+    resMatcher.dst_first_occurrence_no_context_later_has_context,
+    [],
+    'Prepared news matcher rejects DST when first occurrence lacks context even if later occurrence has context',
+  );
+  eq(
+    resMatcher.dst_distant_context_rejected,
+    [],
+    'Prepared news matcher rejects DST context further than 32 characters away',
+  );
+  eq(
+    resMatcher.dst_single_token_accepted,
+    [{ name: 'Broncos', impact: 'info' }],
+    'Prepared news matcher accepts single-token DST with valid following context',
+  );
+  eq(
+    resMatcher.impact_injury_only,
+    [{ name: 'Patrick Mahomes', impact: 'injury' }],
+    'Prepared news matcher assigns impact="injury"',
+  );
+  eq(
+    resMatcher.impact_breaking_only,
+    [{ name: 'Patrick Mahomes', impact: 'breaking' }],
+    'Prepared news matcher assigns impact="breaking"',
+  );
+  eq(
+    resMatcher.impact_precedence_injury_over_breaking,
+    [{ name: 'Patrick Mahomes', impact: 'injury' }],
+    'Prepared news matcher prioritizes injury impact over breaking news',
+  );
+  eq(
+    resMatcher.impact_info_only,
+    [{ name: 'Patrick Mahomes', impact: 'info' }],
+    'Prepared news matcher assigns impact="info" when neither injury nor breaking keywords match',
+  );
+
+  // 9.C Isolated Fixed-Clock Provider Refresh & GUID Reassociation/Removal Tests
+  const isolatedFixedClockNewsScript = `
+import datetime, json, os, types
+from scripts import in_season_manager as mgr
+
+fixed_db = os.path.join(os.path.dirname(os.environ["TEST_DB"]), "fixed_clock_news.db")
+fixed_season = "2099"
+fixed_pub_date = "2099-10-10T12:00:00+00:00"
+mgr._PLAYERS_CACHE = []
+mgr._PLAYER_BY_NAME = {}
+mgr._SLEEPER_PLAYERS_CACHE = {}
+mgr._SLEEPER_IDS_BY_NAME_POS_TEAM = {}
+
+mgr.save_league(
+    "lg_fixed",
+    "manual",
+    "Fixed League 2099",
+    fixed_season,
+    my_team_id="team_1",
+    my_team_source="user",
+    db_path=fixed_db,
+)
+mgr.save_roster_snapshots(
+    "lg_fixed",
+    [{
+        "team_id": "team_1",
+        "starters": [
+            {"id": "cmc", "name": "Christian McCaffrey", "pos": "RB", "team": "SF"},
+            {"id": "nico", "name": "Nico Collins", "pos": "WR", "team": "HOU"},
+        ],
+    }],
+    snapshot_date="2099-10-10",
+    db_path=fixed_db,
+)
+
+cbs_xml_2099 = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>CBS Sports NFL</title>
+    <item>
+      <title>Christian McCaffrey placed on injured reserve with calf strain</title>
+      <description>San Francisco 49ers star running back Christian McCaffrey has been placed on IR and will miss at least four games.</description>
+      <link>https://www.cbssports.com/nfl/news/cmc-ir-update/</link>
+      <guid>cbs-guid-2099-1</guid>
+      <pubDate>{fixed_pub_date}</pubDate>
+    </item>
+  </channel>
+</rss>"""
+
+espn_xml_2099 = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>ESPN NFL News</title>
+    <item>
+      <title>Christian McCaffrey and Nico Collins lead weekly targets</title>
+      <description>Both Christian McCaffrey and Nico Collins dominated in touches.</description>
+      <link>https://www.espn.com/nfl/story/cmc-collins/</link>
+      <guid>espn-guid-2099-1</guid>
+      <pubDate>{fixed_pub_date}</pubDate>
+    </item>
+  </channel>
+</rss>"""
+
+orig_datetime = mgr.datetime
+class Fixed2099DateTime(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.datetime(2099, 10, 10, 12, 0, 0, tzinfo=tz or datetime.timezone.utc)
+
+mgr.datetime = types.SimpleNamespace(
+    datetime=Fixed2099DateTime,
+    date=datetime.date,
+    timezone=datetime.timezone,
+    timedelta=datetime.timedelta,
+)
+
+try:
+    ref1 = mgr.refresh_player_news(
+        force=True,
+        feed_fixtures={"cbs": cbs_xml_2099, "espn": espn_xml_2099},
+        db_path=fixed_db,
+    )
+    feed1 = mgr.get_news_feed(db_path=fixed_db)
+
+    # Repeat refresh: assert idempotency (0 new items ingested)
+    ref2 = mgr.refresh_player_news(
+        force=True,
+        feed_fixtures={"cbs": cbs_xml_2099, "espn": espn_xml_2099},
+        db_path=fixed_db,
+    )
+
+    # Revision:
+    revised_cbs_2099 = cbs_xml_2099.replace("Christian McCaffrey", "Nico Collins")
+    revised_espn_2099 = espn_xml_2099.replace("Nico Collins", "Unowned Opponent")
+
+    ref3 = mgr.refresh_player_news(
+        force=True,
+        feed_fixtures={"cbs": revised_cbs_2099, "espn": revised_espn_2099},
+        db_path=fixed_db,
+    )
+    feed3 = mgr.get_news_feed(db_path=fixed_db)
+
+    cbs_items_3 = [n for n in feed3["news"] if n["source"] == "CBS Sports"]
+    espn_items_3 = [n for n in feed3["news"] if n["source"] == "ESPN"]
+
+    out = {
+        "ref1_ingested": ref1["items_ingested"],
+        "ref1_status": ref1["status"],
+        "ref1_cbs_status": ref1["provider_status"]["cbs"]["status"],
+        "ref1_espn_status": ref1["provider_status"]["espn"]["status"],
+        "ref2_ingested": ref2["items_ingested"],
+        "feed1_count": feed1["meta"]["total_items"],
+        "feed3_count": feed3["meta"]["total_items"],
+        "cbs_reassociated": len(cbs_items_3) == 1 and cbs_items_3[0]["player_name"] == "Nico Collins",
+        "espn_multi_removed": len(espn_items_3) == 1 and espn_items_3[0]["player_name"] == "Christian McCaffrey",
+    }
+    print(json.dumps(out))
+finally:
+    mgr.datetime = orig_datetime
+`;
+  const resFixed = pyRunner(isolatedFixedClockNewsScript);
+  eq(resFixed.ref1_ingested, 3, 'Isolated fixed-clock refresh ingests stories from both providers');
+  eq(resFixed.ref1_status, 'ok', 'Isolated fixed-clock refresh returns overall status=ok');
+  eq(resFixed.ref1_cbs_status, 'ok', 'Isolated fixed-clock CBS provider status is ok');
+  eq(resFixed.ref1_espn_status, 'ok', 'Isolated fixed-clock ESPN provider status is ok');
+  eq(
+    resFixed.ref2_ingested,
+    0,
+    'Isolated fixed-clock repeat refresh is strictly idempotent (0 ingested)',
+  );
+  eq(
+    resFixed.feed1_count,
+    3,
+    'Isolated fixed-clock initial feed contains exactly 3 stories across providers',
+  );
+  eq(
+    resFixed.feed3_count,
+    2,
+    'Isolated fixed-clock revised feed retains exactly 2 stories after reassociation/removal',
+  );
+  assert(
+    resFixed.cbs_reassociated,
+    'Revised CBS GUID drops stale player and reassociates new player',
+  );
+  assert(
+    resFixed.espn_multi_removed,
+    'Revised ESPN GUID drops unmentioned player while retaining remaining match',
+  );
+
   // 10. Dossier News Matching & Localhost AI Summary Safeguards
   const aiSummaryScript = `
 import json, sys, os, urllib.error
