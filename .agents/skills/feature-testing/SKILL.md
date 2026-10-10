@@ -9,6 +9,8 @@ description: >-
 
 Use this runbook when adding or updating tests for features, scoring models, UI transitions, or data pipelines. Keep related coverage together and verify behavior through the same entry points consumers use.
 
+Use `implementation-review` under `.agents/skills/` for fixture-validity checks and actual-surface smoke evidence. During delegated waves, workers write coverage but do not run builds, tests, linters, or formatters mid-flight; the integration owner verifies after integration.
+
 ---
 
 ## 1. Core Principles & Golden Rules
@@ -81,11 +83,11 @@ if (!success) {
 ```
 
 ### Step 2: Implement the Feature Logic
-* Add pure functions / calculations to [`draft-logic.js`](file:///d:/Programming/FantasyDrafter/draft-logic.js) and export them in `module.exports`.
-* Integrate into [`draft-board.html`](file:///d:/Programming/FantasyDrafter/draft-board.html) or relevant scripts.
+* Implement in the existing module that owns the behavior. Use `draft-logic.js` for draft calculations, not unrelated manager/server/pipeline work.
+* Integrate through the actual consumer entry points and preserve the existing module/API conventions.
 
 ### Step 3: Run the Test Runner
-Execute the full test suite from the terminal:
+For standalone development, `npm test` or `node test-runner.mjs` runs the full suite. During delegated work, the integration owner runs verification after integration. The final consolidated `npm run check` also runs the full suite; do not repeat an identical full run solely for commit ceremony.
 
 ```powershell
 npm test
@@ -96,19 +98,7 @@ npm test
 Ensure the baseline suite (`test-draft-logic.mjs`) and every affected feature suite pass before committing.
 
 ### Step 5: Verify Code Quality Checks Pass 100%
-Prior to committing any code, run the code quality checks for your modified code types and ensure 100% compliance:
-
-```powershell
-# For JS, HTML, or CSS changes:
-npm run check:biome
-
-# For Python changes:
-npm run check:py
-
-# Full pre-commit check (all tools + tests):
-npm run check
-```
-If formatting adjustments are needed, run `npm run format:biome` or `npm run format:ruff:fix`.
+Follow the `code-quality` skill for the fixed domain checks, formatting commands, and final consolidated gate. All required checks and the complete suite must pass on the final tree before committing; a subsequent source/test correction requires affected checks and the full gate again.
 
 ---
 
@@ -125,7 +115,7 @@ If formatting adjustments are needed, run `npm run format:biome` or `npm run for
 * Test TE Premium multiplier (1.08x boost for TE position).
 
 ### C. Data Integrity & Schema Validation
-* If modifying `update-rankings.py` or `merge-data.py`, write tests in `tests/data-integrity.test.mjs` verifying:
+* For ranking-updater or merge changes, extend the closest existing pipeline/integrity suite (such as `tests/data-pipeline.test.mjs` or `tests/data-integrity.test.mjs`) with relevant behavioral and schema assertions, including:
   - Required player fields: `name`, `pos`, `team`, `bye`, `rookie`.
   - Ranking bounds and validity.
   - Team bye map coverage (32 NFL teams).

@@ -38,6 +38,8 @@ This skill defines the quality enforcement procedures for **FantasyDrafter**. Wh
 
 ## 3. Step-by-Step Quality Workflow
 
+During delegated implementation, workers do not run builds, tests, checks, or formatters mid-flight. The integration owner runs applicable domain checks after the wave is integrated. After any subsequent source/test correction, rerun affected checks and the consolidated gate on the final tree. Formatters also require exclusive file ownership.
+
 ### Step 1: Incremental Verification During Development
 As you edit files:
 - **If modifying JavaScript, HTML, or CSS:**

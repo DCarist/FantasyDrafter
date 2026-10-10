@@ -9,23 +9,24 @@ description: >-
 
 This skill defines the standard procedure for committing code changes in **FantasyDrafter** following feature acceptance, bug fixes, or refactoring.
 
+Before staging or committing, ensure the requested scope is accepted, review findings are resolved, and final smoke/quality evidence covers the changed surface. Use `implementation-review` under `.agents/skills/` for acceptance and `code-quality` for the fixed verification commands. If the user requested review before committing, do not stage or commit until authorized.
+
 ---
 
 ## 1. Pre-Commit Quality Checklist
 
 Before running any git commit commands:
 
-1. **Verify Automated Tests:**
-   * Run the full test runner to ensure 100% test pass rate:
-     ```powershell
-     node test-runner.mjs
-     # or: npm test
-     ```
-   * Never commit code if any unit test or schema integrity check is failing.
+1. **Verify Final Quality and Tests:**
+   * Run `npm run check` on the final tree; it includes all quality tools and the complete test suite.
+   * A passing consolidated gate is complete-suite evidence. Do not rerun an identical `npm test` or `node test-runner.mjs` solely for commit ceremony.
+   * Never commit with failing tests, lint/format errors, type diagnostics, or unresolved review findings. After a subsequent source/test correction, rerun affected checks and the full gate.
 
 2. **Inspect Working Tree & Git Status:**
    * Run `git status` to inspect all staged, unstaged, and untracked files.
    * Verify that temporary downloads, local CSV snapshots in `data/`, scratch scripts, and editor files are properly ignored.
+   * Retain the current branch unless a branch change was requested.
+   * Keep unrelated user changes unstaged; include user-authored updates only when they are part of the authorized commit scope.
 
 3. **Stage Intentional Files Explicitly:**
    * Prefer staging explicit files over blind `git add .`:
@@ -56,6 +57,8 @@ FantasyDrafter uses concise, descriptive commit messages matching standard conve
 * `chore: <description>` — Test runner setup, dependency sync, workspace configuration.
   * *Example:* `chore: sync test suite and workspace files`
   * *Example:* `chore: clean working tree and sync test configurations`
+* `perf: <description>` — Behavior-preserving performance improvements.
+  * *Example:* `perf: prepare manager waiver context and news matchers`
 
 ### B. Message Rules:
 * **Concise & Specific:** State clearly what changed and why (e.g. mention specific components, models, or views).
@@ -69,8 +72,8 @@ FantasyDrafter uses concise, descriptive commit messages matching standard conve
 When committing after user acceptance:
 
 ```powershell
-# Step 1: Run and verify all test suites
-node test-runner.mjs
+# Step 1: Run the final consolidated gate (includes the full test suite)
+npm run check
 
 # Step 2: Check status and untracked files
 git status
