@@ -96,7 +96,7 @@ if (typeof window !== 'undefined' && !window.global) {
         <div class="manager-sub-header news-sub-header">
           <div class="sub-header-left">
             <span style="font-weight:700; color:var(--text)">🌐 All Synced Leagues:</span>
-            <span class="meta" style="font-size:12.5px; color:var(--text-bright)">Aggregated feed tracking ${includedCount} verified ${includedCount === 1 ? 'league' : 'leagues'} (${totalTracked} portfolio players)</span>
+            <span class="meta" style="font-size:12.5px; color:var(--text)">Aggregated feed tracking ${includedCount} verified ${includedCount === 1 ? 'league' : 'leagues'} (${totalTracked} portfolio players)</span>
           </div>
           <div class="sub-header-right">
             <button type="button" class="act" onclick="global.inSeasonManager.seedDemoData()" title="Generate realistic sample leagues with authentic rosters and news">🌱 Seed Demo Leagues</button>
@@ -533,21 +533,23 @@ if (typeof window !== 'undefined' && !window.global) {
       `;
     }
 
-    const unsynced =
-      typeof global.inSeasonManager?.getUnsyncedDraftLeagues === 'function'
-        ? global.inSeasonManager.getUnsyncedDraftLeagues()
-        : [];
-
     let draftManifest = null;
     try {
       if (typeof localStorage !== 'undefined') {
         const raw = localStorage.getItem('fantasy_drafter_leagues_manifest');
         if (raw) draftManifest = JSON.parse(raw);
       }
-    } catch (_e) {}
+    } catch (_e) {
+      draftManifest = null;
+    }
+
+    const unsynced =
+      typeof global.inSeasonManager?.getUnsyncedDraftLeagues === 'function'
+        ? global.inSeasonManager.getUnsyncedDraftLeagues(draftManifest)
+        : [];
+
     const allDraftLeagues =
       draftManifest && Array.isArray(draftManifest.leagues) ? draftManifest.leagues : [];
-
     let draftBannerHtml = '';
     if (unsynced.length > 0) {
       draftBannerHtml = `
@@ -1141,78 +1143,83 @@ if (typeof window !== 'undefined' && !window.global) {
       });
     }
 
-    // Table rows
-    let rowsHtml = '';
-    for (const [idx, item] of displayedWaivers.entries()) {
-      const p = item.player || {};
-      const name = item.name || p.name || '';
-      const pos = item.pos || p.pos || '';
-      const team = item.team || p.team || '';
-      const score = item.score != null ? Math.round(item.score) : '—';
-      const rank = item.rank != null ? `#${item.rank}` : '';
-      const normName = global.inSeasonManager.normalizePlayerName(name);
-      const isPriority = item.is_priority;
-      const isWatchlisted = Boolean(
-        item.is_watchlisted || (watchlist && watchlist[normName] !== undefined),
-      );
-      const note = item.watchlist_note || watchlist?.[normName] || '';
+    function renderWaiverRowsHtml(rows, wl) {
+      let rHtml = '';
+      for (const [idx, item] of rows.entries()) {
+        const p = item.player || {};
+        const name = item.name || p.name || '';
+        const pos = item.pos || p.pos || '';
+        const team = item.team || p.team || '';
+        const score = item.score != null ? Math.round(item.score) : '—';
+        const rank = item.rank != null ? `#${item.rank}` : '';
+        const normName = global.inSeasonManager.normalizePlayerName(name);
+        const isPriority = item.is_priority;
+        const isWatchlisted = Boolean(item.is_watchlisted || (wl && wl[normName] !== undefined));
+        const note = item.watchlist_note || wl?.[normName] || '';
 
-      // Available leagues badges with deep-links
-      let availHtml = '';
-      for (const lg of item.available_in || []) {
-        if (lg.claim_url) {
-          availHtml += `<a href="${esc(lg.claim_url)}" target="_blank" rel="noopener noreferrer" class="waiver-claim-chip platform-${esc(lg.platform || 'manual')}" title="Make claim in ${esc(lg.league_name)}">${esc(lg.league_name)} ↗</a>`;
-        } else {
-          availHtml += `<span class="waiver-avail-chip">${esc(lg.league_name)}</span>`;
+        // Available leagues badges with deep-links
+        let availHtml = '';
+        for (const lg of item.available_in || []) {
+          if (lg.claim_url) {
+            availHtml += `<a href="${esc(lg.claim_url)}" target="_blank" rel="noopener noreferrer" class="waiver-claim-chip platform-${esc(lg.platform || 'manual')}" title="Make claim in ${esc(lg.league_name)}">${esc(lg.league_name)} ↗</a>`;
+          } else {
+            availHtml += `<span class="waiver-avail-chip">${esc(lg.league_name)}</span>`;
+          }
         }
+
+        // Need match badges
+        let needHtml = '';
+        for (const need of item.need_matches || []) {
+          const type = need.type || 'UPGRADE';
+          let badgeCls = 'badge-upgrade';
+          if (type === 'INJURY_SUB') badgeCls = 'badge-injury';
+          else if (type === 'BYE_FILLER') badgeCls = 'badge-bye';
+          else if (type === 'HANDCUFF') badgeCls = 'badge-handcuff';
+          else if (type === 'EMPTY_SLOT') badgeCls = 'badge-empty';
+
+          needHtml += `<span class="need-badge ${badgeCls}" title="${esc(need.tag || need.reason)}">${esc(need.icon || '🔥')} ${esc(need.tag || need.reason)} <small>(${esc(need.league_name)})</small></span>`;
+        }
+
+        // Note chip
+        let noteHtml = '';
+        if (note) {
+          noteHtml = `<div class="watchlist-note-chip" onclick="global.openWaiverNoteModal('${escJs(name)}')" title="Click to edit note">📝 ${esc(note)}</div>`;
+        }
+
+        rHtml += `
+          <tr class="waiver-row ${isPriority ? 'waiver-priority' : ''}">
+            <td style="text-align:center">
+              <button type="button" class="watchlist-star-btn ${isWatchlisted ? 'is-active' : ''}" onclick="global.toggleWaiverWatchlist('${escJs(name)}')" title="${isWatchlisted ? 'Remove from Watchlist' : 'Add to Watchlist'}">${isWatchlisted ? '★' : '☆'}</button>
+            </td>
+            <td class="num" style="color:var(--dim)">${idx + 1}</td>
+            <td>
+              <span class="player-name-link" onclick="global.openPlayerModal('${escJs(name)}')"><b>${esc(name)}</b></span>
+              ${getInjuryBadge(p.injury)}
+              ${noteHtml}
+              ${needHtml ? `<div class="need-badges-wrap" style="margin-top:4px">${needHtml}</div>` : ''}
+            </td>
+            <td style="text-align:center"><span class="pos-tag pos-${esc(pos.toLowerCase())}">${esc(pos)}</span></td>
+            <td style="text-align:center">
+              <b>${esc(team || 'FA')}</b>
+              ${item.bye != null ? `<div class="meta" style="font-size:10.5px">W${item.bye}</div>` : ''}
+            </td>
+            <td class="num">${esc(rank)}</td>
+            <td class="num"><b style="font-size:14px">${esc(score)}</b></td>
+            <td class="avail-col">${availHtml || '<span class="meta">All Rostered</span>'}</td>
+            <td style="text-align:right">
+              <button type="button" class="small" onclick="global.openWaiverNoteModal('${escJs(name)}')">📝 Note</button>
+              <button type="button" class="small" onclick="global.openPlayerModal('${escJs(name)}')">📋 Dossier</button>
+            </td>
+          </tr>
+        `;
       }
-
-      // Need match badges
-      let needHtml = '';
-      for (const need of item.need_matches || []) {
-        const type = need.type || 'UPGRADE';
-        let badgeCls = 'badge-upgrade';
-        if (type === 'INJURY_SUB') badgeCls = 'badge-injury';
-        else if (type === 'BYE_FILLER') badgeCls = 'badge-bye';
-        else if (type === 'HANDCUFF') badgeCls = 'badge-handcuff';
-        else if (type === 'EMPTY_SLOT') badgeCls = 'badge-empty';
-
-        needHtml += `<span class="need-badge ${badgeCls}" title="${esc(need.tag || need.reason)}">${esc(need.icon || '🔥')} ${esc(need.tag || need.reason)} <small>(${esc(need.league_name)})</small></span>`;
-      }
-
-      // Note chip
-      let noteHtml = '';
-      if (note) {
-        noteHtml = `<div class="watchlist-note-chip" onclick="global.openWaiverNoteModal('${escJs(name)}')" title="Click to edit note">📝 ${esc(note)}</div>`;
-      }
-
-      rowsHtml += `
-        <tr class="waiver-row ${isPriority ? 'waiver-priority' : ''}">
-          <td style="text-align:center">
-            <button type="button" class="watchlist-star-btn ${isWatchlisted ? 'is-active' : ''}" onclick="global.toggleWaiverWatchlist('${escJs(name)}')" title="${isWatchlisted ? 'Remove from Watchlist' : 'Add to Watchlist'}">${isWatchlisted ? '★' : '☆'}</button>
-          </td>
-          <td class="num" style="color:var(--dim)">${idx + 1}</td>
-          <td>
-            <span class="player-name-link" onclick="global.openPlayerModal('${escJs(name)}')"><b>${esc(name)}</b></span>
-            ${getInjuryBadge(p.injury)}
-            ${noteHtml}
-            ${needHtml ? `<div class="need-badges-wrap" style="margin-top:4px">${needHtml}</div>` : ''}
-          </td>
-          <td style="text-align:center"><span class="pos-tag pos-${esc(pos.toLowerCase())}">${esc(pos)}</span></td>
-          <td style="text-align:center">
-            <b>${esc(team || 'FA')}</b>
-            ${item.bye != null ? `<div class="meta" style="font-size:10.5px">W${item.bye}</div>` : ''}
-          </td>
-          <td class="num">${esc(rank)}</td>
-          <td class="num"><b style="font-size:14px">${esc(score)}</b></td>
-          <td class="avail-col">${availHtml || '<span class="meta">All Rostered</span>'}</td>
-          <td style="text-align:right">
-            <button type="button" class="small" onclick="global.openWaiverNoteModal('${escJs(name)}')">📝 Note</button>
-            <button type="button" class="small" onclick="global.openPlayerModal('${escJs(name)}')">📋 Dossier</button>
-          </td>
-        </tr>
-      `;
+      return (
+        rHtml ||
+        '<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--dim)">No waiver candidates match the current filters.</td></tr>'
+      );
     }
+
+    const rowsHtml = renderWaiverRowsHtml(displayedWaivers, watchlist);
 
     const watchlistCount = Object.keys(watchlist).length;
 
@@ -1425,16 +1432,10 @@ if (typeof window !== 'undefined' && !window.global) {
     }
 
     if (v === 'news') {
-      s.isNewsSyncing = true;
-      s.newsSyncPendingScope = 'portfolio';
-      renderManagerView();
-
       try {
         await global.inSeasonManager.refreshNews(true, true);
-      } finally {
-        s.isNewsSyncing = false;
-        s.newsSyncPendingScope = null;
-        renderManagerView();
+      } catch (err) {
+        console.warn('[InSeasonManager] News refresh warning:', err);
       }
     } else {
       const syncBtns =
@@ -1449,33 +1450,23 @@ if (typeof window !== 'undefined' && !window.global) {
         btn.textContent = '🔄 Syncing...';
       }
 
-      const viewGeneration = global.inSeasonManager.getViewGeneration();
-      let ownerToken = global.inSeasonManager.getWaiverGeneration();
       try {
         if (s.activeLeagueId) {
           const syncRes = await global.inSeasonManager.syncLeague(s.activeLeagueId);
-          if (syncRes && !syncRes.ok && syncRes.error) {
-            console.warn('[InSeasonManager] Active league sync warning:', syncRes.error);
+          if (syncRes?.ok) {
+            await global.inSeasonManager.refreshCurrentView();
+          } else {
+            const errorMsg = syncRes?.error || 'Unable to sync league';
+            if (typeof alert === 'function') {
+              alert(`Sync failed: ${errorMsg}`);
+            } else {
+              console.warn('[InSeasonManager] Active league sync warning:', errorMsg);
+            }
           }
+        } else {
+          await global.inSeasonManager.refreshCurrentView();
         }
-
-        if (v === 'team') await global.inSeasonManager.fetchTeamView();
-        else if (v === 'leagues') await global.inSeasonManager.fetchLeagues();
-        else if (v === 'waivers') {
-          if (viewGeneration !== global.inSeasonManager.getViewGeneration()) return;
-          const request = global.inSeasonManager.fetchWaivers();
-          ownerToken = global.inSeasonManager.getWaiverGeneration();
-          await request;
-        } else if (v === 'rankings') await global.inSeasonManager.fetchPowerRankings();
       } finally {
-        if (
-          s.currentView === v &&
-          (v !== 'waivers' ||
-            (viewGeneration === global.inSeasonManager.getViewGeneration() &&
-              ownerToken === global.inSeasonManager.getWaiverGeneration()))
-        ) {
-          renderManagerView();
-        }
         for (let i = 0; i < syncBtns.length; i++) {
           if (syncBtns[i]) {
             syncBtns[i].disabled = false;
@@ -1496,8 +1487,7 @@ if (typeof window !== 'undefined' && !window.global) {
     try {
       const res = await global.inSeasonManager.syncLeague(leagueId);
       if (res?.ok) {
-        await global.inSeasonManager.fetchLeagues();
-        renderManagerView();
+        await global.inSeasonManager.refreshCurrentView();
       } else {
         alert(`Sync failed: ${res?.error || 'Unable to sync league'}`);
       }
@@ -2419,18 +2409,43 @@ if (typeof window !== 'undefined' && !window.global) {
     currentModalPlayer = playerName;
     if (typeof global._bumpAiSummaryEpoch === 'function') global._bumpAiSummaryEpoch();
 
-    const initialCacheGen = global.inSeasonManager.getDetailsCacheGeneration();
-
     global.inSeasonState.activePlayerModalTab = initialTab || 'overview';
     if (global.inSeasonState.activePlayerDetails) {
       global.inSeasonState.activePlayerDetails.ai_summary_loading = false;
       global.inSeasonState.activePlayerDetails = null;
     }
 
+    try {
+      if (typeof global.inSeasonManager?.ensureManagerStyles === 'function') {
+        await global.inSeasonManager.ensureManagerStyles();
+      }
+    } catch (err) {
+      if (
+        sessionId !== modalSessionId ||
+        currentModalKind !== 'dossier' ||
+        currentModalPlayer !== playerName
+      ) {
+        return;
+      }
+      if (typeof alert === 'function') {
+        alert('Failed to load manager styles. Dossier cannot be displayed.');
+      } else {
+        console.error('[InSeasonManager] Stylesheet load failure for dossier:', err);
+      }
+      return;
+    }
+
+    if (
+      sessionId !== modalSessionId ||
+      currentModalKind !== 'dossier' ||
+      currentModalPlayer !== playerName
+    ) {
+      return;
+    }
+
     const modal = document.getElementById('playerModalbox');
     const overlay = document.getElementById('playerOverlay');
     if (!modal || !overlay) return;
-
     modal.className = 'modal player-dossier-modal';
     modal.innerHTML = `
       <div class="dossier-loading">
@@ -2445,6 +2460,7 @@ if (typeof window !== 'undefined' && !window.global) {
       global.inSeasonManager.migrateWatchlistNotes([playerName]);
     }
 
+    const initialCacheGen = global.inSeasonManager.getDetailsCacheGeneration();
     let details = await global.inSeasonManager.fetchPlayerDetails(playerName);
 
     if (
@@ -3010,18 +3026,29 @@ if (typeof window !== 'undefined' && !window.global) {
       const latestStart = isStillFocused ? searchInput.selectionStart : null;
       const latestEnd = isStillFocused ? searchInput.selectionEnd : null;
 
+      const modalOpen =
+        typeof document !== 'undefined' &&
+        modalSessionId > 0 &&
+        currentModalKind != null &&
+        document.getElementById('playerOverlay')?.style?.display === 'flex';
+
       renderManagerView();
 
-      if (isStillFocused && typeof document !== 'undefined') {
-        const inp = document.getElementById('waiver_search_input');
-        if (inp && typeof inp.focus === 'function') {
-          inp.focus();
-          if (
-            latestStart != null &&
-            latestEnd != null &&
-            typeof inp.setSelectionRange === 'function'
-          ) {
-            inp.setSelectionRange(latestStart, latestEnd);
+      if (isStillFocused && !modalOpen && typeof document !== 'undefined') {
+        if (
+          global.inSeasonState.currentView === 'waivers' &&
+          requestToken === global.inSeasonManager.getWaiverGeneration()
+        ) {
+          const inp = document.getElementById('waiver_search_input');
+          if (inp && typeof inp.focus === 'function') {
+            inp.focus();
+            if (
+              latestStart != null &&
+              latestEnd != null &&
+              typeof inp.setSelectionRange === 'function'
+            ) {
+              inp.setSelectionRange(latestStart, latestEnd);
+            }
           }
         }
       }
@@ -3131,15 +3158,10 @@ if (typeof window !== 'undefined' && !window.global) {
   };
   global.toggleWaiverWatchlist = async (playerName) => {
     await global.inSeasonManager.toggleWatchlist(playerName);
-    renderManagerView();
   };
 
-  global.openWaiverNoteModal = (playerName) => {
-    const modal = document.getElementById('playerModalbox');
-    const overlay = document.getElementById('playerOverlay');
-    if (!modal || !overlay) return;
-
-    ++modalSessionId;
+  global.openWaiverNoteModal = async (playerName) => {
+    const sessionId = ++modalSessionId;
     currentModalKind = 'note';
     currentModalPlayer = playerName;
     if (typeof global._bumpAiSummaryEpoch === 'function') global._bumpAiSummaryEpoch();
@@ -3149,6 +3171,37 @@ if (typeof window !== 'undefined' && !window.global) {
       global.inSeasonState.activePlayerDetails = null;
     }
 
+    try {
+      if (typeof global.inSeasonManager?.ensureManagerStyles === 'function') {
+        await global.inSeasonManager.ensureManagerStyles();
+      }
+    } catch (err) {
+      if (
+        sessionId !== modalSessionId ||
+        currentModalKind !== 'note' ||
+        currentModalPlayer !== playerName
+      ) {
+        return;
+      }
+      if (typeof alert === 'function') {
+        alert('Failed to load manager styles. Note modal cannot be displayed.');
+      } else {
+        console.error('[InSeasonManager] Stylesheet load failure for note modal:', err);
+      }
+      return;
+    }
+
+    if (
+      sessionId !== modalSessionId ||
+      currentModalKind !== 'note' ||
+      currentModalPlayer !== playerName
+    ) {
+      return;
+    }
+
+    const modal = document.getElementById('playerModalbox');
+    const overlay = document.getElementById('playerOverlay');
+    if (!modal || !overlay) return;
     global.inSeasonManager.migrateWatchlistNotes([playerName]);
 
     const norm = global.inSeasonManager.normalizePlayerName(playerName);

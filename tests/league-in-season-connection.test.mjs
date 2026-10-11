@@ -141,8 +141,53 @@ const uiSandbox = {
     setItem: () => {},
   },
   document: {
+    head: {
+      elements: [],
+      appendChild(el) {
+        this.elements.push(el);
+        el.parentNode = this;
+        if (el.tagName === 'LINK') {
+          queueMicrotask(() => {
+            if (el.dataset) el.dataset.loaded = 'true';
+            el.dispatchEvent?.('load');
+          });
+        }
+        return el;
+      },
+      removeChild(el) {
+        const idx = this.elements.indexOf(el);
+        if (idx !== -1) this.elements.splice(idx, 1);
+        el.parentNode = null;
+        return el;
+      },
+    },
     getElementById: (id) => (id === 'manager_views_container' ? managerView : null),
+    querySelector(sel) {
+      if (sel?.includes('css/manager-views.css')) {
+        return this.head.elements.find((e) => e.href?.includes('css/manager-views.css')) || null;
+      }
+      return null;
+    },
     querySelectorAll: () => [],
+    createElement(tag) {
+      return {
+        tagName: tag.toUpperCase(),
+        dataset: {},
+        listeners: {},
+        addEventListener(evt, fn) {
+          if (!this.listeners[evt]) this.listeners[evt] = [];
+          this.listeners[evt].push(fn);
+        },
+        removeEventListener(evt, fn) {
+          if (this.listeners[evt]) {
+            this.listeners[evt] = this.listeners[evt].filter((f) => f !== fn);
+          }
+        },
+        dispatchEvent(evt) {
+          for (const listener of this.listeners[evt] || []) listener();
+        },
+      };
+    },
   },
   inSeasonState: {
     currentView: 'leagues',
@@ -1470,6 +1515,705 @@ eq(
   'Selecting Sleeper hides ESPN credentials',
 );
 
+// ============================================================================
+// 30. Phase 4 Remediation: R18 / R19 / R21 Lifecycle & Concurrency (Phase 4)
+// ============================================================================
+
+// Helper to create a fresh isolated sandbox with controlled DOM and realistic link lifecycle
+function createLifecycleSandbox() {
+  const heldLinks = [];
+  const headElements = [];
+  const head = {
+    appendChild(el) {
+      headElements.push(el);
+      el.parentNode = this;
+      if (el.tagName === 'LINK') {
+        heldLinks.push(el);
+      }
+      return el;
+    },
+    removeChild(el) {
+      const idx = headElements.indexOf(el);
+      if (idx !== -1) headElements.splice(idx, 1);
+      el.parentNode = null;
+      return el;
+    },
+  };
+
+  const managerContainer = {
+    id: 'manager_views_container',
+    style: { display: 'none' },
+    innerHTML: '',
+  };
+  const draftMain = { id: 'main_draft_view', style: { display: '' } };
+  const modalBox = { id: 'playerModalbox', className: '', innerHTML: '' };
+  const overlay = {
+    id: 'playerOverlay',
+    style: { display: 'none' },
+    classList: {
+      classes: new Set(),
+      add(c) {
+        this.classes.add(c);
+      },
+      remove(c) {
+        this.classes.delete(c);
+      },
+      contains(c) {
+        return this.classes.has(c);
+      },
+    },
+  };
+
+  const elements = {
+    manager_views_container: managerContainer,
+    main_draft_view: draftMain,
+    playerModalbox: modalBox,
+    playerOverlay: overlay,
+  };
+
+  const sb = {
+    URLSearchParams,
+    Date: class extends Date {
+      constructor(value) {
+        super(value === undefined ? '2026-10-10T12:00:00Z' : value);
+      }
+      static now() {
+        return Date.parse('2026-10-10T12:00:00Z');
+      }
+    },
+    localStorage: {
+      _data: {},
+      getItem(k) {
+        return this._data[k] ?? null;
+      },
+      setItem(k, v) {
+        this._data[k] = String(v);
+      },
+      removeItem(k) {
+        delete this._data[k];
+      },
+    },
+    alertCalls: [],
+    alert(msg) {
+      sb.alertCalls.push(msg);
+    },
+    console: { warn: () => {}, error: () => {}, log: () => {} },
+    setTimeout: (fn) => setTimeout(fn, 0),
+    clearTimeout: () => {},
+  };
+  sb.window = sb;
+  sb.globalThis = sb;
+
+  sb.document = {
+    head,
+    body: { appendChild: () => {} },
+    getElementById: (id) => elements[id] || null,
+    querySelectorAll: () => [],
+    querySelector: (sel) => {
+      if (sel?.includes('css/manager-views.css')) {
+        return headElements.find((e) => e.href?.includes('css/manager-views.css')) || null;
+      }
+      return null;
+    },
+    createElement: (tag) => {
+      return {
+        tagName: tag.toUpperCase(),
+        dataset: {},
+        listeners: {},
+        addEventListener(evt, fn) {
+          if (!this.listeners[evt]) this.listeners[evt] = [];
+          this.listeners[evt].push(fn);
+        },
+        removeEventListener(evt, fn) {
+          if (this.listeners[evt]) {
+            this.listeners[evt] = this.listeners[evt].filter((f) => f !== fn);
+          }
+        },
+        dispatchEvent(evt) {
+          for (const listener of this.listeners[evt] || []) listener();
+        },
+        remove() {
+          if (this.parentNode && typeof this.parentNode.removeChild === 'function') {
+            this.parentNode.removeChild(this);
+          }
+        },
+      };
+    },
+  };
+
+  vm.createContext(sb);
+  vm.runInContext(readFileSync('js/roster-manager-state.js', 'utf8'), sb);
+  vm.runInContext(readFileSync('js/roster-manager-ui.js', 'utf8'), sb);
+
+  return { sb, heldLinks, headElements, managerContainer, draftMain, modalBox, overlay };
+}
+
+// ----------------------------------------------------------------------------
+// 30a. R18 Consumer Surface Coverage across All 5 Views + Failure & View Switch
+// ----------------------------------------------------------------------------
+const p4 = createLifecycleSandbox();
+// Automatic link load for data surface tests
+p4.sb.document.head.appendChild = function (el) {
+  p4.headElements.push(el);
+  el.parentNode = this;
+  if (el.tagName === 'LINK') {
+    queueMicrotask(() => {
+      if (el.dataset) el.dataset.loaded = 'true';
+      el.dispatchEvent('load');
+    });
+  }
+  return el;
+};
+
+let currentRosterPlayer = 'Baker Mayfield';
+let currentLeaguesName = 'Alpha Premier League';
+let currentWaiverPlayer = 'Jared Goff';
+let currentRankingTeam = 'Alpha Power Team';
+let currentNewsHeadline = 'Lamb contract extension finalized';
+let shouldSyncFail = false;
+
+p4.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/sync')) {
+    if (shouldSyncFail) {
+      return {
+        ok: false,
+        status: 500,
+        json: async () => ({ ok: false, error: 'Database locked during sync' }),
+      };
+    }
+    return { ok: true, json: async () => ({ ok: true, synced: true }) };
+  }
+  if (url.includes('/api/manager/roster')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        data: {
+          league_id: 'lg_1',
+          team_id: 'tm_1',
+          team_name: 'Alpha Stars',
+          starters: [{ name: currentRosterPlayer, pos: 'QB', slot: 'QB', score: 98, rank: 1 }],
+          bench: [],
+        },
+      }),
+    };
+  }
+  if (url.includes('/api/manager/leagues')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        leagues: [
+          {
+            id: 'lg_1',
+            name: currentLeaguesName,
+            platform: 'sleeper',
+            season: '2026',
+            team_count: 12,
+          },
+        ],
+      }),
+    };
+  }
+  if (url.includes('/api/manager/waivers')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        waivers: [{ name: currentWaiverPlayer, pos: 'QB', team: 'DET', score: 85, rank: 14 }],
+      }),
+    };
+  }
+  if (url.includes('/api/manager/watchlist')) {
+    return { ok: true, json: async () => ({ ok: true, watchlist: {} }) };
+  }
+  if (url.includes('/api/manager/power-rankings')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        rankings: {
+          week: 3,
+          teams: [
+            {
+              team_name: currentRankingTeam,
+              starter_score: 110,
+              depth_score: 30,
+              composite_score: 86,
+              power_rank: 1,
+              wins: 2,
+              losses: 1,
+            },
+          ],
+        },
+      }),
+    };
+  }
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        refresh: {
+          status: 'ok',
+          last_success: '2026-10-10T12:00:00Z',
+          provider_status: { cbs: { status: 'ok' }, espn: { status: 'ok' } },
+          errors: {},
+        },
+        league_statuses: [{ league_id: 'lg_1', ok: true }],
+      }),
+    };
+  }
+  if (url.includes('/api/manager/news')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        news: [{ id: 501, player_name: 'CeeDee Lamb', headline: currentNewsHeadline }],
+        meta: { total_items: 1 },
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+p4.sb.inSeasonState.activeLeagueId = 'lg_1';
+
+// 1. Team View: initial surface and post-sync refresh surface
+await p4.sb.inSeasonManager.setView('team');
+assert(
+  p4.managerContainer.innerHTML.includes('Baker Mayfield'),
+  'Team view surface renders initial starter Baker Mayfield',
+);
+assert(
+  p4.managerContainer.innerHTML.includes('Alpha Stars'),
+  'Team view surface renders team name',
+);
+
+currentRosterPlayer = 'Brock Purdy';
+currentLeaguesName = 'Updated League Status';
+p4.sb.inSeasonState.waivers = [{ name: 'Cached Offline Runner' }];
+p4.sb.inSeasonState.powerRankings = { teams: [{ team_name: 'Cached Offline Team' }] };
+p4.sb.inSeasonState.lastNewsSyncTimestamp = '2026-10-10T12:00:00Z';
+await p4.sb.refreshActiveManagerView();
+assert(
+  p4.managerContainer.innerHTML.includes('Brock Purdy'),
+  'Team view surface renders refreshed starter Brock Purdy after sync',
+);
+assert(
+  p4.managerContainer.innerHTML.includes('Updated League Status'),
+  'Team sync refreshes the displayed league selector metadata',
+);
+eq(
+  p4.sb.inSeasonState.waivers,
+  [{ name: 'Cached Offline Runner' }],
+  'Sync retains last-good hidden waiver rows',
+);
+eq(
+  p4.sb.inSeasonState.powerRankings,
+  { teams: [{ team_name: 'Cached Offline Team' }] },
+  'Sync retains last-good hidden rankings',
+);
+eq(
+  p4.sb.inSeasonState.lastNewsSyncTimestamp,
+  '2026-10-10T12:00:00Z',
+  'Roster sync preserves news-feed success time',
+);
+eq(
+  JSON.parse(p4.sb.localStorage.getItem('fantasy_drafter_in_season_latest_cache')).waivers,
+  [{ name: 'Cached Offline Runner' }],
+  'Last-good hidden snapshots remain persisted for offline entry',
+);
+currentLeaguesName = 'Alpha Premier League';
+
+// 2. Leagues View: initial surface and post-sync refresh surface
+await p4.sb.inSeasonManager.setView('leagues');
+assert(
+  p4.managerContainer.innerHTML.includes('Alpha Premier League'),
+  'Leagues view surface renders initial league name',
+);
+
+currentLeaguesName = 'Beta Dynasty League';
+await p4.sb.refreshActiveManagerView();
+assert(
+  p4.managerContainer.innerHTML.includes('Beta Dynasty League'),
+  'Leagues view surface renders refreshed league name after sync',
+);
+
+// 3. Waivers View: initial surface and post-sync refresh surface
+await p4.sb.inSeasonManager.setView('waivers');
+assert(
+  p4.managerContainer.innerHTML.includes('Jared Goff'),
+  'Waivers view surface renders initial candidate Jared Goff',
+);
+
+currentWaiverPlayer = 'Geno Smith';
+await p4.sb.refreshActiveManagerView();
+assert(
+  p4.managerContainer.innerHTML.includes('Geno Smith'),
+  'Waivers view surface renders refreshed candidate Geno Smith after sync',
+);
+
+// 4. Rankings View: initial surface and post-sync refresh surface
+await p4.sb.inSeasonManager.setView('rankings');
+assert(
+  p4.managerContainer.innerHTML.includes('Alpha Power Team'),
+  'Rankings view surface renders initial ranking team',
+);
+
+currentRankingTeam = 'Omega Champion Team';
+await p4.sb.refreshActiveManagerView();
+assert(
+  p4.managerContainer.innerHTML.includes('Omega Champion Team'),
+  'Rankings view surface renders refreshed ranking team after sync',
+);
+
+// 5. News View: initial surface and post-sync refresh surface
+await p4.sb.inSeasonManager.setView('news');
+assert(
+  p4.managerContainer.innerHTML.includes('Lamb contract extension finalized'),
+  'News view surface renders initial article',
+);
+
+currentNewsHeadline = 'Saquon Barkley explodes for 3 TDs';
+await p4.sb.refreshActiveManagerView();
+assert(
+  p4.managerContainer.innerHTML.includes('Saquon Barkley explodes for 3 TDs'),
+  'News view surface renders refreshed article after sync',
+);
+
+// 6. Sync failure surface: user alerted, existing rows preserved, timestamp not updated
+const prevSyncTime = p4.sb.inSeasonState.lastSyncTimestamp;
+shouldSyncFail = true;
+await p4.sb.inSeasonManager.setView('team');
+assert(
+  p4.managerContainer.innerHTML.includes('Brock Purdy'),
+  'Team view retains current starter before failed sync',
+);
+
+p4.sb.alertCalls.length = 0;
+await p4.sb.refreshActiveManagerView();
+assert(
+  p4.sb.alertCalls.some((msg) => msg.includes('Database locked during sync')),
+  'User alerted of sync failure',
+);
+eq(p4.sb.inSeasonState.lastSyncTimestamp, prevSyncTime, 'Failed sync preserves earlier timestamp');
+assert(
+  p4.managerContainer.innerHTML.includes('Brock Purdy'),
+  'Failed sync retains existing surface without masquerading as fresh',
+);
+shouldSyncFail = false;
+
+// 7. Deferred sync followed by view switch: refreshes completion-current view, not initiation view
+let resolveDeferredSync;
+const origFetch = p4.sb.fetch;
+p4.sb.fetch = async (url, opts) => {
+  if (url.includes('/api/manager/sync')) {
+    return new Promise((res) => {
+      resolveDeferredSync = () => res({ ok: true, json: async () => ({ ok: true, synced: true }) });
+    });
+  }
+  return origFetch(url, opts);
+};
+
+await p4.sb.inSeasonManager.setView('team');
+const syncDeferredPromise = p4.sb.refreshActiveManagerView();
+
+// User switches to 'rankings' view during deferred in-flight sync
+currentRankingTeam = 'Titan Power Team';
+await p4.sb.inSeasonManager.setView('rankings');
+resolveDeferredSync();
+await syncDeferredPromise;
+
+eq(
+  p4.sb.inSeasonState.currentView,
+  'rankings',
+  'Active view is rankings after deferred sync completion',
+);
+assert(
+  p4.managerContainer.innerHTML.includes('Titan Power Team'),
+  'Completion-current view rankings shows updated response',
+);
+p4.sb.fetch = origFetch;
+
+// Portfolio news sync also refreshes the view selected at completion.
+let releasePortfolioRefresh;
+let observePortfolioDispatch;
+const portfolioDispatched = new Promise((resolve) => {
+  observePortfolioDispatch = resolve;
+});
+p4.sb.fetch = async (url, opts) => {
+  if (url.includes('/api/manager/news/refresh')) {
+    observePortfolioDispatch();
+    await new Promise((resolve) => {
+      releasePortfolioRefresh = resolve;
+    });
+  }
+  return origFetch(url, opts);
+};
+await p4.sb.inSeasonManager.setView('news');
+const portfolioRefresh = p4.sb.refreshActiveManagerView();
+await portfolioDispatched;
+await p4.sb.inSeasonManager.setView('waivers');
+assert(
+  p4.managerContainer.innerHTML.includes('Geno Smith'),
+  'Waivers initially show the pre-sync snapshot',
+);
+currentWaiverPlayer = 'Jordan Love';
+releasePortfolioRefresh();
+await portfolioRefresh;
+eq(
+  p4.sb.inSeasonState.currentView,
+  'waivers',
+  'Portfolio refresh preserves the completion-current view',
+);
+assert(
+  p4.managerContainer.innerHTML.includes('Jordan Love'),
+  'Portfolio completion refreshes visible waiver data',
+);
+assert(
+  !p4.managerContainer.innerHTML.includes('Geno Smith'),
+  'Portfolio completion replaces the older waiver surface',
+);
+p4.sb.fetch = origFetch;
+
+// ----------------------------------------------------------------------------
+// 30b. R18 Manifest Snapshot Consistency
+// ----------------------------------------------------------------------------
+p4.sb.localStorage.setItem(
+  'fantasy_drafter_leagues_manifest',
+  JSON.stringify({
+    leagues: [
+      { id: 'dl_1', name: 'Draft League 1' },
+      { id: 'dl_2', name: 'Draft League 2' },
+    ],
+  }),
+);
+p4.sb.localStorage.setItem(
+  'fantasy_drafter_league_dl_1',
+  JSON.stringify({ settings: { leagueName: 'Draft League 1' } }),
+);
+p4.sb.localStorage.setItem(
+  'fantasy_drafter_league_dl_2',
+  JSON.stringify({ settings: { leagueName: 'Draft League 2' } }),
+);
+
+await p4.sb.inSeasonManager.setView('leagues');
+assert(
+  p4.managerContainer.innerHTML.includes('2 Draft Window Leagues Detected'),
+  'Renders 2 unsynced draft window leagues',
+);
+
+p4.sb.localStorage.setItem(
+  'fantasy_drafter_leagues_manifest',
+  JSON.stringify({ leagues: [{ id: 'dl_1', name: 'Draft League 1' }] }),
+);
+await p4.sb.inSeasonManager.setView('leagues');
+assert(
+  p4.managerContainer.innerHTML.includes('1 Draft Window League Detected'),
+  'Renders updated 1 unsynced league from new snapshot',
+);
+
+p4.sb.localStorage.setItem('fantasy_drafter_leagues_manifest', '{damaged_json:');
+await p4.sb.inSeasonManager.setView('leagues');
+assert(
+  !p4.managerContainer.innerHTML.includes('Draft Window League Detected'),
+  'Damaged manifest JSON yields empty discovery without exception',
+);
+
+// ----------------------------------------------------------------------------
+// 30c. R19 Watchlist State Optimistic and Acknowledged Transitions
+// ----------------------------------------------------------------------------
+await p4.sb.inSeasonManager.setView('waivers');
+p4.sb.inSeasonState.watchlist = {};
+p4.sb.inSeasonState.waivers = [{ name: 'Bijan Robinson', is_watchlisted: false }];
+p4.sb.renderManagerView();
+
+p4.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/watchlist/toggle')) {
+    return {
+      ok: true,
+      json: async () => ({ ok: true, player_name: 'Bijan Robinson', is_watchlisted: true }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+const wlTogglePromise = p4.sb.inSeasonManager.toggleWatchlist('Bijan Robinson');
+// Optimistic update immediately reflects on state and surface
+eq(
+  p4.sb.inSeasonState.waivers[0].is_watchlisted,
+  true,
+  'Optimistic watchlist update applied immediately',
+);
+assert(
+  p4.managerContainer.innerHTML.includes('is-active'),
+  'Optimistic star active on surface immediately',
+);
+
+await wlTogglePromise;
+eq(
+  p4.sb.inSeasonState.waivers[0].is_watchlisted,
+  true,
+  'Acknowledged watchlist update retained on state',
+);
+assert(
+  p4.managerContainer.innerHTML.includes('is-active'),
+  'Acknowledged star remains active on surface',
+);
+
+// ----------------------------------------------------------------------------
+// 30d. R21 Genuinely Held Real DOM Link & Events: Pending Hidden & Rapid Return
+// ----------------------------------------------------------------------------
+const lc1 = createLifecycleSandbox();
+const setViewTeamPromise = lc1.sb.inSeasonManager.setView('team');
+eq(lc1.heldLinks.length, 1, 'Link element appended to head');
+const link1 = lc1.heldLinks[0];
+
+// Before stylesheet loads: manager container is hidden, draft view is visible
+eq(lc1.managerContainer.style.display, 'none', 'Manager view remains hidden while styles loading');
+eq(lc1.draftMain.style.display, '', 'Draft view remains visible while styles loading');
+
+// User rapidly returns to Draft before stylesheet resolves
+await lc1.sb.inSeasonManager.setView('draft');
+eq(lc1.sb.inSeasonState.currentView, 'draft', 'User returned to draft view');
+
+// Now the held stylesheet link finishes loading
+link1.dispatchEvent('load');
+await setViewTeamPromise;
+
+// Rapid Draft return won!
+eq(lc1.sb.inSeasonState.currentView, 'draft', 'Current view remains draft');
+eq(lc1.draftMain.style.display, '', 'Draft view remains displayed');
+eq(
+  lc1.managerContainer.style.display,
+  'none',
+  'Manager view never revealed unstyled after rapid Draft return',
+);
+
+// ----------------------------------------------------------------------------
+// 30e. R21 Stylesheet Load Failure & Retry Recovery
+// ----------------------------------------------------------------------------
+const lc2 = createLifecycleSandbox();
+const failPromise = lc2.sb.inSeasonManager.setView('team');
+eq(lc2.heldLinks.length, 1, 'Link element created');
+const failedLink = lc2.heldLinks[0];
+
+// Stylesheet fails to load
+failedLink.dispatchEvent('error');
+await failPromise;
+
+// Failure handling: failed link removed, draft view restored coherently, user alerted
+eq(lc2.headElements.length, 0, 'Failed link removed from head');
+eq(
+  lc2.sb.inSeasonState.currentView,
+  'draft',
+  'Failed manager entry coherently restored to draft view',
+);
+eq(lc2.managerContainer.style.display, 'none', 'Manager container hidden on load failure');
+eq(lc2.draftMain.style.display, '', 'Draft view visible on load failure');
+assert(lc2.sb.alertCalls.length > 0, 'User alerted of stylesheet load failure');
+
+// Retry creates a fresh link and succeeds upon load
+const retryPromise = lc2.sb.inSeasonManager.setView('team');
+eq(lc2.heldLinks.length, 2, 'Retry creates fresh link element');
+const retryLink = lc2.heldLinks[1];
+assert(retryLink !== failedLink, 'Retry link is a fresh element');
+
+retryLink.dispatchEvent('load');
+await retryPromise;
+eq(lc2.sb.inSeasonState.currentView, 'team', 'Manager entry succeeded on retry');
+eq(lc2.managerContainer.style.display, 'block', 'Manager view revealed once styles loaded');
+
+// ----------------------------------------------------------------------------
+// 30f. R21 Modal Close & Replacement Across Stylesheet Await
+// ----------------------------------------------------------------------------
+// Scenario A: Modal closed across stylesheet await does NOT reveal stale modal
+const lc3 = createLifecycleSandbox();
+lc3.sb.inSeasonManager.fetchPlayerDetails = async (name) => ({
+  player: { name, pos: 'WR', team: 'BUF', ranks: {} },
+  portfolio: { rostered: [], waivers: [] },
+  news: [],
+});
+
+const modalPromiseA = lc3.sb.openPlayerModal('Player A');
+eq(lc3.heldLinks.length, 1, 'Link created for manager modal styles');
+const modalLink = lc3.heldLinks[0];
+
+// User closes modal before stylesheet loads
+lc3.sb.closePlayerModal();
+eq(lc3.overlay.style.display, 'none', 'Modal closed immediately by user');
+
+// Stylesheet resolves
+modalLink.dispatchEvent('load');
+await modalPromiseA;
+
+eq(
+  lc3.overlay.style.display,
+  'none',
+  'Stale player dossier does NOT reveal after being closed during stylesheet await',
+);
+
+// Scenario B: Modal replaced across stylesheet await reveals replacement, not superseded
+const lc4 = createLifecycleSandbox();
+lc4.sb.inSeasonManager.fetchPlayerDetails = async (name) => ({
+  player: { name, pos: 'WR', team: 'BUF', ranks: {} },
+  portfolio: { rostered: [], waivers: [] },
+  news: [],
+});
+
+const modalSuperseded = lc4.sb.openPlayerModal('Superseded Player');
+const linkReplace = lc4.heldLinks[0];
+
+// User selects replacement player before stylesheet resolves
+const modalWinner = lc4.sb.openPlayerModal('Winning Player');
+
+// Stylesheet resolves
+linkReplace.dispatchEvent('load');
+await modalSuperseded;
+await modalWinner;
+
+assert(
+  lc4.modalBox.innerHTML.includes('Winning Player'),
+  'Replacement Winning Player modal wins over superseded modal',
+);
+assert(
+  !lc4.modalBox.innerHTML.includes('Superseded Player'),
+  'Superseded player modal is not displayed',
+);
+
+// A sync during first stylesheet loading must not reject a current-generation fetch.
+const lc5 = createLifecycleSandbox();
+lc5.sb.fetch = async (url) => ({
+  ok: true,
+  json: async () =>
+    url.includes('/player/details')
+      ? {
+          ok: true,
+          details: {
+            player: { name: 'Current Player', pos: 'WR', team: 'BUF', ranks: {} },
+            portfolio: { rostered: [], waivers: [] },
+            news: [],
+          },
+        }
+      : { ok: true },
+});
+const currentOpening = lc5.sb.openPlayerModal('Current Player');
+await lc5.sb.inSeasonManager.syncLeague('lg_1');
+lc5.heldLinks[0].dispatchEvent('load');
+await currentOpening;
+eq(
+  lc5.sb.inSeasonState.activePlayerDetails?.player?.name,
+  'Current Player',
+  'Post-style current-generation dossier opens after intervening sync',
+);
+assert(
+  lc5.modalBox.innerHTML.includes('Current Player'),
+  'Current-generation dossier is rendered rather than reported missing',
+);
 const success = finishSuite('Draft League Setup & In-Season Manager Connection');
 if (!success) {
   process.exit(1);

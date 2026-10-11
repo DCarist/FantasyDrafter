@@ -58,6 +58,59 @@ if (typeof window !== 'undefined' && !window.global) {
   let detailsCacheGeneration = 0;
   let waiverRequestGen = 0;
   let viewSessionId = 0;
+  let managerStylesPromise = null;
+
+  function ensureManagerStyles() {
+    if (typeof document === 'undefined') {
+      return Promise.reject(new Error('Document is not available'));
+    }
+    const existingLink =
+      typeof document.querySelector === 'function'
+        ? document.querySelector('link[href*="css/manager-views.css"]')
+        : null;
+    if (existingLink && existingLink.dataset?.loaded === 'true') {
+      return Promise.resolve();
+    }
+    if (managerStylesPromise) {
+      return managerStylesPromise;
+    }
+
+    managerStylesPromise = new Promise((resolve, reject) => {
+      const link = existingLink || document.createElement('link');
+      if (!existingLink) {
+        link.rel = 'stylesheet';
+        link.href = 'css/manager-views.css';
+      }
+
+      const onLoad = () => {
+        link.removeEventListener('load', onLoad);
+        link.removeEventListener('error', onError);
+        if (link.dataset) link.dataset.loaded = 'true';
+        resolve();
+      };
+
+      const onError = () => {
+        link.removeEventListener('load', onLoad);
+        link.removeEventListener('error', onError);
+        if (link.parentNode) {
+          link.parentNode.removeChild(link);
+        } else if (typeof link.remove === 'function') {
+          link.remove();
+        }
+        managerStylesPromise = null;
+        reject(new Error('Failed to load manager stylesheet'));
+      };
+
+      link.addEventListener('load', onLoad);
+      link.addEventListener('error', onError);
+
+      if (!existingLink) {
+        document.head.appendChild(link);
+      }
+    });
+
+    return managerStylesPromise;
+  }
 
   function getDetailsCacheGeneration() {
     return detailsCacheGeneration;
@@ -330,6 +383,10 @@ if (typeof window !== 'undefined' && !window.global) {
     const url = `/api/manager/roster?league_id=${encodeURIComponent(leagueId)}${teamId ? `&team_id=${encodeURIComponent(teamId)}` : ''}`;
     const res = await apiRequest(url);
     inSeasonState.loading = false;
+    // Guard against state mutation by old request if activeLeagueId changed while in-flight!
+    if (inSeasonState.activeLeagueId !== leagueId) {
+      return null;
+    }
     if (res?.ok && res.data) {
       inSeasonState.rosterData = res.data;
       inSeasonState.activeTeamId = res.data.team_id || null;
@@ -620,17 +677,8 @@ if (typeof window !== 'undefined' && !window.global) {
       ) {
         invalidatePlayerDetailsCache();
       }
-      if (syncRosters && res?.ok) {
-        await fetchLeagues();
-        if (inSeasonState.activeLeagueId) {
-          await fetchTeamView(inSeasonState.activeLeagueId);
-        }
-      }
-      await fetchNews({
-        impact: inSeasonState.newsFilter,
-        leagueId: inSeasonState.newsLeagueFilter,
-        offset: 0,
-      });
+
+      await fetchCurrentView();
 
       const uniquePlayers = inSeasonState.newsMeta?.unique_players ?? 0;
       const itemsIngested = refreshData.items_ingested ?? 0;
@@ -1148,6 +1196,10 @@ if (typeof window !== 'undefined' && !window.global) {
       `/api/manager/power-rankings?league_id=${encodeURIComponent(leagueId)}`,
     );
     inSeasonState.loading = false;
+    // Guard against state mutation by old request if activeLeagueId changed while in-flight!
+    if (inSeasonState.activeLeagueId !== leagueId) {
+      return null;
+    }
     if (res?.ok && res.rankings) {
       inSeasonState.powerRankings = res.rankings;
       saveLocalCache();
@@ -1168,12 +1220,6 @@ if (typeof window !== 'undefined' && !window.global) {
         inSeasonState.lastSyncTimestamp = new Date().toISOString();
         // Invalidate dossier cache after roster refresh
         invalidatePlayerDetailsCache();
-        await fetchLeagues();
-        if (inSeasonState.activeLeagueId === targetId) {
-          await fetchTeamView(targetId);
-        }
-        await fetchWaivers();
-        await fetchPowerRankings(targetId);
         saveLocalCache();
         return res;
       }
@@ -1184,14 +1230,84 @@ if (typeof window !== 'undefined' && !window.global) {
     }
   }
 
-  function getUnsyncedDraftLeagues() {
-    let manifest = null;
-    try {
-      if (typeof localStorage !== 'undefined') {
-        const raw = localStorage.getItem('fantasy_drafter_leagues_manifest');
-        if (raw) manifest = JSON.parse(raw);
+  async function fetchCurrentView() {
+    const requestSession = viewSessionId;
+    const currentView = inSeasonState.currentView;
+    if (currentView === 'draft') {
+      return;
+    }
+    // League selectors/status are visible on manager surfaces; refresh them once.
+    // Retain last-good snapshots on failure. Every view re-reads its data on entry.
+    await fetchLeagues();
+    if (requestSession !== viewSessionId || inSeasonState.currentView !== currentView) return;
+    const capturedLeagueId = inSeasonState.activeLeagueId;
+
+    if (currentView === 'team') {
+      await fetchTeamView(capturedLeagueId);
+      if (
+        requestSession !== viewSessionId ||
+        inSeasonState.currentView !== 'team' ||
+        inSeasonState.activeLeagueId !== capturedLeagueId
+      ) {
+        return;
       }
-    } catch (_e) {}
+    } else if (currentView === 'waivers') {
+      bumpWaiverGeneration();
+      await fetchWatchlist();
+      if (requestSession !== viewSessionId || inSeasonState.currentView !== 'waivers') {
+        return;
+      }
+      const request = fetchWaivers();
+      const reqGen = getWaiverGeneration();
+      await request;
+      if (
+        requestSession !== viewSessionId ||
+        inSeasonState.currentView !== 'waivers' ||
+        reqGen !== getWaiverGeneration()
+      ) {
+        return;
+      }
+    } else if (currentView === 'rankings') {
+      await fetchPowerRankings(capturedLeagueId);
+      if (
+        requestSession !== viewSessionId ||
+        inSeasonState.currentView !== 'rankings' ||
+        inSeasonState.activeLeagueId !== capturedLeagueId
+      ) {
+        return;
+      }
+    } else if (currentView === 'news') {
+      await fetchNews({
+        impact: inSeasonState.newsFilter,
+        leagueId: inSeasonState.newsLeagueFilter,
+        offset: (inSeasonState.newsPage || 0) * (inSeasonState.newsPageSize || 20),
+      });
+      if (requestSession !== viewSessionId || inSeasonState.currentView !== 'news') {
+        return;
+      }
+    }
+
+    return true;
+  }
+
+  async function refreshCurrentView() {
+    if ((await fetchCurrentView()) && typeof global.renderManagerView === 'function') {
+      global.renderManagerView();
+    }
+  }
+
+  function getUnsyncedDraftLeagues(explicitManifest) {
+    let manifest = explicitManifest;
+    if (explicitManifest === undefined) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          const raw = localStorage.getItem('fantasy_drafter_leagues_manifest');
+          if (raw) manifest = JSON.parse(raw);
+        }
+      } catch (_e) {
+        manifest = null;
+      }
+    }
 
     const draftList = manifest && Array.isArray(manifest.leagues) ? manifest.leagues : [];
     if (draftList.length === 0) return [];
@@ -1359,6 +1475,45 @@ if (typeof window !== 'undefined' && !window.global) {
         if (managerContainer?.style) managerContainer.style.display = 'none';
         if (typeof global.render === 'function') global.render();
       } else {
+        // Manager view selected. Wait for styles before revealing/rendering manager!
+        let didRenderInside = false;
+        try {
+          await ensureManagerStyles();
+        } catch (err) {
+          if (thisSession !== viewSessionId || inSeasonState.currentView !== viewName) {
+            return;
+          }
+          // Restore coherent Draft selection/header visibility on failure
+          inSeasonState.currentView = 'draft';
+          const tabs = document.querySelectorAll('.nav-tab');
+          for (const tab of tabs) {
+            if (tab.dataset.view === 'draft') {
+              tab.classList.add('active');
+            } else {
+              tab.classList.remove('active');
+            }
+          }
+          if (managerContainer?.style) managerContainer.style.display = 'none';
+          if (draftMain?.style) draftMain.style.display = '';
+          if (draftHeaderRows) {
+            for (const row of draftHeaderRows) {
+              if (row?.style) row.style.display = '';
+            }
+          }
+          if (typeof alert === 'function') {
+            alert('Failed to load manager styles. Please check your connection and try again.');
+          } else {
+            console.error('[InSeasonManager] Stylesheet load failure:', err);
+          }
+          if (typeof global.render === 'function') global.render();
+          return;
+        }
+
+        // Recheck view generation after await; rapid Draft return wins!
+        if (thisSession !== viewSessionId || inSeasonState.currentView !== viewName) {
+          return;
+        }
+
         if (draftMain?.style) draftMain.style.display = 'none';
         if (draftHeaderRows) {
           for (const row of draftHeaderRows) {
@@ -1391,6 +1546,7 @@ if (typeof window !== 'undefined' && !window.global) {
             if (isStale && inSeasonState.isServerOnline) {
               const doRefresh = global.inSeasonManager?.refreshNews || refreshNews;
               await doRefresh(false, false, { knownCompatible: true });
+              didRenderInside = true;
             } else {
               const doFetch = global.inSeasonManager?.fetchNews || fetchNews;
               await doFetch({
@@ -1409,11 +1565,12 @@ if (typeof window !== 'undefined' && !window.global) {
           await fetchPowerRankings();
         }
 
-        if (thisSession !== viewSessionId) {
+        if (thisSession !== viewSessionId || inSeasonState.currentView !== viewName) {
           return;
         }
 
-        if (typeof global.renderManagerView === 'function') {
+        // Suppress duplicate final render if refreshNews already rendered
+        if (!didRenderInside && typeof global.renderManagerView === 'function') {
           global.renderManagerView();
         }
       }
@@ -1453,6 +1610,8 @@ if (typeof window !== 'undefined' && !window.global) {
     setView,
     selectLeague,
     syncLeague,
+    refreshCurrentView,
+    ensureManagerStyles,
     fetchLeagues,
     fetchTeamView,
     fetchNews,

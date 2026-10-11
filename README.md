@@ -56,6 +56,7 @@ Fantasy Drafter is a fast, responsive fantasy football draft board designed for 
 - **1D Natural Breaks (Fisher-Jenks) Clustering**: Calculates mathematical tiers per position based on natural statistical cliffs in composite player draft scores, guaranteeing strict monotonicity ($T_1 \le T_2 \le \dots$).
 - **Dedicated POS TIER Column**: High-contrast, harmonized dark-text green-to-red gradient pills (`T1` to `T6+`) matching the visual style of position badges.
 - **Pre-Computed & Stable Tiers**: Positional tiers (`posTier`) and overall board tiers (`overallTier`) remain invariant when players are drafted or hidden.
+- **Ranking Cache**: Pool and watchlist rendering reuse scored, tiered rows until the player pool or league type, QB format, scoring, blend, or TE premium changes. Search, sort, and position filters do not rescore; each pool render computes current scarcity once, so picks and undo still update availability.
 - **Impending Cliff Scarcity Alerts**: Badges flag critical drop-offs in real time (`⚡ Last in T1`, `⚠️ 2 left in T2`) when available tier players dwindle.
 
 ### ⭐ Interactive Watchlist & Priority Drag-and-Drop
@@ -74,6 +75,8 @@ Fantasy Drafter is a fast, responsive fantasy football draft board designed for 
 - **Separate manager watchlist**: Dossier stars and waiver notes use the manager API and canonical player-name keys, without changing draft watchlists or picks. Recognized legacy compact keys migrate only when attribution is unambiguous and no canonical note would be overwritten; unresolved entries are preserved.
 - **Latest waiver request wins**: Filter changes invalidate older requests immediately, including during search debounce. Only the current request can publish rows or persist its response; stale completions cannot restore focus after a view change. Current searches preserve focus and caret selection without reclaiming focus from another control.
 - **Shared modal ownership**: Selecting a dossier, opening a waiver note, or closing the player overlay supersedes older work. Delayed dossier, summary, watchlist, and note-save completions cannot replace or close a newer surface. Cache invalidation rejects late dossier results, including after league sync or ownership changes.
+- **Completion-current sync refresh**: Successful roster sync refreshes the league selector/status metadata and only the view displayed when synchronization completes. Hidden snapshots remain available offline; each manager view re-reads its data on entry instead of treating cached rows as current. Failed sync retains the prior data and reports the error.
+- **Owned pending and optimistic transitions**: News refresh exposes pending feedback and disables duplicate actions before completing with a final notice. Manager watchlist stars render optimistically, then reconcile the server acknowledgement without changing the draft watchlist.
 - **Waiver preparation and selection**: Each request prepares league-local ownership, handcuff targets, and uncovered starter byes once. Positive limits use bounded top-k selection while preserving ranking, need-tag order, and player-pool order for ties. Empty explicit waiver snapshots still fall back to roster ownership, including taxi and IR.
 - **Prepared news matching**: Each refresh prepares owned-player name patterns once and reuses them across both news providers. Ambiguous normalized names remain excluded; full-name boundaries, suffix variants, defense context, and injury-before-breaking classification are preserved. Repeated provider GUIDs remain idempotent, and revised stories remove stale player associations.
 - **Dataset refresh lifecycle**: Concurrent GET/POST rankings refresh requests share one updater operation and its result. Successful completion invalidates the manager's dataset generation before responding; later requests may start another refresh. In-flight older loads cannot republish stale metadata.
@@ -82,6 +85,7 @@ Fantasy Drafter is a fast, responsive fantasy football draft board designed for 
 - **Projection cache concurrency**: Transport runs outside the cache mutex. Same-source requests share in-flight results; successful snapshots retain a 30-minute TTL and transient unavailable results are reused for 60 seconds. Clearing the cache rejects older publications; one league's season mismatch does not poison another league's transport data.
 - **Bounded network work**: Portfolio league fetches overlap with at most four workers, then persist serially in input order. CBS/ESPN feeds fetch concurrently and process in provider order. Required rankings sources fetch concurrently before parsing/merging; depth-chart fetches use four workers with shared 0.08-second start reservations and existing per-team fallback.
 - **HTTP cache policy**: API responses use `Cache-Control: no-store`. Static HTML, scripts, styles, and generated player data use `no-cache` with Last-Modified revalidation, including fixed-version query URLs; they are not given a long fresh lifetime.
+- **Lazy manager styling**: Navigation, draft controls, shared badges, and direct player-modal styles load initially. Manager-only styles load on first manager or dossier/note entry from the relative `css/manager-views.css` path, including local-file use. Views and modals wait for stylesheet readiness; abandoned entries cannot reveal stale surfaces, and a failed load is reported and can be retried.
 
 ### ⚙️ League Formats & Dynamic Data Pipeline
 - **League Type Setting**: Tailor composite draft scores and ranking blends specifically for **Dynasty** vs. **Redraft** formats in League Setup.
@@ -158,7 +162,8 @@ FantasyDrafter/
 │   └── app.js                      # Event binding and global keyboard shortcuts
 │
 ├── css/                            # Application styling and dark-theme tokens
-│   └── draft-board.css             # Consolidated stylesheet (color tokens, tables, matrix & modals)
+│   ├── draft-board.css             # Eager theme, navigation, draft and shared modal styles
+│   └── manager-views.css           # Manager-only styles loaded on first manager/modal entry
 │
 ├── extensions/                     # Browser extensions
 │   └── espn-sync/                  # ESPN Live Sync Manifest V3 Chrome/Edge extension

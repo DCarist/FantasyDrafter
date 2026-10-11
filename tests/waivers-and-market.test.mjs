@@ -191,8 +191,53 @@ print(json.dumps({
   const ctx = {
     window: {},
     document: {
+      head: {
+        elements: [],
+        appendChild(el) {
+          this.elements.push(el);
+          el.parentNode = this;
+          if (el.tagName === 'LINK') {
+            queueMicrotask(() => {
+              if (el.dataset) el.dataset.loaded = 'true';
+              el.dispatchEvent?.('load');
+            });
+          }
+          return el;
+        },
+        removeChild(el) {
+          const idx = this.elements.indexOf(el);
+          if (idx !== -1) this.elements.splice(idx, 1);
+          el.parentNode = null;
+          return el;
+        },
+      },
       getElementById: () => null,
+      querySelector(sel) {
+        if (sel?.includes('css/manager-views.css')) {
+          return this.head.elements.find((e) => e.href?.includes('css/manager-views.css')) || null;
+        }
+        return null;
+      },
       querySelectorAll: () => [],
+      createElement(tag) {
+        return {
+          tagName: tag.toUpperCase(),
+          dataset: {},
+          listeners: {},
+          addEventListener(evt, fn) {
+            if (!this.listeners[evt]) this.listeners[evt] = [];
+            this.listeners[evt].push(fn);
+          },
+          removeEventListener(evt, fn) {
+            if (this.listeners[evt]) {
+              this.listeners[evt] = this.listeners[evt].filter((f) => f !== fn);
+            }
+          },
+          dispatchEvent(evt) {
+            for (const listener of this.listeners[evt] || []) listener();
+          },
+        };
+      },
     },
     localStorage: {
       _data: {},
@@ -823,6 +868,59 @@ print(json.dumps({
   );
   eq(mockOtherButton.focused, true, 'Other control retains focus after fetch completes');
 
+  // Case E: Modal opened while search fetch was awaiting - do NOT restore focus to search input
+  ctx.document.activeElement = mockSearchInput;
+  mockSearchInput.focused = true;
+  mockOtherButton.focused = false;
+  mockSearchInput.selectionStart = 3;
+  mockSearchInput.selectionEnd = 3;
+
+  const mockOverlay = { style: { display: 'none' }, classList: { add() {}, remove() {} } };
+  elementsMap.playerOverlay = mockOverlay;
+  elementsMap.playerModalbox = { innerHTML: '', className: '' };
+  const noteInput = {
+    value: '',
+    focus() {
+      ctx.document.activeElement = this;
+      mockSearchInput.focused = false;
+    },
+  };
+  elementsMap.waiver_note_textarea = noteInput;
+
+  let resolveModalFetch;
+  ctx.fetch = async () =>
+    new Promise((res) => {
+      resolveModalFetch = () =>
+        res({ ok: true, json: async () => ({ ok: true, waivers: [{ name: 'Modal Test' }] }) });
+    });
+
+  let modalSearchCb = null;
+  ctx.window.setTimeout = (fn) => {
+    modalSearchCb = fn;
+    return 444;
+  };
+
+  ctx.window.onWaiverSearchInput('modal open test');
+  const inflightModalPromise = modalSearchCb();
+
+  // Open the actual shared modal owner, then move focus into its note field.
+  ctx.window.setTimeout = (fn) => {
+    fn();
+    return 445;
+  };
+  await ctx.openWaiverNoteModal('Modal Test');
+  noteInput.focus();
+
+  resolveModalFetch();
+  await inflightModalPromise;
+
+  eq(
+    mockSearchInput.focused,
+    false,
+    'Focus is NOT stolen to search input when modal opened while search was in flight',
+  );
+  ctx.closePlayerModal();
+
   // The latest filter handler must publish its result to the rendered table and cache.
   const renderedContainer = { innerHTML: '', style: {} };
   ctx.document.getElementById = (id) =>
@@ -863,16 +961,22 @@ print(json.dumps({
 
   // Leaving during watchlist retrieval must not start a waiver fetch for the abandoned entry.
   let releaseWatchlist;
+  let observeWatchlist;
+  const watchlistDispatched = new Promise((resolve) => {
+    observeWatchlist = resolve;
+  });
   let abandonedWaiverRequests = 0;
   ctx.fetch = async (url) => {
     if (url.includes('/watchlist'))
       return new Promise((resolve) => {
         releaseWatchlist = resolve;
+        observeWatchlist();
       });
     if (url.includes('/waivers')) abandonedWaiverRequests++;
     return { ok: true, json: async () => ({ ok: true, data: {} }) };
   };
   const abandonedEntry = mgr.setView('waivers');
+  await watchlistDispatched;
   await mgr.setView('team');
   releaseWatchlist({ ok: true, json: async () => ({ ok: true, watchlist: {} }) });
   await abandonedEntry;

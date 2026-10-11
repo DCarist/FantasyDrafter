@@ -200,6 +200,8 @@ print(json.dumps({
         id,
         tagName: tag.toUpperCase(),
         style: {},
+        dataset: {},
+        listeners: {},
         classList: {
           classes: new Set(),
           add(c) {
@@ -218,8 +220,24 @@ print(json.dumps({
         focus() {},
         setAttribute: () => {},
         getAttribute: () => null,
-        addEventListener: () => {},
+        addEventListener(evt, fn) {
+          if (!this.listeners[evt]) this.listeners[evt] = [];
+          this.listeners[evt].push(fn);
+        },
+        removeEventListener(evt, fn) {
+          if (this.listeners[evt]) {
+            this.listeners[evt] = this.listeners[evt].filter((f) => f !== fn);
+          }
+        },
+        dispatchEvent(evt) {
+          for (const listener of this.listeners[evt] || []) listener();
+        },
         appendChild: () => {},
+        remove() {
+          if (this.parentNode && typeof this.parentNode.removeChild === 'function') {
+            this.parentNode.removeChild(this);
+          }
+        },
       };
       elements[id] = el;
       return el;
@@ -246,12 +264,40 @@ print(json.dumps({
       },
     });
 
+    const headElements = [];
+    const head = {
+      appendChild(el) {
+        headElements.push(el);
+        el.parentNode = this;
+        if (el.tagName === 'LINK') {
+          queueMicrotask(() => {
+            if (el.dataset) el.dataset.loaded = 'true';
+            el.dispatchEvent('load');
+          });
+        }
+        return el;
+      },
+      removeChild(el) {
+        const idx = headElements.indexOf(el);
+        if (idx !== -1) headElements.splice(idx, 1);
+        el.parentNode = null;
+        return el;
+      },
+    };
+
     const doc = {
+      head,
       getElementById(id) {
         if (!elements[id]) {
           return createElement(id);
         }
         return elements[id];
+      },
+      querySelector(sel) {
+        if (sel?.includes('css/manager-views.css')) {
+          return headElements.find((e) => e.href?.includes('css/manager-views.css')) || null;
+        }
+        return null;
       },
       querySelectorAll() {
         return [];
@@ -260,7 +306,6 @@ print(json.dumps({
         return createElement(`mock_${Date.now()}_${Math.random()}`, tag);
       },
     };
-
     const win = {
       document: doc,
       localStorage: {
@@ -1207,7 +1252,7 @@ print(json.dumps({
   context.closePlayerModal();
 
   // Test Waiver Note Modal for Tre' Harris with real manager implementation
-  context.openWaiverNoteModal("Tre' Harris");
+  await context.openWaiverNoteModal("Tre' Harris");
   eq(overlay.style.display, 'flex', 'openWaiverNoteModal opens overlay');
   assert(overlay.classList.contains('show'), 'openWaiverNoteModal adds show class');
   assert(
@@ -1230,7 +1275,7 @@ print(json.dumps({
   );
 
   // Reopen note modal and verify retrieved value
-  context.openWaiverNoteModal("Tre' Harris");
+  await context.openWaiverNoteModal("Tre' Harris");
   eq(
     elements.waiver_note_textarea.value,
     'High priority waiver stash',
@@ -1270,7 +1315,7 @@ print(json.dumps({
 
   for (const item of canonicalTestNames) {
     context.inSeasonState.waivers = [{ name: item.raw, pos: 'WR', score: 70, need_matches: [] }];
-    context.openWaiverNoteModal(item.raw);
+    await context.openWaiverNoteModal(item.raw);
     elements.waiver_note_textarea.value = item.note;
     await context.saveWaiverNote(item.raw);
     eq(
@@ -1280,7 +1325,7 @@ print(json.dumps({
     );
 
     // Open note modal and verify textarea and modal HTML
-    context.openWaiverNoteModal(item.raw);
+    await context.openWaiverNoteModal(item.raw);
     eq(
       elements.waiver_note_textarea.value,
       item.note,
@@ -1470,16 +1515,24 @@ print(json.dumps({
   // Scenario 1: A->B reversed completions
   let triggerA;
   let triggerB;
-  resolveDossierA = (cb) => {
-    triggerA = cb;
-  };
-  resolveDossierB = (cb) => {
-    triggerB = cb;
-  };
+  const dispatchedA = new Promise((resolve) => {
+    resolveDossierA = (cb) => {
+      triggerA = cb;
+      resolve();
+    };
+  });
+  const dispatchedB = new Promise((resolve) => {
+    resolveDossierB = (cb) => {
+      triggerB = cb;
+      resolve();
+    };
+  });
 
   context.inSeasonState.playerDetailsCache = {};
   const pA = context.openPlayerModal('Baker Mayfield');
+  await dispatchedA;
   const pB = context.openPlayerModal('CeeDee Lamb');
+  await dispatchedB;
 
   // B completes first
   triggerB();
@@ -1507,11 +1560,15 @@ print(json.dumps({
 
   // Scenario 2: A->close
   let triggerCloseA;
-  resolveCloseA = (cb) => {
-    triggerCloseA = cb;
-  };
+  const dispatchedCloseA = new Promise((resolve) => {
+    resolveCloseA = (cb) => {
+      triggerCloseA = cb;
+      resolve();
+    };
+  });
   context.inSeasonManager.invalidatePlayerDetailsCache();
   const pCloseA = context.openPlayerModal('Baker Mayfield');
+  await dispatchedCloseA;
   context.closePlayerModal();
   eq(overlay.style.display, 'none', 'Modal closed before A settles');
   triggerCloseA();
@@ -1525,12 +1582,16 @@ print(json.dumps({
 
   // Scenario 3: A->note
   let triggerNoteA;
-  resolveNoteA = (cb) => {
-    triggerNoteA = cb;
-  };
+  const dispatchedNoteA = new Promise((resolve) => {
+    resolveNoteA = (cb) => {
+      triggerNoteA = cb;
+      resolve();
+    };
+  });
   context.inSeasonManager.invalidatePlayerDetailsCache();
   const pNoteA = context.openPlayerModal('Baker Mayfield');
-  context.openWaiverNoteModal("Tre' Harris");
+  await dispatchedNoteA;
+  await context.openWaiverNoteModal("Tre' Harris");
   eq(overlay.style.display, 'flex', 'Note modal open');
   assert(modalbox.innerHTML.includes("Waiver Note: Tre' Harris"), 'Note modal content present');
   triggerNoteA();
@@ -1548,10 +1609,14 @@ print(json.dumps({
 
   // Scenario 4: old no-data->B
   let triggerNoDataA;
-  resolveNoDataA = (cb) => {
-    triggerNoDataA = cb;
-  };
+  const dispatchedNoDataA = new Promise((resolve) => {
+    resolveNoDataA = (cb) => {
+      triggerNoDataA = cb;
+      resolve();
+    };
+  });
   const pNoDataA = context.openPlayerModal('Unknown Player');
+  await dispatchedNoDataA;
   await context.openPlayerModal('CeeDee Lamb');
   eq(context.inSeasonState.activePlayerDetails?.player?.name, 'CeeDee Lamb', 'CeeDee Lamb active');
   triggerNoDataA();
@@ -1614,7 +1679,7 @@ print(json.dumps({
   delete qbDossier.ai_summary_loading;
   delete qbDossier._aiSummaryRequestId;
   await context.openPlayerModal('Baker Mayfield', 'news');
-  context.openWaiverNoteModal('Baker Mayfield');
+  await context.openWaiverNoteModal('Baker Mayfield');
   assert(modalbox.innerHTML.includes('Waiver Note: Baker Mayfield'), 'Note modal is open');
   resolveSummaryNote({
     status: 'ok',
@@ -1735,7 +1800,7 @@ print(json.dumps({
   };
   await context.openPlayerModal('Baker Mayfield');
   const toggleNotePromise = context.toggleDossierWatchlist('Baker Mayfield');
-  context.openWaiverNoteModal('Baker Mayfield');
+  await context.openWaiverNoteModal('Baker Mayfield');
   assert(
     modalbox.innerHTML.includes('Waiver Note: Baker Mayfield'),
     'Note modal open while toggle pending',
@@ -1766,7 +1831,7 @@ print(json.dumps({
     }
     return { ok: true, json: async () => ({ ok: true }) };
   };
-  context.openWaiverNoteModal('Baker Mayfield');
+  await context.openWaiverNoteModal('Baker Mayfield');
   elements.waiver_note_textarea.value = 'Delayed note';
   const savePromiseA = context.saveWaiverNote('Baker Mayfield');
   await context.openPlayerModal('CeeDee Lamb');
@@ -1804,10 +1869,10 @@ print(json.dumps({
     }
     return { ok: true, json: async () => ({ ok: true }) };
   };
-  context.openWaiverNoteModal('Baker Mayfield');
+  await context.openWaiverNoteModal('Baker Mayfield');
   elements.waiver_note_textarea.value = 'Baker Note';
   const saveBakerPromise = context.saveWaiverNote('Baker Mayfield');
-  context.openWaiverNoteModal("Tre' Harris");
+  await context.openWaiverNoteModal("Tre' Harris");
   assert(modalbox.innerHTML.includes("Waiver Note: Tre' Harris"), 'Tre Harris note modal open');
   resolveSaveNoteTre();
   await saveBakerPromise;
@@ -1935,9 +2000,21 @@ print(json.dumps({
   }
 
   context.inSeasonState.playerDetailsCache['baker mayfield'] = qbDossier;
+  const fetchDetailsBeforeCacheRace = context.inSeasonManager.fetchPlayerDetails;
+  let notifyCachedRead;
+  const cachedRead = new Promise((resolve) => {
+    notifyCachedRead = resolve;
+  });
+  context.inSeasonManager.fetchPlayerDetails = (name) => {
+    const details = fetchDetailsBeforeCacheRace(name);
+    notifyCachedRead();
+    return details;
+  };
   const cachedOpening = context.openPlayerModal('Baker Mayfield');
+  await cachedRead;
   context.inSeasonManager.invalidatePlayerDetailsCache();
   await cachedOpening;
+  context.inSeasonManager.fetchPlayerDetails = fetchDetailsBeforeCacheRace;
   eq(
     context.inSeasonState.activePlayerDetails,
     null,

@@ -1,8 +1,11 @@
 // Player pool alignment, rank display, market edge, and persisted filters.
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import vm from 'node:vm';
 import { assert, eq, finishSuite, printSuiteHeader, resetFailures } from './test-helper.mjs';
 
+const require = createRequire(import.meta.url);
+const L = require('../draft-logic.js');
 resetFailures();
 printSuiteHeader('Player Pool Table Alignment & Filter Persistence');
 
@@ -262,6 +265,347 @@ assert(
     reloaded.ui.hideTaken &&
     reloaded.ui.hideOutIR,
   'Saved filters survive draft-state reload',
+);
+
+// --- R20: Scored / Tiered Pool Behavior, Exact Parity, Stable Ties, & Scarcity ---
+// Connect real calculation functions to exercise genuine consumer-visible score and tier changes
+sandbox.getDynastyRank = L.getDynastyRank;
+sandbox.getRedraftRank = L.getRedraftRank;
+sandbox.getProspectRank = L.getProspectRank;
+sandbox.computeFormatScore = L.computeFormatScore;
+sandbox.assignTiers = L.assignTiers;
+sandbox.getTierScarcity = L.getTierScarcity;
+sandbox.isWatched = (wl, id) => Array.isArray(wl) && wl.includes(id);
+
+const richPool = [
+  {
+    id: 1,
+    name: 'Top QB',
+    pos: 'QB',
+    team: 'BUF',
+    bye: 12,
+    dynSF: 1,
+    dyn_sf: 1,
+    dynasty_sf: 1,
+    dyn1QB: 22,
+    dyn_1qb: 22,
+    dynasty_1qb: 22,
+    red_sf_ppr: 1,
+    red_sf_half: 2,
+    red_sf_std: 3,
+    red_1qb_ppr: 27,
+    red_1qb_half: 25,
+    red_1qb_std: 22,
+    espn_ppr: 20,
+    espn_std: 18,
+  },
+  {
+    id: 2,
+    name: 'Top WR',
+    pos: 'WR',
+    team: 'CIN',
+    bye: 10,
+    dynSF: 5,
+    dyn_sf: 5,
+    dynasty_sf: 5,
+    dyn1QB: 1,
+    dyn_1qb: 1,
+    dynasty_1qb: 1,
+    red_sf_ppr: 6,
+    red_sf_half: 8,
+    red_sf_std: 7,
+    red_1qb_ppr: 1,
+    red_1qb_half: 3,
+    red_1qb_std: 2,
+    espn_ppr: 2,
+    espn_std: 2,
+  },
+  {
+    id: 3,
+    name: 'Star TE',
+    pos: 'TE',
+    team: 'LV',
+    bye: 8,
+    dynSF: 15,
+    dyn_sf: 15,
+    dynasty_sf: 15,
+    dyn1QB: 12,
+    dyn_1qb: 12,
+    dynasty_1qb: 12,
+    red_sf_ppr: 20,
+    red_sf_half: 22,
+    red_sf_std: 25,
+    red_1qb_ppr: 18,
+    red_1qb_half: 20,
+    red_1qb_std: 24,
+    espn_ppr: 20,
+    espn_std: 22,
+  },
+  {
+    id: 4,
+    name: 'Tied WR Alpha',
+    pos: 'WR',
+    team: 'MIA',
+    bye: 6,
+    dynSF: 40,
+    dyn_sf: 40,
+    dynasty_sf: 40,
+    dyn1QB: 40,
+    dyn_1qb: 40,
+    dynasty_1qb: 40,
+    red_sf_ppr: 40,
+    red_sf_half: 40,
+    red_sf_std: 40,
+    red_1qb_ppr: 40,
+    red_1qb_half: 40,
+    red_1qb_std: 40,
+    espn_ppr: 40,
+    espn_std: 40,
+  },
+  {
+    id: 5,
+    name: 'Tied WR Beta',
+    pos: 'WR',
+    team: 'SEA',
+    bye: 6,
+    dynSF: 40,
+    dyn_sf: 40,
+    dynasty_sf: 40,
+    dyn1QB: 40,
+    dyn_1qb: 40,
+    dynasty_1qb: 40,
+    red_sf_ppr: 40,
+    red_sf_half: 40,
+    red_sf_std: 40,
+    red_1qb_ppr: 40,
+    red_1qb_half: 40,
+    red_1qb_std: 40,
+    espn_ppr: 40,
+    espn_std: 40,
+  },
+];
+sandbox.PLAYERS = richPool;
+sandbox.takenMap = () => new Map();
+sandbox.state.log = [];
+
+// Helper to extract exact numeric remaining count from tier pills HTML
+function getPillCounts() {
+  const html = element('tierpills').innerHTML;
+  const matches = [
+    ...html.matchAll(/(All|T\d+)\s*<span class="pill-count">\((\d+)[^)]*\)<\/span>/g),
+  ];
+  const counts = {};
+  for (const m of matches) counts[m[1]] = parseInt(m[2], 10);
+  return counts;
+}
+
+// Base configuration: dynasty, superflex, half ppr, blend 60, no teprem
+sandbox.state.settings = {
+  leagueName: 'Alignment League',
+  teams: 12,
+  mode: 'snake',
+  slot: 1,
+  rounds: 15,
+  teamNames: ['Mine', ...Array.from({ length: 11 }, (_, i) => `Team ${i + 2}`)],
+  leagueType: 'dynasty',
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 60,
+  teprem: false,
+};
+sandbox.ui.sort = 'score';
+sandbox.ui.posFilter = 'ALL';
+sandbox.ui.search = '';
+sandbox.ui.hideTaken = false;
+sandbox.ui.hideOutIR = false;
+sandbox.ui.tierFilter = null;
+
+sandbox.renderPool();
+const expectedBaseQb = L.computeFormatScore(richPool[0], {
+  blend: 0.6,
+  qbFormat: 'sf',
+  scoring: 'half',
+  tePremium: false,
+}).toFixed(1);
+const expectedBaseWr = L.computeFormatScore(richPool[1], {
+  blend: 0.6,
+  qbFormat: 'sf',
+  scoring: 'half',
+  tePremium: false,
+}).toFixed(1);
+const expectedBaseTe = L.computeFormatScore(richPool[2], {
+  blend: 0.6,
+  qbFormat: 'sf',
+  scoring: 'half',
+  tePremium: false,
+}).toFixed(1);
+eq(rowFor('Top QB')[9], expectedBaseQb, 'Base Top QB score cell matches exact format score');
+eq(rowFor('Top WR')[9], expectedBaseWr, 'Base Top WR score cell matches exact format score');
+eq(rowFor('Star TE')[9], expectedBaseTe, 'Base Star TE score cell matches exact format score');
+
+// 1. blend: Changing blend from 60 to 0 (pure redraft) genuinely updates rendered scores
+sandbox.state.settings.blend = 0;
+sandbox.renderPool();
+const expectedRedraftQb = L.computeFormatScore(richPool[0], {
+  blend: 0.0,
+  qbFormat: 'sf',
+  scoring: 'half',
+  tePremium: false,
+}).toFixed(1);
+eq(
+  rowFor('Top QB')[9],
+  expectedRedraftQb,
+  'Rendered score cell exactly matches pure redraft calculation',
+);
+
+// 2. qbFormat: Changing qbFormat from sf to 1qb dramatically alters QB score and row order
+sandbox.state.settings.qbFormat = '1qb';
+sandbox.renderPool();
+const expected1qbQb = L.computeFormatScore(richPool[0], {
+  blend: 0.0,
+  qbFormat: '1qb',
+  scoring: 'half',
+  tePremium: false,
+}).toFixed(1);
+eq(rowFor('Top QB')[9], expected1qbQb, 'Rendered score cell exactly matches 1QB calculation');
+
+// 3. scoring: Changing scoring to ppr updates redraft ranks and scores
+sandbox.state.settings.scoring = 'ppr';
+sandbox.renderPool();
+const expectedPprWr = L.computeFormatScore(richPool[1], {
+  blend: 0.0,
+  qbFormat: '1qb',
+  scoring: 'ppr',
+  tePremium: false,
+}).toFixed(1);
+eq(rowFor('Top WR')[9], expectedPprWr, 'Rendered WR score cell exactly matches PPR calculation');
+
+// 4. leagueType: Changing leagueType between dynasty and redraft updates rank column values
+sandbox.state.settings.leagueType = 'redraft';
+sandbox.renderPool();
+eq(element('th_rank1').textContent, 'Red (PPR)', 'Rank header updates to redraft consensus');
+eq(rowFor('Top QB')[6], '27', 'Rendered rank 1 cell switches to redraft rank in redraft league');
+sandbox.state.settings.leagueType = 'dynasty';
+sandbox.renderPool();
+eq(element('th_rank1').textContent, 'Dyn 1QB', 'Rank header updates to dynasty rank');
+eq(rowFor('Top QB')[6], '22', 'Rendered rank 1 cell switches to dynasty rank in dynasty league');
+
+// 5. teprem: Toggling TE premium boosts Star TE score by exact 1.08x in the rendered cell
+sandbox.state.settings.scoring = 'half';
+sandbox.state.settings.qbFormat = 'sf';
+sandbox.state.settings.blend = 60;
+sandbox.state.settings.teprem = false;
+sandbox.renderPool();
+const expectedTeStd = L.computeFormatScore(richPool[2], {
+  blend: 0.6,
+  qbFormat: 'sf',
+  scoring: 'half',
+  tePremium: false,
+}).toFixed(1);
+eq(rowFor('Star TE')[9], expectedTeStd, 'Rendered TE score cell matches standard TE score');
+
+sandbox.state.settings.teprem = true;
+sandbox.renderPool();
+const expectedTePrem = L.computeFormatScore(richPool[2], {
+  blend: 0.6,
+  qbFormat: 'sf',
+  scoring: 'half',
+  tePremium: true,
+}).toFixed(1);
+eq(rowFor('Star TE')[9], expectedTePrem, 'Rendered TE score cell matches boosted TE premium score');
+eq(rowFor('Top QB')[9], expectedBaseQb, 'TE Premium does not alter non-TE rendered score');
+sandbox.state.settings.teprem = false;
+
+// 6. Stable ties: Tied WR Alpha and Tied WR Beta retain stable relative order in rendered rows
+sandbox.ui.sort = 'score';
+sandbox.renderPool();
+const rowsAfterScoreSort = renderedRows();
+const alphaIdx = rowsAfterScoreSort.findIndex((r) => r[1]?.includes('Tied WR Alpha'));
+const betaIdx = rowsAfterScoreSort.findIndex((r) => r[1]?.includes('Tied WR Beta'));
+assert(
+  alphaIdx >= 0 && betaIdx >= 0 && alphaIdx < betaIdx,
+  'Tied players preserve stable original array index order in table',
+);
+
+// 7. Pool replacement: Replacing sandbox.PLAYERS renders the new roster with correct scores
+const newRookie = {
+  id: 6,
+  name: 'New Rookie',
+  pos: 'RB',
+  team: 'DET',
+  bye: 9,
+  dynSF: 10,
+  dyn_sf: 10,
+  dyn1QB: 8,
+  dyn_1qb: 8,
+  red_sf_ppr: 15,
+  red_sf_half: 15,
+  red_sf_std: 15,
+  red_1qb_ppr: 15,
+  red_1qb_half: 15,
+  red_1qb_std: 15,
+  espn_ppr: 15,
+  espn_std: 15,
+};
+const expandedRoster = [...richPool, newRookie];
+sandbox.PLAYERS = expandedRoster;
+sandbox.renderPool();
+const expectedRookieScore = L.computeFormatScore(newRookie, {
+  blend: 0.6,
+  qbFormat: 'sf',
+  scoring: 'half',
+  tePremium: false,
+}).toFixed(1);
+eq(renderedRows().length, 6, 'Total rendered rows reflects expanded player pool');
+eq(
+  rowFor('New Rookie')[9],
+  expectedRookieScore,
+  'New player rendered score cell matches calculated format score',
+);
+eq(rowFor('New Rookie')[6], '10', 'New player rendered dynasty rank cell matches dynasty ranking');
+
+// 8. Draft pick, undo, and scarcity dynamics without retiering
+const initialCounts = getPillCounts();
+eq(initialCounts.All, 6, 'Initial All pill count reflects 6 available players');
+const topQbTier = rowFor('Top QB')[3];
+assert(topQbTier.includes('T1'), 'Top QB rendered tier cell contains T1 tier pill');
+
+// Draft Top QB (id: 1)
+sandbox.state.log.push({ overall: 1, playerId: 1 });
+sandbox.takenMap = () => new Map([[1, 'other']]);
+sandbox.renderPool();
+const draftedCounts = getPillCounts();
+eq(draftedCounts.All, 5, 'All pill count decrements by 1 when a player is drafted');
+eq(rowFor('Top QB')[3], topQbTier, 'Player intrinsic tier cell remains invariant when drafted');
+
+// Undo draft pick
+sandbox.state.log.pop();
+sandbox.takenMap = () => new Map();
+sandbox.renderPool();
+const restoredCounts = getPillCounts();
+eq(restoredCounts.All, 6, 'All pill count restores to 6 after draft pick is undone');
+eq(rowFor('Top QB')[3], topQbTier, 'Player intrinsic tier cell remains invariant after undo');
+
+// 9. Filter and search updates
+sandbox.ui.search = 'Top QB';
+sandbox.renderPool();
+eq(renderedRows().length, 1, 'Search filter reduces rendered rows to matching player');
+sandbox.ui.search = '';
+
+sandbox.ui.posFilter = 'WR';
+sandbox.renderPool();
+for (const row of renderedRows()) {
+  assert(row[2]?.includes('WR'), 'Position filter restricts rendered rows to WR only');
+}
+sandbox.ui.posFilter = 'ALL';
+
+// 10. Watchlist panel shares identical metadata and score
+sandbox.state.watchlist = [1, 2];
+sandbox.renderWatchlistPanel();
+const watchlistHtml = element('leftwatchlist').innerHTML;
+assert(
+  watchlistHtml.includes('Top QB') && watchlistHtml.includes('Top WR'),
+  'Watchlist panel renders watched players',
 );
 
 finishSuite('Player Pool Table Alignment & Filter Persistence');

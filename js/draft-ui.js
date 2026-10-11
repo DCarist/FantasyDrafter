@@ -180,18 +180,38 @@
     if (typeof updateSyncBadge === 'function') updateSyncBadge();
   }
 
+  let cachedScoredResult = null;
+  let cachedScoredKey = null;
+  let cachedPlayersRef = null;
+
   function scored() {
-    const s = global.state.settings;
-    const blend = s.blend / 100;
-    const list = global.PLAYERS.map((p) => {
-      const dynRank = getDynastyRank(p, s.qbFormat);
-      const redRank = getRedraftRank(p, s.qbFormat, s.scoring);
-      const prospectRank = getProspectRank(p, s.qbFormat, s.scoring);
+    const s = global.state?.settings || {};
+    const players = global.PLAYERS;
+    if (!Array.isArray(players) || players.length === 0) {
+      return [];
+    }
+
+    const blend = (s.blend ?? 0) / 100;
+    const leagueType = s.leagueType ?? '';
+    const qbFormat = s.qbFormat ?? '';
+    const scoring = s.scoring ?? '';
+    const teprem = Boolean(s.teprem);
+
+    const cacheKey = `${leagueType}:${qbFormat}:${scoring}:${blend}:${teprem}`;
+
+    if (cachedScoredResult && cachedScoredKey === cacheKey && cachedPlayersRef === players) {
+      return cachedScoredResult;
+    }
+
+    const list = players.map((p) => {
+      const dynRank = getDynastyRank(p, qbFormat);
+      const redRank = getRedraftRank(p, qbFormat, scoring);
+      const prospectRank = getProspectRank(p, qbFormat, scoring);
       const score = computeFormatScore(p, {
         blend: blend,
-        qbFormat: s.qbFormat,
-        scoring: s.scoring,
-        tePremium: s.teprem,
+        qbFormat: qbFormat,
+        scoring: scoring,
+        tePremium: teprem,
         depth: 250,
       });
       return Object.assign(
@@ -207,17 +227,20 @@
 
     if (typeof assignTiers === 'function') {
       assignTiers(list, {
-        leagueType: s.leagueType,
-        qbFormat: s.qbFormat,
-        scoring: s.scoring,
+        leagueType: leagueType,
+        qbFormat: qbFormat,
+        scoring: scoring,
         blend: blend,
       });
     }
 
+    cachedPlayersRef = players;
+    cachedScoredKey = cacheKey;
+    cachedScoredResult = list;
     return list;
   }
 
-  function renderTierPills(allScored, taken) {
+  function renderTierPills(allScored, taken, scarcityInfo) {
     const container = $('tierpills');
     if (!container) return;
     const posFilter = global.ui.posFilter;
@@ -228,13 +251,14 @@
     }
     container.style.display = 'flex';
 
-    const scarcityInfo =
-      typeof getTierScarcity === 'function'
+    const info =
+      scarcityInfo ||
+      (typeof getTierScarcity === 'function'
         ? getTierScarcity(allScored, taken, posFilter)
-        : { tiers: [] };
+        : { tiers: [] });
 
     const activeTierFilter = global.ui.tierFilter;
-    const totalAvail = scarcityInfo.tiers.reduce((acc, t) => acc + t.remaining, 0);
+    const totalAvail = (info.tiers || []).reduce((acc, t) => acc + t.remaining, 0);
 
     let pillsHtml =
       '<button type="button" class="tierpill' +
@@ -243,7 +267,7 @@
       totalAvail +
       ')</span></button>';
 
-    for (const t of scarcityInfo.tiers) {
+    for (const t of info.tiers || []) {
       if (t.total === 0) continue;
       const isSelected = activeTierFilter === t.tier;
       const scarcityClass = t.isScarcity ? ' scarcity' : '';
@@ -326,9 +350,9 @@
     const scarcityData =
       typeof getTierScarcity === 'function'
         ? getTierScarcity(allScored, taken, global.ui.posFilter)
-        : { playerAlerts: new Map() };
+        : { tiers: [], playerAlerts: new Map() };
 
-    renderTierPills(allScored, taken);
+    renderTierPills(allScored, taken, scarcityData);
 
     let rows = allScored;
     if (global.ui.hideTaken) rows = rows.filter((p) => !taken.has(p.id));
@@ -408,7 +432,9 @@
         },
       }[global.ui.sort] || ((p) => -(p.score ?? -1));
 
-    rows.sort((a, b) => key(a) - key(b));
+    const sortableRows = rows === allScored ? rows.slice() : rows;
+    sortableRows.sort((a, b) => key(a) - key(b));
+    rows = sortableRows;
 
     const pick = currentPick();
     const onClock = teamForOverall(
@@ -4382,13 +4408,13 @@
                 s.platformLeagueId &&
                 typeof global.inSeasonManager?.syncLeague === 'function'
               ) {
-                global.inSeasonManager.syncLeague(inSeasonId).then(() => {
-                  if (typeof global.renderManagerView === 'function') {
-                    global.renderManagerView();
+                global.inSeasonManager.syncLeague(inSeasonId).then(async (res) => {
+                  if (res?.ok && typeof global.inSeasonManager?.refreshCurrentView === 'function') {
+                    await global.inSeasonManager.refreshCurrentView();
                   }
                 });
-              } else if (typeof global.renderManagerView === 'function') {
-                global.renderManagerView();
+              } else if (typeof global.inSeasonManager?.refreshCurrentView === 'function') {
+                global.inSeasonManager.refreshCurrentView();
               }
             });
           }
@@ -4405,15 +4431,6 @@
         titleEl.textContent = `🏈 ${s.leagueName}`;
       }
       document.title = `${s.leagueName} — Draft Board`;
-    }
-
-    if (global.inSeasonState?.currentView && global.inSeasonState.currentView !== 'draft') {
-      if (typeof global.inSeasonManager?.fetchLeagues === 'function') {
-        global.inSeasonManager.fetchLeagues();
-      }
-      if (typeof global.renderManagerView === 'function') {
-        global.renderManagerView();
-      }
     }
 
     render();

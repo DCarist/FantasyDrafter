@@ -267,6 +267,17 @@ print(json.dumps({
   const unsynced = managerStateSandbox.inSeasonManager.getUnsyncedDraftLeagues();
   eq(unsynced.length, 5, 'getUnsyncedDraftLeagues identifies 5 un-pulled draft leagues');
 
+  // Verify passing explicit manifest snapshot
+  const customManifest = {
+    leagues: [
+      { id: 'custom_1', name: 'Custom League 1' },
+      { id: 'custom_2', name: 'Custom League 2' },
+    ],
+  };
+  const unsyncedCustom =
+    managerStateSandbox.inSeasonManager.getUnsyncedDraftLeagues(customManifest);
+  eq(unsyncedCustom.length, 2, 'getUnsyncedDraftLeagues accepts explicit manifest snapshot');
+
   // Test pullDraftLeagues
   await managerStateSandbox.inSeasonManager.pullDraftLeagues();
   const pullCall = managerStateSandbox.managerFetchCalls.find((c) =>
@@ -280,8 +291,53 @@ print(json.dumps({
     globalThis: {},
     localStorage: managerStateSandbox.localStorage,
     document: {
+      head: {
+        elements: [],
+        appendChild(el) {
+          this.elements.push(el);
+          el.parentNode = this;
+          if (el.tagName === 'LINK') {
+            queueMicrotask(() => {
+              if (el.dataset) el.dataset.loaded = 'true';
+              el.dispatchEvent?.('load');
+            });
+          }
+          return el;
+        },
+        removeChild(el) {
+          const idx = this.elements.indexOf(el);
+          if (idx !== -1) this.elements.splice(idx, 1);
+          el.parentNode = null;
+          return el;
+        },
+      },
       getElementById: () => null,
+      querySelector(sel) {
+        if (sel?.includes('css/manager-views.css')) {
+          return this.head.elements.find((e) => e.href?.includes('css/manager-views.css')) || null;
+        }
+        return null;
+      },
       querySelectorAll: () => [],
+      createElement(tag) {
+        return {
+          tagName: tag.toUpperCase(),
+          dataset: {},
+          listeners: {},
+          addEventListener(evt, fn) {
+            if (!this.listeners[evt]) this.listeners[evt] = [];
+            this.listeners[evt].push(fn);
+          },
+          removeEventListener(evt, fn) {
+            if (this.listeners[evt]) {
+              this.listeners[evt] = this.listeners[evt].filter((f) => f !== fn);
+            }
+          },
+          dispatchEvent(evt) {
+            for (const listener of this.listeners[evt] || []) listener();
+          },
+        };
+      },
     },
     inSeasonState: {
       currentView: 'leagues',
