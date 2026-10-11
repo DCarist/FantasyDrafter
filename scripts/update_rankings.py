@@ -14,6 +14,7 @@ Usage:
 """
 
 import argparse
+import concurrent.futures
 import contextlib
 import csv
 import io
@@ -389,14 +390,22 @@ def update_rankings(
     except Exception as e:
         print(f"Note: Could not load existing players-data ({e}), starting fresh.")
 
-    # 2. Fetch ECR dataset
-    ecr_csv_text = fetch_source(ecr_url)
+    # 2. Concurrently read three required source texts with max-four pool
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        ecr_future = executor.submit(fetch_source, ecr_url)
+        val_future = executor.submit(fetch_source, values_url)
+        sheet_future = executor.submit(fetch_source, sheet_url)
+
+        # All required futures must resolve before parsing, merging, or writes
+        ecr_csv_text = ecr_future.result()
+        val_csv_text = val_future.result()
+        sheet_csv_text = sheet_future.result()
+
+    # 3. Parse and merge datasets in existing source order (ECR -> Values -> Sheet)
     ecr_reader = csv.DictReader(io.StringIO(ecr_csv_text))
     ecr_rows = list(ecr_reader)
     print(f"Received {len(ecr_rows)} raw ECR records.")
 
-    # 3. Fetch values dataset
-    val_csv_text = fetch_source(values_url)
     val_reader = csv.DictReader(io.StringIO(val_csv_text))
     val_rows = list(val_reader)
     print(f"Received {len(val_rows)} value records.")
@@ -407,12 +416,9 @@ def update_rankings(
         if k:
             values_map[k] = r
 
-    # 4. Fetch Google Sheet dataset
-    sheet_csv_text = fetch_source(sheet_url)
     sheet_reader = csv.reader(io.StringIO(sheet_csv_text))
     sheet_rows = list(sheet_reader)
     print(f"Received {len(sheet_rows)} Google Sheet rows.")
-
     sheet_map = {}
     if len(sheet_rows) > 2:
         for r in sheet_rows[2:]:

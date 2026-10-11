@@ -149,6 +149,20 @@ latest_league_info = {}
 sse_clients = []
 server_seen_picks = set()
 
+
+# Data rankings refresh coordinator state (R09)
+class DataRefreshOperation:
+    """Represents a single in-flight rankings refresh operation."""
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.status: int = 500
+        self.body: bytes = b""
+
+
+data_refresh_lock = threading.Lock()
+current_data_refresh_op: DataRefreshOperation | None = None
+
 # News refresh & AI safety state
 news_refresh_lock = threading.Lock()
 last_news_refresh_time = 0.0
@@ -253,7 +267,16 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
             "Content-Type, X-Requested-With, Access-Control-Request-Private-Network",
         )
         self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+
+        # Cache policy by parsed URL path (R17): APIs use no-store; static assets use no-cache with Last-Modified revalidation
+        parsed_path = (
+            urllib.parse.urlparse(self.path).path if hasattr(self, "path") and self.path else ""
+        )
+        if parsed_path.startswith("/api/"):
+            self.send_header("Cache-Control", "no-store")
+        else:
+            self.send_header("Cache-Control", "no-cache")
+
         super().end_headers()
 
     def is_same_origin_loopback(self) -> bool:
@@ -617,7 +640,6 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
         if self.path == "/favicon.ico":
             self.send_response(200)
             self.send_header("Content-Type", "image/svg+xml")
-            self.send_header("Cache-Control", "public, max-age=86400")
             self.end_headers()
             self.wfile.write(FAVICON_SVG)
             return
@@ -817,7 +839,6 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/api/sync/events"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
             self.end_headers()
 
@@ -857,39 +878,74 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def handle_data_refresh(self):
-        safe_print("\n🔄 On-demand data refresh triggered from application UI...")
-        update_script = os.path.join(DIRECTORY, "scripts", "update_rankings.py")
-        cmd = [sys.executable, update_script]
-        try:
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            if res.returncode == 0:
-                safe_print("✅ On-demand data refresh completed successfully!\n")
-                log_event("✅ On-demand data refresh completed successfully")
-                payload = {
-                    "ok": True,
-                    "message": "Player consensus rankings, depth charts, and injury reports updated successfully!",
-                }
-            else:
-                err_msg = res.stderr or res.stdout or f"Updater exited with code {res.returncode}"
-                safe_print(f"⚠️  Data refresh failed ({err_msg})\n")
-                payload = {"ok": False, "message": f"Updater failed: {err_msg[:200]}"}
-        except Exception as e:
-            safe_print(f"⚠️  Data refresh exception ({e})\n")
-            payload = {"ok": False, "message": str(e)}
+        global current_data_refresh_op
+        with data_refresh_lock:
+            op = current_data_refresh_op
+            is_owner = False
+            if op is None:
+                op = DataRefreshOperation()
+                current_data_refresh_op = op
+                is_owner = True
 
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(200 if payload["ok"] else 500)
+        if is_owner:
+            status = 500
+            payload = {
+                "ok": False,
+                "message": "Unexpected error during data refresh",
+            }
+            try:
+                safe_print("\n🔄 On-demand data refresh triggered from application UI...")
+                update_script = os.path.join(DIRECTORY, "scripts", "update_rankings.py")
+                cmd = [sys.executable, update_script]
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if res.returncode == 0:
+                    safe_print("✅ On-demand data refresh completed successfully!\n")
+                    log_event("✅ On-demand data refresh completed successfully")
+
+                    # R10: Invalidate the manager dataset exactly once only after child success before publishing shared result
+                    import scripts.in_season_manager as mgr
+
+                    mgr.invalidate_player_dataset()
+
+                    payload = {
+                        "ok": True,
+                        "message": "Player consensus rankings, depth charts, and injury reports updated successfully!",
+                    }
+                    status = 200
+                else:
+                    err_msg = (
+                        res.stderr or res.stdout or f"Updater exited with code {res.returncode}"
+                    )
+                    safe_print(f"⚠️  Data refresh failed ({err_msg})\n")
+                    payload = {"ok": False, "message": f"Updater failed: {err_msg[:200]}"}
+                    status = 500
+            except Exception as e:
+                safe_print(f"⚠️  Data refresh exception ({e})\n")
+                payload = {"ok": False, "message": str(e)}
+                status = 500
+            finally:
+                body = json.dumps(payload).encode("utf-8")
+                op.status = status
+                op.body = body
+                with data_refresh_lock:
+                    op.event.set()
+                    if current_data_refresh_op is op:
+                        current_data_refresh_op = None
+        else:
+            op.event.wait()
+
+        self.send_response(op.status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(op.body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(op.body)
 
     def send_json(self, data, status=200):
         body = json.dumps(data).encode("utf-8")
@@ -921,13 +977,13 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
             import scripts.in_season_manager as mgr
 
             if path == "/api/manager/status":
-                leagues = mgr.get_leagues()
+                leagues_count = mgr.get_leagues_count(db_path=mgr.DB_PATH)
                 self.send_json(
                     {
                         "ok": True,
                         "status": "online",
                         "manager_api_version": MANAGER_API_VERSION,
-                        "leagues_count": len(leagues),
+                        "leagues_count": leagues_count,
                         "db_path": mgr.DB_PATH,
                     }
                 )
@@ -1354,13 +1410,16 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                         and isinstance(entry.get("draft_state"), dict)
                     }
                     if sync_rosters:
-                        for lg in eligible_leagues:
-                            lid = str(lg.get("id", "unknown"))
-                            plat = str(lg.get("platform", "unknown"))
-                            status_entry = sync_single_league(
-                                lg, mgr, draft_state=manual_by_id.get(str(lg.get("id")))
+                        league_statuses = mgr.sync_portfolio_leagues(
+                            eligible_leagues, manual_drafts=manual_by_id
+                        )
+
+                        for idx, status_entry in enumerate(league_statuses):
+                            lg = eligible_leagues[idx] if idx < len(eligible_leagues) else {}
+                            lid = str(status_entry.get("league_id") or lg.get("id") or "unknown")
+                            plat = str(
+                                status_entry.get("platform") or lg.get("platform") or "unknown"
                             )
-                            league_statuses.append(status_entry)
 
                             is_ok = bool(status_entry.get("ok", False))
                             if is_ok:
@@ -1373,7 +1432,6 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                                 log_event(
                                     f"[{req_id}] League '{lid}' ({plat}) sync failed: {safe_err}"
                                 )
-
                     refresh_result = mgr.refresh_player_news(force=feed_force)
                     prov_statuses = (
                         refresh_result.get("provider_status", {})

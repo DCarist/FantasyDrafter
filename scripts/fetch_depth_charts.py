@@ -6,10 +6,13 @@ Usage:
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
 import sys
+import threading
+import time
 from datetime import date
 
 # Ensure UTF-8 console output on Windows
@@ -68,6 +71,31 @@ ESPN_TEAM_MAP = {
     "WAS": "wsh",  # ESPN uses 'wsh' for Washington
 }
 
+_PACING_LOCK = threading.Lock()
+_next_allowed_start = 0.0
+
+
+def _reserve_depth_chart_start():
+    """Reserve next scheduled start time under short lock.
+
+    Returns (scheduled_start, now).
+    """
+    global _next_allowed_start
+    with _PACING_LOCK:
+        now = time.monotonic()
+        scheduled_start = max(now + 0.08, _next_allowed_start)
+        _next_allowed_start = scheduled_start + 0.08
+        return scheduled_start, now
+
+
+def _pace_depth_chart_request():
+    """Schedule start time under short lock, then sleep outside lock."""
+    scheduled_start, now = _reserve_depth_chart_start()
+    delay = scheduled_start - now
+    if delay > 0:
+        time.sleep(delay)
+    return scheduled_start
+
 
 def norm_name(name):
     s = str(name).lower()
@@ -91,11 +119,11 @@ def build_player_lookup(players):
 
 
 def fetch_team_depth_chart(team_abbr, espn_code, lookup_exact, lookup_name):
+    _pace_depth_chart_request()
     url = (
         f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{espn_code}/depthcharts"
     )
-    data = fetch_espn_json(url, timeout=12, delay_before=0.08)
-
+    data = fetch_espn_json(url, timeout=12)
     off = next(
         (d for d in data.get("depthchart", []) if "qb" in d.get("positions", {})),
         None,
@@ -146,26 +174,35 @@ def fetch_team_depth_chart(team_abbr, espn_code, lookup_exact, lookup_name):
 def fetch_all_depth_charts(players, verbose=True, existing_depth_charts=None):
     lookup_exact, lookup_name = build_player_lookup(players)
     depth_charts = {}
+    futures = {}
     total = len(ESPN_TEAM_MAP)
-    for idx, (abbr, code) in enumerate(ESPN_TEAM_MAP.items(), 1):
-        if verbose:
-            print(f"[{idx}/{total}] Fetching depth chart for {abbr} ({code})...")
-        try:
-            depth_charts[abbr] = fetch_team_depth_chart(abbr, code, lookup_exact, lookup_name)
-        except Exception as e:
-            print(f"Warning: Failed to fetch depth chart for {abbr}: {e}")
-            if existing_depth_charts and abbr in existing_depth_charts:
-                print(f"Retaining existing depth chart for {abbr}.")
-                depth_charts[abbr] = existing_depth_charts[abbr]
-            else:
-                depth_charts[abbr] = {
-                    "updated": date.today().isoformat(),
-                    "qb": [],
-                    "rb": [],
-                    "wr": {"wr1": [], "wr2": [], "wr3": []},
-                    "te": [],
-                    "pk": [],
-                }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        for idx, (abbr, code) in enumerate(ESPN_TEAM_MAP.items(), 1):
+            if verbose:
+                print(f"[{idx}/{total}] Fetching depth chart for {abbr} ({code})...")
+            futures[abbr] = executor.submit(
+                fetch_team_depth_chart, abbr, code, lookup_exact, lookup_name
+            )
+
+        for abbr in ESPN_TEAM_MAP:
+            future = futures[abbr]
+            try:
+                depth_charts[abbr] = future.result()
+            except Exception as e:
+                print(f"Warning: Failed to fetch depth chart for {abbr}: {e}")
+                if existing_depth_charts and abbr in existing_depth_charts:
+                    print(f"Retaining existing depth chart for {abbr}.")
+                    depth_charts[abbr] = existing_depth_charts[abbr]
+                else:
+                    depth_charts[abbr] = {
+                        "updated": date.today().isoformat(),
+                        "qb": [],
+                        "rb": [],
+                        "wr": {"wr1": [], "wr2": [], "wr3": []},
+                        "te": [],
+                        "pk": [],
+                    }
     return depth_charts
 
 

@@ -1,4 +1,6 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { reconcileDraftLog, resolveRemotePick } from '../draft-logic.js';
 import { assert, eq, finishSuite, printSuiteHeader, resetFailures } from './test-helper.mjs';
@@ -534,6 +536,90 @@ eq(mockState.settings.slot, 5, 'State updated to user slot 5');
 eq(mockState.settings.teamNames.length, 12, 'State updated with 12 team names');
 eq(mockState.settings.teamNames[4], 'FRESH PRINCE OF...', 'Slot 5 name matches imported team');
 eq(mockState.saveCalled, true, 'Saved state after applying ESPN league setup');
+
+// Phase 3 R16a: Real ESPN Provider Sync Boundary & Ownership Persistence Coverage
+const tempDir = mkdtempSync(join(tmpdir(), 'espn-sync-manager-'));
+const testDb = join(tempDir, 'espn_manager.db');
+try {
+  const espnManagerScript = `
+import json, sys, os
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+db = r"${testDb}"
+mgr.init_db(db)
+
+# 1. Invalid ESPN ID fails directly
+bad_res = mgr.sync_espn_league("invalid_id", db_path=db)
+bad_ok = (not bad_res.get("ok"))
+
+# 2. Mock ESPN response with 2 teams (primary owner SWID="{OWNER-1}")
+espn_payload = json.dumps({
+    "settings": {"name": "Live ESPN League", "scoringSettings": {}, "rosterSettings": {}},
+    "members": [{"id": "{OWNER-1}", "displayName": "Verified User"}],
+    "teams": [
+        {"id": 1, "primaryOwner": "{OWNER-1}", "location": "Alpha", "nickname": "Squad", "roster": {"entries": []}},
+        {"id": 2, "primaryOwner": "{OWNER-2}", "location": "Beta", "nickname": "Squad", "roster": {"entries": []}},
+    ]
+})
+
+try:
+    from scripts import espn_client as ec
+except ImportError:
+    import espn_client as ec
+
+orig_fetch = ec.fetch_espn_text
+ec.fetch_espn_text = lambda url, timeout=12, cookie=None: espn_payload
+
+try:
+    # Sync with SWID matching team 1 -> resolves to platform
+    res_platform = mgr.sync_espn_league("12345678", swid="{OWNER-1}", db_path=db)
+    platform_resolved = (res_platform.get("my_team_source") == "platform" and str(res_platform.get("my_team_id")) == "1")
+
+    # Manually select team 2 as user
+    mgr.set_my_team("espn_12345678", "2", db_path=db)
+
+    # Re-sync without matching SWID -> user-selected team 2 is preserved
+    res_user = mgr.sync_espn_league("12345678", db_path=db)
+    user_preserved = (res_user.get("my_team_source") == "user" and str(res_user.get("my_team_id")) == "2")
+
+    # Re-save league with unverified source manually
+    conn = mgr.get_db_connection(db)
+    with conn:
+        conn.execute("UPDATE leagues SET my_team_source = 'unverified', my_team_id = '1' WHERE id = 'espn_12345678'")
+    conn.close()
+
+    # Re-sync without matching SWID: existing unverified saved my_team_id must NOT be promoted
+    res_unverified = mgr.sync_espn_league("12345678", db_path=db)
+    unverified_not_promoted = (res_unverified.get("my_team_source") == "unverified" and res_unverified.get("my_team_id") is None)
+finally:
+    ec.fetch_espn_text = orig_fetch
+
+print(json.dumps({
+    "bad_ok": bad_ok,
+    "unverified_not_promoted": unverified_not_promoted,
+    "user_preserved": user_preserved,
+    "platform_resolved": platform_resolved,
+}))
+`;
+  const espnRes = JSON.parse(
+    execFileSync('python', ['-c', espnManagerScript], {
+      encoding: 'utf-8',
+    }).trim(),
+  );
+  assert(
+    espnRes.bad_ok,
+    'R16a: fetch_espn_league returns prepared error without SQLite access on invalid ID',
+  );
+  assert(
+    espnRes.unverified_not_promoted,
+    'R16a: Existing unverified saved team ID is not promoted by ESPN sync',
+  );
+  assert(espnRes.user_preserved, 'R16a: User-selected team ID is preserved across ESPN sync');
+  assert(espnRes.platform_resolved, 'R16a: Verified platform owner sets platform team source');
+} finally {
+  rmSync(tempDir, { recursive: true, force: true });
+}
 
 const success = finishSuite('ESPN Live Sync Robustness & Event Logging');
 if (!success) {

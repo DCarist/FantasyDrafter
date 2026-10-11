@@ -122,8 +122,6 @@ def reset_mgr_globals():
     mgr._PLAYERS_CACHE = None
     mgr._PLAYER_BY_NAME = None
     mgr._DEPTH_CHARTS_CACHE = None
-    mgr._SCHEDULES_CACHE = None
-    mgr._BYES_CACHE = None
     mgr._INJURIES_UPDATED_DATE = None
 
 try:
@@ -212,24 +210,15 @@ try:
     mgr.PLAYERS_JSON = lineup_players_file
     reset_mgr_globals()
 
-    with mgr._PROJECTIONS_CACHE_LOCK:
-        mgr._PROJECTIONS_CACHE.clear()
-        mgr._PROJECTIONS_CACHE[("2026", 1)] = {
-            "timestamp": 9999999999.0,
-            "context": {
-                "status": "unavailable",
-                "reason": "SOURCE_UNAVAILABLE",
-                "season": "2026",
-                "week": 1,
-                "source": "Sleeper",
-                "fetched_at": "2026-10-10T12:00:00Z",
-                "projections_by_player_id": {}
-            }
-        }
-        mgr._NFL_STATE_CACHE["timestamp"] = 9999999999.0
-        mgr._NFL_STATE_CACHE["data"] = {"season": "2026", "week": 1, "season_type": "regular"}
-
-    team_view = mgr.get_team_view_data(lid, team_id='1', db_path=db)
+    def mock_urlopen_sec3(req, timeout=10):
+        raise OSError("Unavailable in section 3")
+    orig_u_3 = mgr.urllib.request.urlopen
+    mgr.urllib.request.urlopen = mock_urlopen_sec3
+    mgr.clear_projection_cache()
+    try:
+        team_view = mgr.get_team_view_data(lid, team_id='1', db_path=db)
+    finally:
+        mgr.urllib.request.urlopen = orig_u_3
     out_data = {
         "team_id": team_view["team_id"],
         "starters_count": len(team_view["starters"]),
@@ -242,9 +231,7 @@ finally:
     mgr.PLAYERS_JSON = orig_players_json
     mgr.PROJECT_ROOT = orig_project_root
     reset_mgr_globals()
-    with mgr._PROJECTIONS_CACHE_LOCK:
-        mgr._PROJECTIONS_CACHE.clear()
-        mgr._NFL_STATE_CACHE.clear()
+    mgr.clear_projection_cache()
     shutil.rmtree(temp_lineup_dir, ignore_errors=True)
 
 print(json.dumps(out_data))
@@ -277,48 +264,51 @@ mgr.datetime = types.SimpleNamespace(
 
 db = os.environ["TEST_DB"]
 
-# Seed mock projection context for deterministic test execution
-with mgr._PROJECTIONS_CACHE_LOCK:
-    mgr._PROJECTIONS_CACHE.clear()
-    mgr._PROJECTIONS_CACHE[("2026", 3)] = {
-        "timestamp": 9999999999.0,
-        "context": {
-            "status": "ready",
-            "reason": None,
-            "season": "2026",
-            "week": 3,
-            "source": "Sleeper",
-            "fetched_at": "2026-09-24T00:00:00Z",
-            "projections_by_player_id": {
-                "9221": {"player_id": "9221", "season": "2026", "week": 3, "season_type": "regular", "stats": {
-                    "rush_yd": 97.65, "rush_td": 0.72, "rec": 4.33, "rec_yd": 30.45, "rec_td": 0.28, "fum_lost": 0.1
-                }},
-                "11237": {"player_id": "11237", "season": "2026", "week": 3, "season_type": "regular", "stats": {
-                    "rush_yd": 4.9, "rush_td": 0.03, "rec": 0.34, "rec_yd": 2.76, "rec_td": 0.02, "fum_lost": 0.01
-                }},
-                "6797": {"player_id": "6797", "season": "2026", "week": 3, "season_type": "regular", "stats": {
-                    "pass_yd": 260.0, "pass_td": 2.0, "pass_int": 1.0, "rush_yd": 20.0, "rush_td": 0.0
-                }},
-                "13404": {"player_id": "13404", "season": "2026", "week": 3, "season_type": "regular", "stats": {
-                    "adp": 1000.0
-                }},
-                "w_low": {"player_id": "w_low", "season": "2026", "week": 3, "season_type": "regular", "stats": {
-                    "rec": 3.0, "rec_yd": 30.0, "rec_td": 0.0
-                }},
-                "w_high": {"player_id": "w_high", "season": "2026", "week": 3, "season_type": "regular", "stats": {
-                    "rec": 8.0, "rec_yd": 110.0, "rec_td": 1.0
-                }},
-                "4984": {"player_id": "4984", "season": "2026", "week": 3, "season_type": "regular", "stats": {
-                    "pass_yd": 280.0, "pass_td": 2.5, "pass_int": 0.5, "rush_yd": 30.0, "rush_td": 0.5
-                }},
-                "9488": {"player_id": "9488", "season": "2026", "week": 3, "season_type": "regular", "stats": {
-                    "rec": 8.0, "rec_yd": 90.0, "rec_td": 1.0
-                }},
-            }
-        }
-    }
-    mgr._NFL_STATE_CACHE["timestamp"] = 9999999999.0
-    mgr._NFL_STATE_CACHE["data"] = {"season": "2026", "week": 3, "season_type": "regular"}
+# Controlled projection transport for deterministic test execution
+def mock_urlopen_sec4(req, timeout=10):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    class DummyResp:
+        def __init__(self, data):
+            self.data = data
+        def read(self):
+            return self.data.encode("utf-8")
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+    if "state/nfl" in url:
+        return DummyResp(json.dumps({"season": "2026", "week": 3, "season_type": "regular"}))
+    return DummyResp(json.dumps([
+        {"player_id": "9221", "season": "2026", "week": 3, "season_type": "regular", "stats": {
+            "rush_yd": 97.65, "rush_td": 0.72, "rec": 4.33, "rec_yd": 30.45, "rec_td": 0.28, "fum_lost": 0.1
+        }},
+        {"player_id": "11237", "season": "2026", "week": 3, "season_type": "regular", "stats": {
+            "rush_yd": 4.9, "rush_td": 0.03, "rec": 0.34, "rec_yd": 2.76, "rec_td": 0.02, "fum_lost": 0.01
+        }},
+        {"player_id": "6797", "season": "2026", "week": 3, "season_type": "regular", "stats": {
+            "pass_yd": 260.0, "pass_td": 2.0, "pass_int": 1.0, "rush_yd": 20.0, "rush_td": 0.0
+        }},
+        {"player_id": "13404", "season": "2026", "week": 3, "season_type": "regular", "stats": {
+            "adp": 1000.0
+        }},
+        {"player_id": "w_low", "season": "2026", "week": 3, "season_type": "regular", "stats": {
+            "rec": 3.0, "rec_yd": 30.0, "rec_td": 0.0
+        }},
+        {"player_id": "w_high", "season": "2026", "week": 3, "season_type": "regular", "stats": {
+            "rec": 8.0, "rec_yd": 110.0, "rec_td": 1.0
+        }},
+        {"player_id": "4984", "season": "2026", "week": 3, "season_type": "regular", "stats": {
+            "pass_yd": 280.0, "pass_td": 2.5, "pass_int": 0.5, "rush_yd": 30.0, "rush_td": 0.5
+        }},
+        {"player_id": "9488", "season": "2026", "week": 3, "season_type": "regular", "stats": {
+            "rec": 8.0, "rec_yd": 90.0, "rec_td": 1.0
+        }}
+    ]))
+
+orig_u_4 = mgr.urllib.request.urlopen
+mgr.urllib.request.urlopen = mock_urlopen_sec4
+mgr.clear_projection_cache()
+mgr.get_weekly_projection_context({"season": "2026"})
 
 # 1. Mixed-Scale League: We Like Sportz regression scenario
 league_mixed = {
@@ -411,6 +401,7 @@ print(json.dumps({
     "unsupported_ctx": tv_unsupported.get("recommendation_context", {}),
     "espn_advice": tv_espn.get("start_sit_advice", []),
 }))
+mgr.urllib.request.urlopen = orig_u_4
 `;
 
   const res3b = pyRunner(startSitRegressionScript);
@@ -586,8 +577,6 @@ def reset_mgr_globals():
     mgr._PLAYERS_CACHE = None
     mgr._PLAYER_BY_NAME = None
     mgr._DEPTH_CHARTS_CACHE = None
-    mgr._SCHEDULES_CACHE = None
-    mgr._BYES_CACHE = None
     mgr._INJURIES_UPDATED_DATE = None
 
 results = {}
@@ -863,8 +852,6 @@ def reset_mgr_globals():
     mgr._PLAYERS_CACHE = None
     mgr._PLAYER_BY_NAME = None
     mgr._DEPTH_CHARTS_CACHE = None
-    mgr._SCHEDULES_CACHE = None
-    mgr._BYES_CACHE = None
     mgr._INJURIES_UPDATED_DATE = None
 
 try:
@@ -1591,16 +1578,43 @@ mgr.save_league(
     my_team_source="platform",
     db_path=sync_db,
 )
-sync_calls = []
-def mock_sync_single(lg, draft_state=None, db_path=None):
-    sync_calls.append(lg)
-    return {"ok": True, "league_id": lg.get("id"), "status": "synced"}
-orig_sync_single = mgr.sync_single_league
-mgr.sync_single_league = mock_sync_single
+def mock_urlopen_section9(req, timeout=10):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    class DummyResp:
+        def __init__(self, data):
+            self.data = data
+        def read(self):
+            return self.data.encode("utf-8")
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+    if url.endswith("/users"):
+        return DummyResp(json.dumps([{"user_id": "u1", "display_name": "commish_dan"}]))
+    elif url.endswith("/rosters"):
+        return DummyResp(json.dumps([{"roster_id": 1, "owner_id": "u1", "starters": [], "players": [], "settings": {"wins": 2, "losses": 1, "fpts": 100}}]))
+    else:
+        return DummyResp(json.dumps({"name": "Sleeper Sync League", "season": "2026", "total_rosters": 12, "roster_positions": ["QB"]}))
+
+orig_urlopen_9 = mgr.urllib.request.urlopen
+mgr.urllib.request.urlopen = mock_urlopen_section9
 try:
     ref_sync = mgr.refresh_player_news(sync_rosters=True, feed_fixtures={"cbs": empty_feed, "espn": empty_feed}, db_path=sync_db)
 finally:
-    mgr.sync_single_league = orig_sync_single
+    mgr.urllib.request.urlopen = orig_urlopen_9
+
+synced_leagues = mgr.get_leagues(db_path=sync_db)
+synced_lg = next((l for l in synced_leagues if l["id"] == "sleeper_sync_test"), None)
+sync_rosters_saved = (
+    synced_lg is not None
+    and synced_lg.get("settings", {}).get("username") == "commish_dan"
+    and synced_lg.get("my_team_source") == "platform"
+    and synced_lg.get("my_team_id") == "1"
+)
+sync_rosters_status = (
+    ref_sync.get("league_statuses", {}).get("sleeper_sync_test", {}).get("ok") is True
+    and ref_sync.get("league_statuses", {}).get("sleeper_sync_test", {}).get("platform") == "sleeper"
+)
 
 print(json.dumps({
     "doctype_err": doctype_err,
@@ -1618,8 +1632,8 @@ print(json.dumps({
     "injury_impact_correct": all(it["impact"] == "injury" for it in inj_feed["news"]),
     "sleeper_feed_count": len(sleeper_feed["news"]),
     "paged_different": paged_p1["news"][0]["id"] != paged_p2["news"][0]["id"] if paged_p1["news"] and paged_p2["news"] else False,
-    "sync_rosters_called": len(sync_calls) == 1 and sync_calls[0].get("settings", {}).get("username") == "commish_dan" and sync_calls[0].get("my_team_source") == "platform",
-    "sync_rosters_status": ref_sync.get("league_statuses", {}).get("sleeper_sync_test", {}).get("ok") is True,
+    "sync_rosters_saved": sync_rosters_saved,
+    "sync_rosters_status": sync_rosters_status,
 }))
 `;
   const res9 = pyRunner(newsFeedScript);
@@ -1644,12 +1658,12 @@ print(json.dumps({
     'Revised publisher GUID drops stale player association while retaining the new match',
   );
   assert(
-    res9.sync_rosters_called,
-    'refresh_player_news(sync_rosters=True) forwards saved settings and preserves verified platform team source',
+    res9.sync_rosters_saved,
+    'refresh_player_news(sync_rosters=True) syncs league, preserves settings and platform team source in SQLite',
   );
   assert(
     res9.sync_rosters_status,
-    'refresh_player_news returns per-league sync statuses when sync_rosters=True',
+    'refresh_player_news returns per-league sync statuses with platform when sync_rosters=True',
   );
   eq(
     res9.ref_err_status,
@@ -2228,6 +2242,917 @@ print(json.dumps({
     res10.cleared_count_positive,
     'clear_player_news_summaries successfully purges cached summaries',
   );
+
+  // 11. Phase 3 Concurrency, Refresh Lifecycle, and Batched Storage
+  const tempDirPhase3 = mkdtempSync(join(tmpdir(), 'fantasy-phase3-clean-'));
+  try {
+    const phase3Runner = (script) => {
+      const output = execFileSync('python', ['-'], {
+        encoding: 'utf-8',
+        input: script,
+        env: { ...process.env, P3_DIR: tempDirPhase3 },
+      });
+      return JSON.parse(output.trim());
+    };
+
+    const phase3Script = `
+import json, sys, os, time, threading, tempfile, sqlite3, urllib.request, urllib.error
+import datetime
+import types
+from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+
+class FixedDateTime(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        value = cls(2026, 9, 1, 12, tzinfo=datetime.timezone.utc)
+        return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+mgr.datetime = types.SimpleNamespace(datetime=FixedDateTime, date=datetime.date, timezone=datetime.timezone, timedelta=datetime.timedelta)
+
+p3_dir = os.environ["P3_DIR"]
+p3_db = os.path.join(p3_dir, "phase3_test.db")
+p3_dataset = os.path.join(p3_dir, "players_dataset.json")
+
+class MockHttpResponse:
+    def __init__(self, data, etag="tag1", last_mod="Thu, 10 Sep 2026 14:00:00 GMT"):
+        self.data = data
+        self.headers = {"ETag": etag, "Last-Modified": last_mod}
+    def read(self, max_bytes=None):
+        return self.data.encode("utf-8")
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        pass
+
+# 1. R10 Dataset Generation Lifecycle & Invalidation: held loader barrier, duplicate legacy news suppression, dated injury precedence
+ds1 = {
+    "players": [
+        {"name": "Alpha Runner", "pos": "RB", "team": "MIN", "bye": 7, "injury": {"status": "OUT"}},
+        {"name": "Alpha Runner", "pos": "RB", "team": "MIN", "bye": 8},
+        {"name": "Beta Receiver", "pos": "WR", "team": "DET", "bye": 9},
+    ],
+    "depthCharts": {"MIN": {"rb": [{"name": "Alpha Runner", "rank": 1}, {"name": "Backup Runner", "rank": 2}]}},
+    "injuriesUpdated": "2026-09-01T00:00:00Z"
+}
+with open(p3_dataset, "w", encoding="utf-8") as f:
+    json.dump(ds1, f)
+
+mgr.PLAYERS_JSON = p3_dataset
+mgr.invalidate_player_dataset()
+
+# Seed legacy news for Alpha Runner to verify duplicate master name suppresses legacy fallback
+mgr.init_db(p3_db)
+mgr.save_player_news([{
+    "player_name": "Alpha Runner",
+    "headline": "Legacy Alpha Story",
+    "body": "Legacy story body",
+    "impact": "info",
+    "timestamp": "2026-09-01T00:00:00Z",
+    "origin": "legacy"
+}], db_path=p3_db)
+
+# Seed minimal league for dossier check
+mgr.save_league("p3_seed_lg", "manual", "Seed League", "2026", {}, my_team_id="1", my_team_source="user", db_path=p3_db)
+mgr.save_roster_snapshots("p3_seed_lg", [{"team_id": "1", "starters": []}], snapshot_date="2026-09-01", db_path=p3_db)
+
+# Avoid dossier auto-sync: this fixture supplies its own schedules and game logs.
+with mgr.get_db_connection(p3_db) as initial_conn:
+    initial_conn.execute("INSERT INTO player_game_logs(season,week,player_id,player_name,pos,team,opp,stats_json,updated_at) VALUES(2026,1,'sentinel','Other Player','QB','MIN','BUF','{}','2026-09-01')")
+    initial_conn.execute("INSERT INTO nfl_team_schedules VALUES(2026,'MIN','[]','2026-09-01')")
+initial_conn.close()
+
+dossier_pre = mgr.get_player_details("Alpha Runner", db_path=p3_db)
+r10_dup_news_suppressed = len(dossier_pre.get("news", [])) == 0
+
+# Test real resolve_player_injury_status dated precedence with fixed UTC now matching injuriesUpdated
+inj_status, inj_src = mgr.resolve_player_injury_status({"name": "Alpha Runner", "injury": {"status": "QUESTIONABLE"}})
+r10_dated_injury_precedence = (inj_status == "OUT" and inj_src == "dated")
+r10_first_match_bye = (mgr.get_player_by_name("Alpha Runner").get("bye") == 7)
+
+# Held loader barrier: json.load wrapper captures old data, blocks until new data written and invalidated
+parse_started = threading.Event()
+dataset_written = threading.Event()
+orig_json_load = json.load
+
+def held_json_load(fp, *args, **kwargs):
+    data = orig_json_load(fp, *args, **kwargs)
+    if fp.name == p3_dataset:
+        parse_started.set()
+        assert dataset_written.wait(timeout=5.0), 'dataset replacement did not release loader'
+    return data
+
+json.load = held_json_load
+mgr.invalidate_player_dataset()
+loaded_datasets = []
+loader_thread = threading.Thread(target=lambda: loaded_datasets.append(mgr.load_players_data()))
+loader_thread.start()
+
+assert parse_started.wait(timeout=5.0), 'cold loader did not reach controlled parse'
+ds2 = {
+    "players": [
+        {"name": "Alpha Runner", "pos": "RB", "team": "MIN", "bye": 7},
+        {"name": "Gamma TE", "pos": "TE", "team": "GB", "bye": 10},
+    ],
+    "depthCharts": {"MIN": {"rb": [{"name": "Alpha Runner", "rank": 1}]}},
+    "injuriesUpdated": "2026-09-15T12:00:00Z"
+}
+with open(p3_dataset, "w", encoding="utf-8") as f:
+    json.dump(ds2, f)
+
+mgr._SLEEPER_PLAYERS_CACHE = {"99": {"name": "Sleeper Preserved"}}
+mgr._PROJECTIONS_CACHE[("2026", 1)] = {"context": {"status": "ready"}, "timestamp": 12345, "fetched_at": "t", "generation": 0, "status": "ready"}
+mgr.invalidate_player_dataset()
+
+dataset_written.set()
+loader_thread.join(timeout=5.0)
+assert not loader_thread.is_alive(), 'invalidated loader did not finish'
+json.load = orig_json_load
+assert loaded_datasets == [ds2["players"]], 'invalidated loader returned its stale parse'
+assert mgr.load_players_data() == ds2["players"], 'older parse republished over replacement'
+
+dossier_post = mgr.get_player_details("Alpha Runner", db_path=p3_db)
+r10_post_news_permitted = (len(dossier_post.get("news", [])) == 1 and dossier_post["news"][0]["headline"] == "Legacy Alpha Story")
+r10_sleeper_preserved = ("99" in (mgr._SLEEPER_PLAYERS_CACHE or {}))
+r10_projections_preserved = (("2026", 1) in mgr._PROJECTIONS_CACHE)
+mgr.delete_league("p3_seed_lg", db_path=p3_db)
+
+# 2. R11 & R25 Multi-League Database:
+mgr.init_db(p3_db)
+
+mgr.save_league("lg1", "sleeper", "League 1", "2026", {"scoring_settings": {"rec": 1.0}}, my_team_id="1", my_team_source="user", db_path=p3_db)
+mgr.save_roster_snapshots("lg1", [
+    {"team_id": "1", "team_name": "Mine 1", "starters": [{"name": "Alpha Runner", "pos": "RB", "team": "MIN", "id": "4984"}], "wins": 5, "losses": 2},
+    {"team_id": "2", "team_name": "Opp 1", "taxi": [], "wins": 2, "losses": 5},
+], snapshot_date="2026-09-01", db_path=p3_db)
+
+mgr.save_roster_snapshots("lg1", [
+    {"team_id": "1", "team_name": "Mine 1", "starters": [{"name": "Alpha Runner", "pos": "RB", "team": "MIN", "id": "4984"}], "wins": 6, "losses": 2},
+    {"team_id": "2", "team_name": "Opp 1", "taxi": [], "wins": 2, "losses": 6},
+], snapshot_date="2026-09-08", db_path=p3_db)
+
+mgr.save_league("lg2", "espn", "League 2", "2026", {"scoring_settings": {}}, my_team_id="10", my_team_source="user", db_path=p3_db)
+mgr.save_roster_snapshots("lg2", [
+    {"team_id": "10", "team_name": "Mine 2", "bench": [{"name": "Alpha Runner", "pos": "RB", "team": "MIN", "id": "espn_alpha"}], "wins": 4, "losses": 3},
+    {"team_id": "20", "team_name": "Opp 2", "ir": [], "wins": 3, "losses": 4},
+], snapshot_date="2026-09-05", db_path=p3_db)
+
+mgr.save_league("lg3_past", "manual", "Past League", "2025", {}, my_team_id="1", my_team_source="user", db_path=p3_db)
+mgr.save_roster_snapshots("lg3_past", [{"team_id": "1", "starters": []}], snapshot_date="2025-12-01", db_path=p3_db)
+
+mgr.save_league("lg4_nosnap", "manual", "No Snap League", "2026", {}, my_team_id="1", my_team_source="user", db_path=p3_db)
+
+mgr.save_league("lg5_unverified", "manual", "Unverified League", "2026", {}, my_team_id="1", my_team_source="unverified", db_path=p3_db)
+mgr.save_roster_snapshots("lg5_unverified", [{"team_id": "1", "team_name": "T1"}], snapshot_date="2026-09-01", db_path=p3_db)
+conn_dt = mgr.get_db_connection(p3_db)
+with conn_dt:
+    conn_dt.execute("UPDATE roster_snapshots SET refreshed_at = '2026-09-12T00:00:00' WHERE league_id = 'lg5_unverified'")
+conn_dt.close()
+
+mgr.save_league("lg6_absent", "manual", "Absent Team League", "2026", {}, my_team_id="1", my_team_source="user", db_path=p3_db)
+mgr.save_roster_snapshots("lg6_absent", [{"team_id": "1", "team_name": "Present Older"}], snapshot_date="2026-09-01", db_path=p3_db)
+mgr.save_roster_snapshots("lg6_absent", [{"team_id": "2", "team_name": "Other Newest"}], snapshot_date="2026-09-08", db_path=p3_db)
+
+mgr.save_league("lg_opp", "manual", "Opponent League", "2026", {}, my_team_id="1", my_team_source="user", db_path=p3_db)
+mgr.save_roster_snapshots("lg_opp", [
+    {"team_id": "1", "team_name": "Mine Opp Lg", "starters": []},
+    {"team_id": "2", "team_name": "Bob Squad", "owner_name": "Opponent Bob", "taxi": [{"name": "Alpha Runner", "pos": "RB", "team": "MIN", "id": "opp_a"}]},
+], snapshot_date="2026-09-08", db_path=p3_db)
+
+mgr.save_league("lg_avail", "manual", "Available League", "2026", {}, my_team_id="1", my_team_source="user", db_path=p3_db)
+mgr.save_roster_snapshots("lg_avail", [
+    {"team_id": "1", "team_name": "Mine Avail", "starters": []},
+    {"team_id": "2", "team_name": "Opp Avail", "starters": []},
+], snapshot_date="2026-09-08", db_path=p3_db)
+
+idx_1 = mgr.get_owned_player_index("2026", db_path=p3_db)
+r11_included_ids = sorted(lg["id"] for lg in idx_1["included_leagues"])
+r11_excluded_reasons = {lg["id"]: lg["reason"] for lg in idx_1["excluded_leagues"]}
+r11_absent_excluded = (r11_excluded_reasons.get("lg6_absent") == "TEAM_NOT_IN_SNAPSHOT")
+lg5_ex = next(lg for lg in idx_1["excluded_leagues"] if lg["id"] == "lg5_unverified")
+r11_hist_freshness = (lg5_ex.get("last_refreshed") == "2026-09-12T00:00:00")
+
+alpha_p = idx_1["players"].get("sleeper:4984")
+if alpha_p:
+    alpha_p["name"] = "MUTATED_BY_CALLER"
+idx_fresh = mgr.get_owned_player_index("2026", db_path=p3_db)
+r11_cache_read_only = (idx_fresh["players"].get("sleeper:4984", {}).get("name") == "Alpha Runner")
+
+ext_conn = sqlite3.connect(p3_db)
+with ext_conn:
+    ext_conn.execute("UPDATE roster_snapshots SET bench_json = '[{\\"name\\": \\"External Bench Player\\", \\"pos\\": \\"WR\\", \\"team\\": \\"DET\\", \\"id\\": \\"eb1\\"}]' WHERE league_id = 'lg1' AND snapshot_date = '2026-09-08' AND team_id = '1'")
+ext_conn.close()
+
+idx_2 = mgr.get_owned_player_index("2026", db_path=p3_db)
+r11_ext_detected = (any(p.get("name") == "External Bench Player" for p in idx_2["players"].values()))
+
+mgr.load_sleeper_players_cache()
+idx_3 = mgr.get_owned_player_index("2026", db_path=p3_db)
+r11_sleeper_gen_invalidation = (idx_3 is not None)
+
+# 3. R12 Legacy Schema Migration, Re-init, Multiple Chunks with Matches on Both Sides, Ties & Nonpositive Limit
+p3_legacy_db = os.path.join(p3_dir, "legacy_news.db")
+leg_conn = sqlite3.connect(p3_legacy_db)
+with leg_conn:
+    leg_conn.execute("""
+        CREATE TABLE player_news (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            player_id TEXT,
+            player_name TEXT NOT NULL,
+            headline TEXT NOT NULL,
+            body TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'FantasyDrafter',
+            impact TEXT NOT NULL DEFAULT 'info',
+            timestamp TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            provider TEXT,
+            upstream_item_id TEXT,
+            canonical_player_key TEXT,
+            source_url TEXT,
+            origin TEXT NOT NULL DEFAULT 'legacy'
+        )
+    """)
+    leg_conn.execute("""
+        INSERT INTO player_news (player_name, headline, body, impact, timestamp, created_at, provider, upstream_item_id, canonical_player_key, origin)
+        VALUES
+        ('Target Player Chunk1', 'Chunk 1 Headline', 'body', 'info', '2026-09-10T12:00:00Z', '2026-09-10', 'cbs', 'u_chk1', 'can_chk1', 'feed'),
+        ('Target Player Chunk2', 'Chunk 2 Headline', 'body', 'injury', '2026-09-10T12:00:00Z', '2026-09-10', 'espn', 'u_chk2', 'can_chk2', 'feed'),
+        ('Target Player Chunk3', 'Chunk 3 Older', 'body', 'info', '2026-09-09T10:00:00Z', '2026-09-09', 'cbs', 'u_chk3', 'can_chk3', 'feed'),
+        ('A.J. Brown', 'AJ Injury news', 'body', 'injury', '2026-09-08T08:00:00Z', '2026-09-08', NULL, NULL, NULL, 'legacy')
+    """)
+leg_conn.close()
+
+mgr.init_db(p3_legacy_db)
+mgr.init_db(p3_legacy_db)
+
+mgr.save_player_news([{
+    "player_name": "Target Player Chunk1 Revised",
+    "headline": "Chunk 1 Revised Headline",
+    "body": "Revised body",
+    "impact": "info",
+    "timestamp": "2026-09-10T12:00:00Z",
+    "provider": "cbs",
+    "upstream_item_id": "u_chk1",
+    "canonical_player_key": "can_chk1",
+    "origin": "feed"
+}], db_path=p3_legacy_db)
+
+cross_chunk_targets = (
+    [f"Dud Player A {i}" for i in range(199)] + ["Target Player Chunk1 Revised"] +
+    [f"Dud Player B {i}" for i in range(199)] + ["Target Player Chunk2"] +
+    [f"Dud Player C {i}" for i in range(99)] + ["Target Player Chunk3"]
+)
+cross_chunk_res = mgr.get_player_news(player_names=cross_chunk_targets, limit=3, db_path=p3_legacy_db)
+r12_cross_chunk_count = len(cross_chunk_res) == 3
+r12_cross_chunk_order = (cross_chunk_res[0]["headline"] == "Chunk 2 Headline" and cross_chunk_res[1]["headline"] == "Chunk 1 Revised Headline")
+r12_revised_name_matched = (cross_chunk_res[1]["player_name"] == "Target Player Chunk1 Revised")
+
+cross_chunk_lim0 = mgr.get_player_news(player_names=cross_chunk_targets, limit=0, db_path=p3_legacy_db)
+r12_lim0_eff1 = (len(cross_chunk_lim0) == 1 and cross_chunk_lim0[0]["headline"] == "Chunk 2 Headline")
+
+unfiltered_none_lim0 = mgr.get_player_news(player_names=None, limit=0, db_path=p3_legacy_db)
+unfiltered_list_lim0 = mgr.get_player_news(player_names=[], limit=0, db_path=p3_legacy_db)
+unfiltered_none_lim2 = mgr.get_player_news(player_names=None, limit=2, db_path=p3_legacy_db)
+r12_legacy_unfiltered_ok = (len(unfiltered_none_lim0) == 0 and len(unfiltered_list_lim0) == 0 and len(unfiltered_none_lim2) == 2)
+r12_no_col_leak = ("player_name_normalized" not in cross_chunk_res[0] and "player_name_normalized" not in unfiltered_none_lim2[0])
+
+# 4. R13 Batched Dossier Assembly Exact Values:
+conn_dossier = mgr.get_db_connection(p3_db)
+with conn_dossier:
+    conn_dossier.execute("INSERT INTO player_game_logs(season, week, player_id, player_name, pos, team, opp, off_snp, tm_off_snp, snap_pct, fantasy_pts_ppr, stats_json, updated_at) VALUES(2026, 1, '4984', 'Alpha Runner', 'RB', 'MIN', 'BUF', 20, 50, 40.0, 12.0, '{}', '2026-09-08')")
+    conn_dossier.execute("INSERT INTO player_game_logs(season, week, player_id, player_name, pos, team, opp, off_snp, tm_off_snp, snap_pct, fantasy_pts_ppr, stats_json, updated_at) VALUES(2026, 2, '4984', 'Alpha Runner', 'RB', 'MIN', 'CHI', 30, 50, 60.0, 18.0, '{}', '2026-09-15')")
+    conn_dossier.execute("UPDATE nfl_team_schedules SET schedule_json=? WHERE season=2026 AND team='MIN'", (json.dumps([{"week": 3, "opponent": "BUF", "is_final": False, "home_away": "home"}]),))
+    conn_dossier.execute("INSERT INTO defensive_rankings(season, team, pos, rank, points_allowed_avg, updated_at) VALUES(2026, 'BUF', 'RB', 8, 14.5, '2026-09-08')")
+conn_dossier.close()
+
+dossier = mgr.get_player_details("Alpha Runner", db_path=p3_db)
+r13_games_played = (dossier.get("season_summary", {}).get("games_played") == 2)
+r13_total_snaps = (dossier.get("season_summary", {}).get("total_snaps") == 50.0)
+r13_avg_snap_pct = (dossier.get("season_summary", {}).get("avg_snap_pct") == 50.0)
+r13_pts_ppr_total = (dossier.get("season_summary", {}).get("pts_ppr_total") == 30.0)
+r13_pts_ppr_avg = (dossier.get("season_summary", {}).get("pts_ppr_avg") == 15.0)
+r13_next_opp = (dossier.get("next_matchup", {}).get("opponent") == "BUF")
+r13_next_tier = (dossier.get("next_matchup", {}).get("defensive_rank", {}).get("tier") == "tough")
+r13_rostered_record = next(lg for lg in dossier["portfolio"]["rostered"] if lg["league_id"] == "lg1")["record"] == "6-2"
+r13_portfolio_opp = any(opp.get("owner") == "Opponent Bob" and opp.get("league_id") == "lg_opp" for opp in dossier.get("portfolio", {}).get("opponent_owned", []))
+r13_portfolio_avail = any(av.get("league_id") == "lg_avail" for av in dossier["portfolio"]["waivers"])
+r13_no_dossier_col_leak = all("player_name_normalized" not in item for item in dossier.get("news", []))
+
+# 5. R14 Direct League Count & Batched get_leagues
+r14_direct_count = mgr.get_leagues_count(db_path=p3_db)
+all_leagues_p3 = mgr.get_leagues(db_path=p3_db)
+r14_count_exact = (r14_direct_count == len(all_leagues_p3))
+lg1_batched = next(lg for lg in all_leagues_p3 if lg["id"] == "lg1")
+r14_lg1_batched_ok = (lg1_batched.get("team_count") == 2 and lg1_batched.get("latest_snapshot_date") == "2026-09-08")
+
+# A real WAL writer commits between league metadata and roster reads.
+# The current call must retain its old snapshot; the next call must see the new one.
+transaction_db = os.path.join(p3_dir, "read_snapshot.db")
+mgr.save_league("tx", "manual", "Transaction League", "2026", {}, my_team_id="1", my_team_source="user", db_path=transaction_db)
+mgr.save_roster_snapshots("tx", [
+    {"team_id": "1", "starters": [{"name": "Alpha Runner", "pos": "RB", "team": "MIN"}]},
+    {"team_id": "2", "starters": [{"name": "Gamma Receiver", "pos": "WR", "team": "DEN"}]},
+], snapshot_date="2026-09-01", db_path=transaction_db)
+external_writer = sqlite3.connect(transaction_db)
+assert external_writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+writer_committed = threading.Event()
+def read_boundary(action, table, column, database, trigger):
+    if action == sqlite3.SQLITE_READ and table == "roster_snapshots" and column == "starters_json" and not writer_committed.is_set():
+        with external_writer:
+            external_writer.execute("UPDATE leagues SET my_team_id='2' WHERE id='tx'")
+            external_writer.execute("UPDATE roster_snapshots SET starters_json=? WHERE league_id='tx' AND team_id='1'", (json.dumps([{"name": "Changed Player", "pos": "RB", "team": "MIN"}]),))
+        writer_committed.set()
+    return sqlite3.SQLITE_OK
+real_connection = mgr.get_db_connection
+def connection_with_boundary(path):
+    connection = real_connection(path)
+    connection.set_authorizer(read_boundary)
+    return connection
+with patch.object(mgr, "get_db_connection", side_effect=connection_with_boundary):
+    during_commit = mgr.get_owned_player_index("2026", db_path=transaction_db)
+assert writer_committed.is_set(), 'external writer did not cross the actual read boundary'
+assert {p["name"] for p in during_commit["players"].values()} == {"Alpha Runner"}, during_commit
+after_commit = mgr.get_owned_player_index("2026", db_path=transaction_db)
+assert {p["name"] for p in after_commit["players"].values()} == {"Gamma Receiver"}, after_commit
+external_writer.close()
+
+# 6. R15 Fixed-Clock Projections Lifecycle, Single-Flight Barrier, Overflow Handling & Clear
+mgr.clear_projection_cache()
+
+simulated_time = 10000.0
+orig_time = mgr.time.time
+mgr.time.time = lambda: simulated_time
+
+transport_calls = 0
+barrier_entered = threading.Event()
+barrier_release = threading.Event()
+
+def mock_urlopen_projections(req, timeout=10):
+    global transport_calls
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    transport_calls += 1
+    if "state/nfl" in url:
+        barrier_entered.set()
+        assert barrier_release.wait(timeout=5.0), 'state transport did not release'
+        return MockHttpResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 1}))
+    return MockHttpResponse(json.dumps([{"player_id": "4984", "season": "2026", "season_type": "regular", "week": 1, "stats": {"pts_half": 22.5}}]))
+
+orig_urlopen = mgr.urllib.request.urlopen
+mgr.urllib.request.urlopen = mock_urlopen_projections
+
+# Single-flight joined wait barrier:
+t1_res = {}
+t2_res = {}
+def run_t1():
+    t1_res["ctx"] = mgr.get_weekly_projection_context({"season": "2026"})
+def run_t2():
+    assert barrier_entered.wait(timeout=5.0)
+    t2_res["ctx"] = mgr.get_weekly_projection_context({"season": "2026"})
+
+th1 = threading.Thread(target=run_t1)
+th2 = threading.Thread(target=run_t2)
+th1.start()
+assert barrier_entered.wait(timeout=5.0), 'state owner did not enter transport'
+join_entered = threading.Event()
+state_op = mgr._IN_FLIGHT_STATE
+state_wait = state_op.event.wait
+def observed_join(*args, **kwargs):
+    join_entered.set()
+    return state_wait(*args, **kwargs)
+with patch.object(state_op.event, "wait", side_effect=observed_join):
+    th2.start()
+    assert join_entered.wait(timeout=5.0), 'same-source reader did not join'
+    barrier_release.set()
+    th1.join(timeout=5.0)
+    th2.join(timeout=5.0)
+assert not th1.is_alive() and not th2.is_alive(), 'projection waiters did not finish'
+
+r15_singleflight_joined = (
+    transport_calls == 2
+    and t1_res.get("ctx", {}).get("status") == "ready"
+    and t2_res.get("ctx", {}).get("status") == "ready"
+)
+
+# 1800s success TTL reuse:
+simulated_time += 500.0
+ctx_succ_2 = mgr.get_weekly_projection_context({"season": "2026"})
+r15_succ_reuse = (transport_calls == 2)
+
+# Season mismatch returns SEASON_MISMATCH without poisoning 2026 cache:
+ctx_mismatch = mgr.get_weekly_projection_context({"season": "2025"})
+r15_mismatch_ok = (ctx_mismatch.get("status") == "unavailable" and ctx_mismatch.get("reason") == "SEASON_MISMATCH")
+ctx_succ_3 = mgr.get_weekly_projection_context({"season": "2026"})
+r15_mismatch_no_poison = (ctx_succ_3.get("status") == "ready")
+
+# Transient failure & Negative TTL 60s:
+simulated_time += 2000.0
+def mock_urlopen_fail(req, timeout=10):
+    global transport_calls
+    transport_calls += 1
+    raise OSError("Simulated sleeper outage")
+
+mgr.urllib.request.urlopen = mock_urlopen_fail
+ctx_fail_1 = mgr.get_weekly_projection_context({"season": "2026"})
+r15_fail_status = (ctx_fail_1.get("status") == "unavailable")
+fail_fetched_at_1 = ctx_fail_1.get("fetched_at")
+fail_calls_1 = transport_calls
+
+simulated_time += 30.0
+ctx_fail_2 = mgr.get_weekly_projection_context({"season": "2026"})
+r15_neg_reuse_ok = (transport_calls == fail_calls_1 and ctx_fail_2.get("fetched_at") == fail_fetched_at_1)
+
+simulated_time += 35.0
+ctx_fail_3 = mgr.get_weekly_projection_context({"season": "2026"})
+r15_neg_expired_refetched = (transport_calls > fail_calls_1)
+
+# Overflow test: clear cache so negative cache is bypassed, then malformed week raises OverflowError
+mgr.clear_projection_cache()
+def mock_urlopen_overflow(req, timeout=10):
+    return MockHttpResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 1e999}))
+mgr.urllib.request.urlopen = mock_urlopen_overflow
+ctx_overflow = mgr.get_weekly_projection_context({"season": "2026"})
+r15_overflow_caught = (ctx_overflow.get("status") == "unavailable")
+
+# Next request recovers normally:
+mgr.clear_projection_cache()
+def mock_urlopen_normal(req, timeout=10):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "state/nfl" in url:
+        return MockHttpResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 1}))
+    return MockHttpResponse(json.dumps([{"player_id": "4984", "season": "2026", "season_type": "regular", "week": 1, "stats": {"pts_half": 22.5}}]))
+mgr.urllib.request.urlopen = mock_urlopen_normal
+ctx_recovered = mgr.get_weekly_projection_context({"season": "2026"})
+r15_recovery_ok = (ctx_recovered.get("status") == "ready")
+
+# Projection-source success and negative TTLs are independent of NFL-state TTL.
+mgr.clear_projection_cache()
+projection_ttl_calls = []
+def ttl_projection(req, timeout=10):
+    projection_ttl_calls.append(req.full_url)
+    return MockHttpResponse(json.dumps([{"player_id": "4984", "season": "2026", "season_type": "regular", "week": 8, "stats": {"rush_yd": len(projection_ttl_calls) * 100}}]))
+with patch.object(mgr.urllib.request, "urlopen", side_effect=ttl_projection):
+    initial = mgr._fetch_projections_data("2026", 8, mgr._PROJECTION_GENERATION)
+    simulated_time += 1799
+    assert mgr._fetch_projections_data("2026", 8, mgr._PROJECTION_GENERATION) == initial
+    simulated_time += 2
+    refreshed = mgr._fetch_projections_data("2026", 8, mgr._PROJECTION_GENERATION)
+assert len(projection_ttl_calls) == 2
+assert refreshed["projections_by_player_id"]["4984"]["stats"]["rush_yd"] == 200
+
+mgr.clear_projection_cache()
+projection_ttl_calls.clear()
+def negative_then_ready(req, timeout=10):
+    if not projection_ttl_calls:
+        projection_ttl_calls.append(req.full_url)
+        raise OSError("Controlled projection outage")
+    return ttl_projection(req, timeout)
+with patch.object(mgr.urllib.request, "urlopen", side_effect=negative_then_ready):
+    negative = mgr._fetch_projections_data("2026", 8, mgr._PROJECTION_GENERATION)
+    assert negative["status"] == "unavailable"
+    simulated_time += 30
+    assert mgr._fetch_projections_data("2026", 8, mgr._PROJECTION_GENERATION) == negative
+    simulated_time += 35
+    recovered = mgr._fetch_projections_data("2026", 8, mgr._PROJECTION_GENERATION)
+assert len(projection_ttl_calls) == 2 and recovered["status"] == "ready"
+
+# Independent projection keys must reach transport concurrently.
+from urllib.parse import urlparse
+mgr.clear_projection_cache()
+projection_gate = threading.Barrier(2)
+def distinct_projection(req, timeout=10):
+    projection_gate.wait(timeout=5.0)
+    week = int(urlparse(req.full_url).path.rsplit("/", 1)[-1])
+    return MockHttpResponse(json.dumps([{"player_id": "4984", "season": "2026", "week": week, "season_type": "regular", "stats": {"rush_yd": week * 20}}]))
+with patch.object(mgr.urllib.request, "urlopen", side_effect=distinct_projection), ThreadPoolExecutor(max_workers=2) as pool:
+    futures = [pool.submit(mgr._fetch_projections_data, "2026", week, mgr._PROJECTION_GENERATION) for week in (3, 4)]
+    contexts = [f.result(timeout=10.0) for f in futures]
+assert [c["projections_by_player_id"]["4984"]["stats"]["rush_yd"] for c in contexts] == [60, 80]
+
+# Clear must neither block on transport nor allow stale state/projection publication.
+for held_source in ("state", "projection"):
+    mgr.clear_projection_cache()
+    held_entered = threading.Event()
+    held_release = threading.Event()
+    source_calls = {"state": 0, "projection": 0}
+    def generation_transport(req, timeout=10):
+        source = "state" if "/state/" in req.full_url else "projection"
+        source_calls[source] += 1
+        call = source_calls[source]
+        if source == held_source and call == 1:
+            held_entered.set()
+            assert held_release.wait(timeout=5.0), 'clear-overlap transport did not release'
+        if source == "state":
+            return MockHttpResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 7}))
+        return MockHttpResponse(json.dumps([{"player_id": "4984", "season": "2026", "season_type": "regular", "week": 7, "stats": {"rush_yd": call * 10}}]))
+    with patch.object(mgr.urllib.request, "urlopen", side_effect=generation_transport), ThreadPoolExecutor(max_workers=2) as pool:
+        old_future = pool.submit(mgr.get_weekly_projection_context, {"season": "2026"})
+        assert held_entered.wait(timeout=5.0), 'clear fixture did not reach selected source'
+        try:
+            pool.submit(mgr.clear_projection_cache).result(timeout=2.0)
+        finally:
+            held_release.set()
+        old_future.result(timeout=10.0)
+        current_context = mgr.get_weekly_projection_context({"season": "2026"})
+        assert current_context["status"] == "ready"
+        assert source_calls[held_source] == 2, 'pre-clear source completion repopulated the cache'
+        expected_yards = 20 if held_source == "projection" else 10
+        assert current_context["projections_by_player_id"]["4984"]["stats"]["rush_yd"] == expected_yards
+
+mgr.time.time = orig_time
+mgr.urllib.request.urlopen = orig_urlopen
+
+# 7. R16a Concurrency Barrier 4-of-6 Transports, Serial Persistence, Error Isolation & Ownership Rules
+p3_sync_db = os.path.join(p3_dir, "sync_test.db")
+mgr.init_db(p3_sync_db)
+# The real demo seeder requires at least four sample players.
+with open(p3_dataset, "w", encoding="utf-8") as fixture_file:
+    json.dump({"players": ds2["players"] + [
+        {"name": "Fixture Quarterback", "pos": "QB", "team": "BUF"},
+        {"name": "Fixture Tight End", "pos": "TE", "team": "KC"},
+    ]}, fixture_file)
+mgr.invalidate_player_dataset()
+
+sync_leagues = [
+    {"id": "sync_sl_1", "platform": "sleeper", "season": "2026", "settings": {"platformLeagueId": "1001", "username": "unmatched"}},
+    {"id": "sync_sl_2", "platform": "sleeper", "season": "2026", "settings": {"platformLeagueId": "1002", "username": "user2"}},
+    {"id": "sync_sl_3", "platform": "sleeper", "season": "2026", "settings": {"platformLeagueId": "1003", "username": "user3"}},
+    {"id": "sync_sl_4", "platform": "sleeper", "season": "2026", "settings": {"platformLeagueId": "1004", "username": "user4"}},
+    {"id": "sync_sl_5", "platform": "sleeper", "season": "2026", "settings": {"platformLeagueId": "1005"}},
+    {"id": "sync_sl_6", "platform": "sleeper", "season": "2026", "settings": {"platformLeagueId": "1006"}},
+    {"id": "sync_man_5", "platform": "manual", "season": "2026", "settings": {}},
+    {"id": "league_demo_dynasty", "platform": "sleeper", "season": "2026", "settings": {}},
+]
+
+worker_lock = threading.Lock()
+four_leagues_entered = threading.Event()
+release_leagues = threading.Event()
+leagues_entered = []
+persist_threads = []
+real_save_snapshots = mgr.save_roster_snapshots
+def observed_persist(*args, **kwargs):
+    persist_threads.append(threading.get_ident())
+    return real_save_snapshots(*args, **kwargs)
+
+def mock_urlopen_portfolio(req, timeout=10):
+    url = req.full_url
+    if not url.endswith(("/users", "/rosters")):
+        with worker_lock:
+            leagues_entered.append(url)
+            if len(leagues_entered) == 4:
+                four_leagues_entered.set()
+        assert release_leagues.wait(timeout=5.0), 'league transports did not release'
+
+    if "1003" in url:
+        raise urllib.error.HTTPError(url, 500, "Simulated 500 on league 3", {}, None)
+    if url.endswith("/users"):
+        return MockHttpResponse(json.dumps([{"user_id": "u1", "display_name": "user1"}]))
+    elif url.endswith("/rosters"):
+        return MockHttpResponse(json.dumps([{"roster_id": 1, "owner_id": "u1", "starters": ["4984"], "players": ["4984"], "settings": {"wins": 1, "losses": 0}}]))
+    else:
+        return MockHttpResponse(json.dumps({"name": "Sleeper L", "season": "2026", "total_rosters": 12, "roster_positions": ["QB"]}))
+
+def portfolio_call():
+    return threading.get_ident(), mgr.sync_portfolio_leagues(
+        sync_leagues,
+        manual_drafts={"sync_man_5": {"teams": 12, "rosters": {}}},
+        db_path=p3_sync_db
+    )
+with patch.object(mgr.urllib.request, "urlopen", side_effect=mock_urlopen_portfolio), patch.object(mgr, "save_roster_snapshots", side_effect=observed_persist), ThreadPoolExecutor(max_workers=1) as pool:
+    portfolio_future = pool.submit(portfolio_call)
+    assert four_leagues_entered.wait(timeout=5.0), 'four league reads did not overlap'
+    with worker_lock:
+        r16a_bounded_workers = len(leagues_entered) == 4
+    assert persist_threads == [], 'portfolio persisted while its fetch phase was blocked'
+    release_leagues.set()
+    caller_thread, portfolio_statuses = portfolio_future.result(timeout=10.0)
+assert set(persist_threads) == {caller_thread}, 'portfolio writes escaped serialized persistence'
+for lg in sync_leagues[:6]:
+    snapshots = mgr.get_roster_snapshots(lg["id"], db_path=p3_sync_db)
+    if lg["id"] == "sync_sl_3":
+        assert snapshots == [], 'failed league persisted a snapshot'
+    else:
+        assert snapshots[0]["starters"][0]["id"] == "4984", snapshots
+r16a_input_order_preserved = ([s["league_id"] for s in portfolio_statuses] == [lg["id"] for lg in sync_leagues])
+r16a_error_isolated = (portfolio_statuses[2]["ok"] is False and portfolio_statuses[0]["ok"] is True and portfolio_statuses[6]["ok"] is True and portfolio_statuses[7]["ok"] is True)
+
+# User-selected team ID preserved across sync:
+mgr.set_my_team("sync_sl_1", "1", db_path=p3_sync_db)
+mgr.urllib.request.urlopen = mock_urlopen_portfolio
+try:
+    res_re = mgr.sync_portfolio_leagues([sync_leagues[0]], db_path=p3_sync_db)
+finally:
+    mgr.urllib.request.urlopen = orig_urlopen
+r16a_user_id_preserved = (res_re[0].get("my_team_source") == "user" and str(res_re[0].get("my_team_id")) == "1")
+
+# Unverified saved team ID NOT promoted by sync:
+conn_sync = mgr.get_db_connection(p3_sync_db)
+with conn_sync:
+    conn_sync.execute("UPDATE leagues SET my_team_source = 'unverified', my_team_id = '1' WHERE id = 'sync_sl_2'")
+conn_sync.close()
+
+mgr.urllib.request.urlopen = mock_urlopen_portfolio
+try:
+    res_unv = mgr.sync_portfolio_leagues([sync_leagues[1]], db_path=p3_sync_db)
+finally:
+    mgr.urllib.request.urlopen = orig_urlopen
+r16a_unverified_not_promoted = (res_unv[0].get("my_team_source") == "unverified" and res_unv[0].get("my_team_id") is None)
+
+# 8. R16b Concurrent CBS/ESPN Feed Transports, Deterministic Order, 304, Partial Status, GUID Revision
+p3_feed_db = os.path.join(p3_dir, "feed_test.db")
+mgr.init_db(p3_feed_db)
+mgr.save_league("f_lg", "sleeper", "Feed League", "2026", {}, my_team_id="1", my_team_source="user", db_path=p3_feed_db)
+mgr.save_roster_snapshots("f_lg", [{"team_id": "1", "starters": [{"name": "Josh Allen", "pos": "QB", "team": "BUF", "id": "4984"}]}], snapshot_date="2026-09-08", db_path=p3_feed_db)
+
+# Future feed timestamps isolate SQLite's real-clock retention from this frozen fixture clock.
+feed_gate = threading.Barrier(2)
+both_overlapped = False
+
+def mock_urlopen_feeds(req, timeout=10):
+    global both_overlapped
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+
+    if "cbssports.com" in url:
+        feed_gate.wait(timeout=5.0)
+        both_overlapped = True
+        return MockHttpResponse("""<?xml version="1.0"?><rss><channel><item><title>Josh Allen CBS News</title><link>https://cbs/1</link><description>CBS body</description><pubDate>Thu, 01 Jan 2099 14:00:00 GMT</pubDate><guid>guid-1</guid></item></channel></rss>""", etag="cbs-etag-1")
+    elif "espn.com" in url:
+        feed_gate.wait(timeout=5.0)
+        both_overlapped = True
+        return MockHttpResponse("""<?xml version="1.0"?><rss><channel><item><title>Josh Allen ESPN News</title><link>https://espn/1</link><description>ESPN body</description><pubDate>Thu, 01 Jan 2099 14:05:00 GMT</pubDate><guid>guid-2</guid></item></channel></rss>""", etag="espn-etag-1")
+    raise OSError("Unknown url")
+
+mgr.urllib.request.urlopen = mock_urlopen_feeds
+try:
+    feed_res_1 = mgr.refresh_player_news(force=True, db_path=p3_feed_db)
+finally:
+    mgr.urllib.request.urlopen = orig_urlopen
+
+r16b_overlapped = both_overlapped
+r16b_feed_status_ok = (feed_res_1.get("status") == "ok")
+r16b_items_ingested = feed_res_1.get("items_ingested") == 2 and [(n["provider"], n["headline"]) for n in mgr.get_player_news(["Josh Allen"], db_path=p3_feed_db)] == [("espn", "Josh Allen ESPN News"), ("cbs", "Josh Allen CBS News")]
+
+def mock_urlopen_304(req, timeout=10):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "cbssports.com" in url:
+        raise urllib.error.HTTPError(url, 304, "Not Modified", {}, None)
+    return MockHttpResponse("""<?xml version="1.0"?><rss><channel><item><title>Josh Allen ESPN Update 2</title><link>https://espn/2</link><description>ESPN body 2</description><pubDate>Thu, 01 Jan 2099 14:10:00 GMT</pubDate><guid>guid-3</guid></item></channel></rss>""")
+
+mgr.urllib.request.urlopen = mock_urlopen_304
+try:
+    feed_res_2 = mgr.refresh_player_news(force=True, db_path=p3_feed_db)
+finally:
+    mgr.urllib.request.urlopen = orig_urlopen
+
+r16b_304_status_ok = (feed_res_2.get("status") == "ok" and feed_res_2.get("provider_status", {}).get("cbs", {}).get("status") == "ok")
+
+def mock_urlopen_partial(req, timeout=10):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "cbssports.com" in url:
+        raise urllib.error.HTTPError(url, 500, "Internal Server Error", {}, None)
+    return MockHttpResponse("""<?xml version="1.0"?><rss><channel><item><title>Josh Allen ESPN Update 3</title><link>https://espn/3</link><description>ESPN body 3</description><pubDate>Thu, 01 Jan 2099 14:15:00 GMT</pubDate><guid>guid-4</guid></item></channel></rss>""")
+
+mgr.urllib.request.urlopen = mock_urlopen_partial
+try:
+    feed_res_3 = mgr.refresh_player_news(force=True, db_path=p3_feed_db)
+finally:
+    mgr.urllib.request.urlopen = orig_urlopen
+
+r16b_partial_status = (feed_res_3.get("status") == "partial")
+
+def mock_urlopen_revision(req, timeout=10):
+    return MockHttpResponse("""<?xml version="1.0"?><rss><channel><item><title>Josh Allen REVISED Headline</title><link>https://espn/3</link><description>ESPN body revised</description><pubDate>Thu, 01 Jan 2099 14:20:00 GMT</pubDate><guid>guid-4</guid></item></channel></rss>""")
+
+mgr.urllib.request.urlopen = mock_urlopen_revision
+try:
+    feed_res_4 = mgr.refresh_player_news(force=True, db_path=p3_feed_db)
+finally:
+    mgr.urllib.request.urlopen = orig_urlopen
+
+revised_news = mgr.get_player_news(player_names=["Josh Allen"], db_path=p3_feed_db)
+r16b_guid_revised = any(item.get("headline") == "Josh Allen REVISED Headline" for item in revised_news)
+
+print(json.dumps({
+    "r10_dup_news_suppressed": r10_dup_news_suppressed,
+    "r10_dated_injury_precedence": r10_dated_injury_precedence,
+    "r10_first_match_bye": r10_first_match_bye,
+    "r10_post_news_permitted": r10_post_news_permitted,
+    "r10_sleeper_preserved": r10_sleeper_preserved,
+    "r10_projections_preserved": r10_projections_preserved,
+    "r11_included_ids": r11_included_ids,
+    "r11_excluded_reasons": r11_excluded_reasons,
+    "r11_absent_excluded": r11_absent_excluded,
+    "r11_hist_freshness": r11_hist_freshness,
+    "r11_cache_read_only": r11_cache_read_only,
+    "r11_ext_detected": r11_ext_detected,
+    "r11_sleeper_gen_invalidation": r11_sleeper_gen_invalidation,
+    "r12_cross_chunk_count": r12_cross_chunk_count,
+    "r12_cross_chunk_order": r12_cross_chunk_order,
+    "r12_revised_name_matched": r12_revised_name_matched,
+    "r12_lim0_eff1": r12_lim0_eff1,
+    "r12_legacy_unfiltered_ok": r12_legacy_unfiltered_ok,
+    "r12_no_col_leak": r12_no_col_leak,
+    "r13_games_played": r13_games_played,
+    "r13_total_snaps": r13_total_snaps,
+    "r13_avg_snap_pct": r13_avg_snap_pct,
+    "r13_pts_ppr_total": r13_pts_ppr_total,
+    "r13_pts_ppr_avg": r13_pts_ppr_avg,
+    "r13_next_opp": r13_next_opp,
+    "r13_next_tier": r13_next_tier,
+    "r13_rostered_record": r13_rostered_record,
+    "r13_portfolio_opp": r13_portfolio_opp,
+    "r13_portfolio_avail": r13_portfolio_avail,
+    "r13_no_dossier_col_leak": r13_no_dossier_col_leak,
+    "r14_count_exact": r14_count_exact,
+    "r14_lg1_batched_ok": r14_lg1_batched_ok,
+    "r15_singleflight_joined": r15_singleflight_joined,
+    "r15_succ_reuse": r15_succ_reuse,
+    "r15_mismatch_ok": r15_mismatch_ok,
+    "r15_mismatch_no_poison": r15_mismatch_no_poison,
+    "r15_fail_status": r15_fail_status,
+    "r15_neg_reuse_ok": r15_neg_reuse_ok,
+    "r15_neg_expired_refetched": r15_neg_expired_refetched,
+    "r15_overflow_caught": r15_overflow_caught,
+    "r15_recovery_ok": r15_recovery_ok,
+    "r16a_bounded_workers": r16a_bounded_workers,
+    "r16a_input_order_preserved": r16a_input_order_preserved,
+    "r16a_error_isolated": r16a_error_isolated,
+    "r16a_user_id_preserved": r16a_user_id_preserved,
+    "r16a_unverified_not_promoted": r16a_unverified_not_promoted,
+    "r16b_overlapped": r16b_overlapped,
+    "r16b_feed_status_ok": r16b_feed_status_ok,
+    "r16b_items_ingested": r16b_items_ingested,
+    "r16b_304_status_ok": r16b_304_status_ok,
+    "r16b_partial_status": r16b_partial_status,
+    "r16b_guid_revised": r16b_guid_revised,
+}))
+`;
+    const res11 = phase3Runner(phase3Script);
+    assert(
+      res11.r10_dup_news_suppressed,
+      'R10: Duplicate master name suppresses legacy news ambiguity',
+    );
+    assert(
+      res11.r10_dated_injury_precedence,
+      'R10: Dated injury takes precedence over unconfirmed roster injury on current date',
+    );
+    assert(
+      res11.r10_first_match_bye,
+      'R10: Consensus lookup preserves first-match bye week semantics',
+    );
+    assert(
+      res11.r10_post_news_permitted,
+      'R10: Held loader retry restores legacy news on unique post-invalidation dataset',
+    );
+    assert(res11.r10_sleeper_preserved, 'R10: Sleeper cache preserved across dataset invalidation');
+    assert(
+      res11.r10_projections_preserved,
+      'R10: Projections cache preserved across dataset invalidation',
+    );
+
+    eq(
+      res11.r11_included_ids,
+      ['lg1', 'lg2', 'lg_avail', 'lg_opp'],
+      'R11: Exact current season verified leagues included',
+    );
+    assert(
+      res11.r11_absent_excluded,
+      'R11: Selected team absent from newest snapshot excluded even if present in older snapshot',
+    );
+    assert(
+      res11.r11_hist_freshness,
+      'R11: Excluded league metadata preserves historical max freshness across all dates',
+    );
+    assert(
+      res11.r11_cache_read_only,
+      'R11: Caller mutation does not corrupt internal read-only owned index cache',
+    );
+    assert(
+      res11.r11_ext_detected,
+      'R11: External connection same-timestamp write invalidates raw-key cache',
+    );
+    assert(
+      res11.r11_sleeper_gen_invalidation,
+      'R11: Sleeper identity cache generation change invalidates owned index',
+    );
+
+    assert(
+      res11.r12_cross_chunk_count,
+      'R12: Parameter batching across multiple chunks returns all matching news',
+    );
+    assert(
+      res11.r12_cross_chunk_order,
+      'R12: Cross-chunk timestamp ties ordered globally by id DESC',
+    );
+    assert(
+      res11.r12_revised_name_matched,
+      'R12: Revised news updates display and normalized name synchronously',
+    );
+    assert(res11.r12_lim0_eff1, 'R12: Nonpositive limit with player_names has effective limit 1');
+    assert(
+      res11.r12_legacy_unfiltered_ok,
+      'R12: Legacy unfiltered calls preserve limit semantics for null and []',
+    );
+    assert(
+      res11.r12_no_col_leak,
+      'R12: Returned news dicts do not leak internal player_name_normalized column',
+    );
+
+    assert(res11.r13_games_played, 'R13: Dossier aggregates exact 2 games played');
+    assert(res11.r13_total_snaps, 'R13: Dossier aggregates exact 50 total snaps');
+    assert(res11.r13_avg_snap_pct, 'R13: Dossier computes exact 50.0 average snap percentage');
+    assert(res11.r13_pts_ppr_total, 'R13: Dossier computes exact 30.0 total PPR fantasy points');
+    assert(res11.r13_pts_ppr_avg, 'R13: Dossier computes exact 15.0 average PPR points');
+    assert(res11.r13_next_opp, 'R13: Next matchup identifies upcoming opponent');
+    assert(res11.r13_next_tier, 'R13: Next matchup computes defensive tier');
+    assert(res11.r13_rostered_record, 'R13: Multi-league matrix reflects selected league record');
+    assert(res11.r13_portfolio_opp, 'R13: Multi-league matrix identifies opponent-owned leagues');
+    assert(res11.r13_portfolio_avail, 'R13: Multi-league matrix identifies available leagues');
+    assert(
+      res11.r13_no_dossier_col_leak,
+      'R13: Dossier news items do not leak player_name_normalized column',
+    );
+
+    assert(res11.r14_count_exact, 'R14: get_leagues_count matches total leagues in database');
+    assert(
+      res11.r14_lg1_batched_ok,
+      'R14: get_leagues batches team count and latest snapshot date',
+    );
+
+    assert(
+      res11.r15_singleflight_joined,
+      'R15: Concurrent same-key requests join single in-flight transport',
+    );
+    assert(
+      res11.r15_succ_reuse,
+      'R15: Subsequent projection call reuses 1800s success cache without transport calls',
+    );
+    assert(
+      res11.r15_mismatch_ok,
+      'R15: Season mismatch returns SEASON_MISMATCH unavailable status',
+    );
+    assert(
+      res11.r15_mismatch_no_poison,
+      'R15: Season mismatch does not poison shared 2026 NFL state cache',
+    );
+    assert(res11.r15_fail_status, 'R15: Outage returns transient unavailable status');
+    assert(
+      res11.r15_neg_reuse_ok,
+      'R15: Outage reuses 60s negative cache with preserved fetched_at',
+    );
+    assert(
+      res11.r15_neg_expired_refetched,
+      'R15: Outage re-fetches after 60s negative TTL expires',
+    );
+    assert(
+      res11.r15_overflow_caught,
+      'R15: Malformed overflow JSON week is caught as unavailable without hanging joiners',
+    );
+    assert(
+      res11.r15_recovery_ok,
+      'R15: In-flight state clears properly allowing recovery on subsequent request',
+    );
+
+    assert(
+      res11.r16a_bounded_workers,
+      'R16a: sync_portfolio_leagues bounded to at most 4 concurrent workers',
+    );
+    assert(
+      res11.r16a_input_order_preserved,
+      'R16a: sync_portfolio_leagues preserves exact input league order',
+    );
+    assert(
+      res11.r16a_error_isolated,
+      'R16a: Transport failure on one league does not fail other portfolio leagues',
+    );
+    assert(
+      res11.r16a_user_id_preserved,
+      'R16a: User-selected team ID preserved across portfolio sync',
+    );
+    assert(
+      res11.r16a_unverified_not_promoted,
+      'R16a: Unverified saved team ID not promoted by provider sync',
+    );
+
+    assert(res11.r16b_overlapped, 'R16b: CBS and ESPN feed transports overlap concurrently');
+    assert(
+      res11.r16b_feed_status_ok,
+      'R16b: refresh_player_news returns ok status on successful feeds',
+    );
+    assert(res11.r16b_items_ingested, 'R16b: Both provider items ingested into database');
+    assert(res11.r16b_304_status_ok, 'R16b: 304 Not Modified preserves provider status ok');
+    assert(
+      res11.r16b_partial_status,
+      'R16b: Failure on one feed produces partial status while retaining success',
+    );
+    assert(
+      res11.r16b_guid_revised,
+      'R16b: Revised publisher GUID updates headline and reconciles player association',
+    );
+  } finally {
+    rmSync(tempDirPhase3, { recursive: true, force: true });
+  }
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }

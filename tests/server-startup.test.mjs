@@ -155,20 +155,25 @@ mock_get_leagues = MagicMock(return_value=[
     {"id": "lg_sleeper", "platform": "sleeper", "season": "2026", "name": "Sleeper League", "settings": {"remote_league_id": "12345"}},
     {"id": "lg_espn", "platform": "espn", "season": "2026", "name": "ESPN League", "settings": {"remote_league_id": "67890"}},
 ])
-mock_extract_sleeper = MagicMock(return_value="12345")
-mock_sync_sleeper = MagicMock(return_value={"ok": True, "teams_synced": 10})
-mock_extract_espn = MagicMock(return_value="67890")
-mock_sync_espn = MagicMock(side_effect=Exception("ESPN connection timeout"))
+def mock_portfolio_sync(leagues, manual_drafts=None, db_path=None):
+    statuses = []
+    for lg in leagues:
+        lid = lg.get("id")
+        if lid == "lg_sleeper":
+            statuses.append({"ok": True, "league_id": "lg_sleeper", "platform": "sleeper", "teams_synced": 10, "status": "synced"})
+        elif lid == "lg_espn":
+            statuses.append({"ok": False, "league_id": "lg_espn", "platform": "espn", "error": "ESPN connection timeout", "status": "failed"})
+        else:
+            statuses.append({"ok": True, "league_id": lid, "status": "synced"})
+    return statuses
+mock_sync_portfolio_fn = MagicMock(side_effect=mock_portfolio_sync)
 mock_refresh_news = MagicMock(return_value={"status": "ok", "provider_status": {"cbs": "ok"}})
 
 import server
 server.last_news_refresh_time = 0.0
-with patch.object(mgr, 'get_leagues', mock_get_leagues), \\
-     patch.object(mgr, 'extract_sleeper_league_id', mock_extract_sleeper), \\
-     patch.object(mgr, 'sync_sleeper_league', mock_sync_sleeper), \\
-     patch.object(mgr, 'extract_espn_league_id', mock_extract_espn), \\
-     patch.object(mgr, 'sync_espn_league', mock_sync_espn), \\
-     patch.object(mgr, 'get_current_season', MagicMock(return_value="2026")), \\
+with patch.object(mgr, 'get_leagues', mock_get_leagues), \
+     patch.object(mgr, 'sync_portfolio_leagues', mock_sync_portfolio_fn, create=True), \
+     patch.object(mgr, 'get_current_season', MagicMock(return_value="2026")), \
      patch.object(mgr, 'refresh_player_news', mock_refresh_news, create=True):
     status, _, data = request('/api/manager/news/refresh', 'do_POST', json.dumps({"sync_rosters": True}).encode())
     force_passed_sync = mock_refresh_news.call_args[1].get('force')
@@ -201,47 +206,16 @@ mock_get_leagues_future = MagicMock(return_value=[
     {"id": "lg_2027", "platform": "manual", "season": "2027", "name": "Current 2027 League"},
 ])
 mock_get_season = MagicMock(return_value="2027")
-with patch.object(mgr, 'get_leagues', mock_get_leagues_future), \\
-     patch.object(mgr, 'get_current_season', mock_get_season, create=True), \\
+mock_sync_future = MagicMock(side_effect=lambda leagues, **kw: [{"ok": True, "league_id": lg.get("id"), "status": "synced"} for lg in leagues])
+with patch.object(mgr, 'get_leagues', mock_get_leagues_future), \
+     patch.object(mgr, 'sync_portfolio_leagues', mock_sync_future, create=True), \
+     patch.object(mgr, 'get_current_season', mock_get_season, create=True), \
      patch.object(mgr, 'refresh_player_news', mock_refresh_news, create=True):
     status, _, data = request('/api/manager/news/refresh', 'do_POST', json.dumps({"sync_rosters": True, "force": True}).encode())
     results['refresh_future_season'] = {
         'status': status,
         'data': data,
         'synced_leagues': [s['league_id'] for s in data.get('league_statuses', [])]
-    }
-
-# 3c. ESPN sync regression: unverified saved team ID must not be forwarded/promoted
-from server import sync_single_league
-mock_sync_espn_reg = MagicMock(return_value={"ok": True})
-with patch.object(mgr, 'extract_espn_league_id', MagicMock(return_value="99999")), \\
-     patch.object(mgr, 'sync_espn_league', mock_sync_espn_reg):
-    lg_unverified = {
-        "id": "espn_unverified",
-        "platform": "espn",
-        "season": "2026",
-        "my_team_id": "1",
-        "my_team_source": "unverified",
-        "settings": {"remote_league_id": "99999"}
-    }
-    sync_single_league(lg_unverified, mgr)
-    unverified_passed = mock_sync_espn_reg.call_args[1].get('my_team_id')
-
-    mock_sync_espn_reg.reset_mock()
-    lg_verified = {
-        "id": "espn_verified",
-        "platform": "espn",
-        "season": "2026",
-        "my_team_id": "5",
-        "my_team_source": "user",
-        "settings": {"remote_league_id": "99999"}
-    }
-    sync_single_league(lg_verified, mgr)
-    verified_passed = mock_sync_espn_reg.call_args[1].get('my_team_id')
-
-    results['espn_team_source_guard'] = {
-        'unverified_passed': unverified_passed,
-        'verified_passed': verified_passed,
     }
 
 # 4. POST team selection valid & invalid
@@ -384,12 +358,12 @@ mock_refresh_logging = MagicMock(return_value={
     "unique_players": 8,
     "last_success": "2026-09-25T12:00:00Z",
 })
-mock_sync_espn_with_secret = MagicMock(side_effect=Exception("ESPN connection timeout at https://fantasy.espn.com/api?espn_s2=LEAGUE_SECRET_COOKIE_VAL_12345&swid={LEAGUE_SECRET_SWID_67890}"))
+mock_sync_portfolio_with_secret = MagicMock(return_value=[
+    {"ok": True, "league_id": "lg_sleeper", "platform": "sleeper", "teams_synced": 10, "status": "synced"},
+    {"ok": False, "league_id": "lg_espn", "platform": "espn", "error": "ESPN connection timeout at https://fantasy.espn.com/api?espn_s2=LEAGUE_SECRET_COOKIE_VAL_12345&swid={LEAGUE_SECRET_SWID_67890}", "status": "failed"},
+])
 with patch.object(mgr, 'get_leagues', mock_get_leagues), \
-     patch.object(mgr, 'extract_sleeper_league_id', mock_extract_sleeper), \
-     patch.object(mgr, 'sync_sleeper_league', mock_sync_sleeper), \
-     patch.object(mgr, 'extract_espn_league_id', mock_extract_espn), \
-     patch.object(mgr, 'sync_espn_league', mock_sync_espn_with_secret), \
+     patch.object(mgr, 'sync_portfolio_leagues', mock_sync_portfolio_with_secret, create=True), \
      patch.object(mgr, 'get_current_season', MagicMock(return_value="2026")), \
      patch.object(mgr, 'refresh_player_news', mock_refresh_logging, create=True):
     s_log, _, d_log, logs_captured = request(
@@ -498,18 +472,6 @@ if (newsRoutesResult.status === 0) {
     r.refresh_future_season.synced_leagues,
     ['lg_2027'],
     'Only leagues matching resolved active season are synced',
-  );
-
-  // ESPN unverified team_id protection regression test
-  eq(
-    r.espn_team_source_guard.unverified_passed,
-    null,
-    'Unverified saved ESPN team ID is not forwarded to sync_espn_league',
-  );
-  eq(
-    r.espn_team_source_guard.verified_passed,
-    '5',
-    'Explicit user-selected team ID is forwarded to sync_espn_league',
   );
 
   // POST team selection
@@ -782,6 +744,747 @@ try {
 } finally {
   rmSync(tempLogDir, { recursive: true, force: true });
   await new Promise((resolve) => testServer.close(resolve));
+}
+// --- Test 11: R09/R10/R14/R17 Refresh Concurrency, Invalidation, DB Count, and Cache Control ---
+const refreshAndCacheTestScript = `
+import functools
+import http.client
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import scripts.in_season_manager as mgr
+import server
+from server import SyncRelayHandler, ThreadedHTTPServer
+
+# Finding 4: Patch server.safe_print and server.log_event for fixture entire lifetime to prevent stdout pollution
+server.safe_print = lambda *a, **k: None
+server.log_event = lambda *a, **k: None
+
+# Finding 5: Temporary work directory and real temp DB initialized with mgr.init_db, scoped for entire test lifetime
+temp_work_dir = tempfile.mkdtemp(prefix="fd-server-fixture-")
+temp_db = os.path.join(temp_work_dir, "test-in-season.db")
+mgr.init_db(db_path=temp_db)
+
+orig_mgr_db = mgr.DB_PATH
+orig_players_json = getattr(mgr, "PLAYERS_JSON", None)
+orig_server_dir = server.DIRECTORY
+
+mgr.DB_PATH = temp_db
+server.DIRECTORY = temp_work_dir
+
+temp_data_dir = os.path.join(temp_work_dir, "data")
+os.makedirs(temp_data_dir, exist_ok=True)
+temp_css_dir = os.path.join(temp_work_dir, "css")
+os.makedirs(temp_css_dir, exist_ok=True)
+
+temp_players_json = os.path.join(temp_data_dir, "players-data.json")
+mgr.PLAYERS_JSON = temp_players_json
+
+# Static fixtures inside temporary directory
+t_base = int(time.time()) - 100
+html_path = os.path.join(temp_work_dir, "draft-board.html")
+js_path = os.path.join(temp_work_dir, "draft-logic.js")
+css_path = os.path.join(temp_css_dir, "test.css")
+gen_data_path = os.path.join(temp_data_dir, "players-data.js")
+
+with open(html_path, "w", encoding="utf-8") as f:
+    f.write("<!DOCTYPE html><html><body>Draft Board Fixture</body></html>")
+with open(js_path, "w", encoding="utf-8") as f:
+    f.write("// Draft Logic Fixture\\nconst DRAFT_VERSION = 1;\\n")
+with open(css_path, "w", encoding="utf-8") as f:
+    f.write("body { background: #111; }\\n")
+with open(gen_data_path, "w", encoding="utf-8") as f:
+    f.write('window.PLAYERS_DATA = { version: "v1_initial" };\\n')
+
+for p in [html_path, js_path, css_path, gen_data_path]:
+    os.utime(p, (t_base, t_base))
+
+# Initial dataset for R10 warming
+initial_dataset = {
+    "players": [
+        {"name": "Patrick Mahomes", "pos": "QB", "team": "KC", "bye": 10, "rank": 1, "injury": {"status": "Healthy"}},
+        {"name": "Josh Allen", "pos": "QB", "team": "BUF", "bye": 12, "rank": 2, "injury": {"status": "Healthy"}}
+    ],
+    "depthCharts": {
+        "KC": {"qb": ["Patrick Mahomes"]},
+        "BUF": {"qb": ["Josh Allen"]}
+    },
+    "injuriesUpdated": "2026-09-01"
+}
+with open(temp_players_json, "w", encoding="utf-8") as f:
+    json.dump(initial_dataset, f)
+
+# Warm real dataset in memory before any HTTP refresh
+warmed = mgr.load_players_data()
+assert len(warmed) == 2 and warmed[0]["name"] == "Patrick Mahomes"
+
+httpd = ThreadedHTTPServer(("127.0.0.1", 0), functools.partial(SyncRelayHandler, directory=temp_work_dir))
+port = httpd.server_address[1]
+server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+server_thread.start()
+
+results = {}
+
+try:
+    # -------------------------------------------------------------------------
+    # 1. R09 & R10: Barrier-controlled concurrent GET and POST share success
+    # -------------------------------------------------------------------------
+    child_enter_event = threading.Event()
+    child_release_event = threading.Event()
+    child_call_count = [0]
+
+    updated_dataset = {
+        "players": [
+            {"name": "Patrick Mahomes", "pos": "QB", "team": "KC", "bye": 10, "rank": 1, "injury": {"status": "Questionable"}},
+            {"name": "Josh Allen", "pos": "QB", "team": "BUF", "bye": 12, "rank": 2, "injury": {"status": "Healthy"}},
+            {"name": "Lamar Jackson", "pos": "QB", "team": "BAL", "bye": 13, "rank": 3, "injury": {"status": "Healthy"}}
+        ],
+        "depthCharts": {
+            "KC": {"qb": ["Patrick Mahomes"]},
+            "BUF": {"qb": ["Josh Allen"]},
+            "BAL": {"qb": ["Lamar Jackson"]}
+        },
+        "injuriesUpdated": "2026-09-10"
+    }
+
+    def controlled_updater(*args, **kwargs):
+        child_call_count[0] += 1
+        with open(temp_players_json, "w", encoding="utf-8") as f:
+            json.dump(updated_dataset, f)
+        child_enter_event.set()
+        child_release_event.wait(timeout=10)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    post_res, get_res = {}, {}
+
+    def do_post_refresh():
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("POST", "/api/data/refresh")
+        resp = conn.getresponse()
+        post_res["status"] = resp.status
+        post_res["body"] = json.loads(resp.read().decode())
+        conn.close()
+
+    def do_get_refresh():
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", "/api/data/refresh")
+        resp = conn.getresponse()
+        get_res["status"] = resp.status
+        get_res["body"] = json.loads(resp.read().decode())
+        conn.close()
+
+    with patch.object(server.subprocess, "run", side_effect=controlled_updater):
+        t_post = threading.Thread(target=do_post_refresh)
+        t_get = threading.Thread(target=do_get_refresh)
+
+        # Start POST request (becomes owner)
+        t_post.start()
+        assert child_enter_event.wait(timeout=5), "Owner did not enter child updater"
+
+        # Finding 3: Exact join-event observation via wrapping op.event.wait without elapsed sleep
+        op = server.current_data_refresh_op
+        assert op is not None, "current_data_refresh_op must be active while child runs"
+        join_entered_event = threading.Event()
+        orig_op_wait = op.event.wait
+
+        def instrumented_op_wait(*w_args, **w_kwargs):
+            join_entered_event.set()
+            return orig_op_wait(*w_args, **w_kwargs)
+
+        op.event.wait = instrumented_op_wait
+
+        # Start GET request (becomes joiner)
+        t_get.start()
+        assert join_entered_event.wait(timeout=5), "Joiner did not enter event.wait"
+
+        # Release child updater
+        child_release_event.set()
+
+        t_post.join(timeout=5)
+        t_get.join(timeout=5)
+
+    # Finding 5: Real R10 dataset invalidation assertion without restart
+    post_http_players = mgr.load_players_data()
+    mahomes_entry = next((p for p in post_http_players if p.get("name") == "Patrick Mahomes"), {})
+    depth_bal = getattr(mgr, "_DEPTH_CHARTS_CACHE", {}).get("BAL", {}).get("qb", []) if getattr(mgr, "_DEPTH_CHARTS_CACHE", None) else []
+
+    results["r09_success_join"] = {
+        "post_status": post_res.get("status"),
+        "post_ok": post_res.get("body", {}).get("ok"),
+        "get_status": get_res.get("status"),
+        "get_ok": get_res.get("body", {}).get("ok"),
+        "child_calls": child_call_count[0],
+        "dataset_reloaded_len": len(post_http_players),
+        "mahomes_injury": mahomes_entry.get("injury", {}).get("status"),
+        "depth_bal": depth_bal,
+    }
+
+    # -------------------------------------------------------------------------
+    # 2. R09 Barrier-controlled concurrent GET and POST share failure (500)
+    # -------------------------------------------------------------------------
+    fail_enter_event = threading.Event()
+    fail_release_event = threading.Event()
+    fail_child_calls = [0]
+
+    def failing_updater(*args, **kwargs):
+        fail_child_calls[0] += 1
+        fail_enter_event.set()
+        fail_release_event.wait(timeout=10)
+        return SimpleNamespace(returncode=1, stdout="", stderr="consensus source failed")
+
+    post_fail_res, get_fail_res = {}, {}
+
+    def do_post_fail():
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("POST", "/api/data/refresh")
+        resp = conn.getresponse()
+        post_fail_res["status"] = resp.status
+        post_fail_res["body"] = json.loads(resp.read().decode())
+        conn.close()
+
+    def do_get_fail():
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", "/api/data/refresh")
+        resp = conn.getresponse()
+        get_fail_res["status"] = resp.status
+        get_fail_res["body"] = json.loads(resp.read().decode())
+        conn.close()
+
+    with patch.object(server.subprocess, "run", side_effect=failing_updater):
+        t_post_fail = threading.Thread(target=do_post_fail)
+        t_get_fail = threading.Thread(target=do_get_fail)
+
+        t_post_fail.start()
+        assert fail_enter_event.wait(timeout=5), "Owner did not enter failing child"
+
+        fail_op = server.current_data_refresh_op
+        assert fail_op is not None
+        fail_join_entered = threading.Event()
+        orig_fail_wait = fail_op.event.wait
+
+        def instrumented_fail_wait(*w_args, **w_kwargs):
+            fail_join_entered.set()
+            return orig_fail_wait(*w_args, **w_kwargs)
+
+        fail_op.event.wait = instrumented_fail_wait
+
+        t_get_fail.start()
+        assert fail_join_entered.wait(timeout=5), "Joiner did not enter fail event.wait"
+
+        fail_release_event.set()
+        t_post_fail.join(timeout=5)
+        t_get_fail.join(timeout=5)
+
+    results["r09_failure_join"] = {
+        "post_status": post_fail_res.get("status"),
+        "post_ok": post_fail_res.get("body", {}).get("ok"),
+        "get_status": get_fail_res.get("status"),
+        "get_ok": get_fail_res.get("body", {}).get("ok"),
+        "child_calls": fail_child_calls[0],
+    }
+
+    # -------------------------------------------------------------------------
+    # 3. Child Exception Releases Waiters
+    # -------------------------------------------------------------------------
+    exc_enter_event = threading.Event()
+    exc_release_event = threading.Event()
+
+    def crashing_updater(*args, **kwargs):
+        exc_enter_event.set()
+        exc_release_event.wait(timeout=10)
+        raise RuntimeError("updater killed by os")
+
+    post_exc_res, get_exc_res = {}, {}
+
+    def do_post_exc():
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("POST", "/api/data/refresh")
+        resp = conn.getresponse()
+        post_exc_res["status"] = resp.status
+        post_exc_res["body"] = json.loads(resp.read().decode())
+        conn.close()
+
+    def do_get_exc():
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", "/api/data/refresh")
+        resp = conn.getresponse()
+        get_exc_res["status"] = resp.status
+        get_exc_res["body"] = json.loads(resp.read().decode())
+        conn.close()
+
+    with patch.object(server.subprocess, "run", side_effect=crashing_updater):
+        t_post_exc = threading.Thread(target=do_post_exc)
+        t_get_exc = threading.Thread(target=do_get_exc)
+
+        t_post_exc.start()
+        assert exc_enter_event.wait(timeout=5)
+
+        exc_op = server.current_data_refresh_op
+        assert exc_op is not None
+        exc_join_entered = threading.Event()
+        orig_exc_wait = exc_op.event.wait
+
+        def instrumented_exc_wait(*w_args, **w_kwargs):
+            exc_join_entered.set()
+            return orig_exc_wait(*w_args, **w_kwargs)
+
+        exc_op.event.wait = instrumented_exc_wait
+
+        t_get_exc.start()
+        assert exc_join_entered.wait(timeout=5)
+
+        exc_release_event.set()
+        t_post_exc.join(timeout=5)
+        t_get_exc.join(timeout=5)
+
+    results["r09_exception_join"] = {
+        "post_status": post_exc_res.get("status"),
+        "get_status": get_exc_res.get("status"),
+        "has_error": "updater killed by os" in str(post_exc_res.get("body", {}).get("message")),
+    }
+
+    # -------------------------------------------------------------------------
+    # 4. Invalidation Exception Causes Status 500 (Finding 1)
+    # -------------------------------------------------------------------------
+    inv_err_res = {}
+    with patch.object(server.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), \
+         patch.object(mgr, "invalidate_player_dataset", side_effect=RuntimeError("invalidation write error")):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("POST", "/api/data/refresh")
+        resp = conn.getresponse()
+        inv_err_res["status"] = resp.status
+        inv_err_res["body"] = json.loads(resp.read().decode())
+        conn.close()
+
+    results["r10_invalidation_exception"] = {
+        "status": inv_err_res.get("status"),
+        "ok": inv_err_res.get("body", {}).get("ok"),
+        "has_error": "invalidation write error" in str(inv_err_res.get("body", {}).get("message")),
+    }
+
+    # -------------------------------------------------------------------------
+    # 5. Later Recovery
+    # -------------------------------------------------------------------------
+    rec_res = {}
+    with patch.object(server.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", "/api/data/refresh")
+        resp = conn.getresponse()
+        rec_res["status"] = resp.status
+        rec_res["body"] = json.loads(resp.read().decode())
+        conn.close()
+
+    results["r09_recovery"] = {
+        "status": rec_res.get("status"),
+        "ok": rec_res.get("body", {}).get("ok"),
+    }
+
+    # -------------------------------------------------------------------------
+    # 6. Disconnected Client Does Not Poison Shared Work
+    # -------------------------------------------------------------------------
+    disc_enter_event = threading.Event()
+    disc_release_event = threading.Event()
+
+    def disc_updater(*args, **kwargs):
+        disc_enter_event.set()
+        disc_release_event.wait(timeout=10)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    joiner_res = {}
+
+    def do_joiner():
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", "/api/data/refresh")
+        resp = conn.getresponse()
+        joiner_res["status"] = resp.status
+        joiner_res["body"] = json.loads(resp.read().decode())
+        conn.close()
+
+    with patch.object(server.subprocess, "run", side_effect=disc_updater):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.connect(("127.0.0.1", port))
+        s.sendall(b"POST /api/data/refresh HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 0\\r\\n\\r\\n")
+
+        assert disc_enter_event.wait(timeout=5)
+
+        disc_op = server.current_data_refresh_op
+        assert disc_op is not None
+        disc_join_entered = threading.Event()
+        orig_disc_wait = disc_op.event.wait
+
+        def instrumented_disc_wait(*w_args, **w_kwargs):
+            disc_join_entered.set()
+            return orig_disc_wait(*w_args, **w_kwargs)
+
+        disc_op.event.wait = instrumented_disc_wait
+
+        t_joiner = threading.Thread(target=do_joiner)
+        t_joiner.start()
+        assert disc_join_entered.wait(timeout=5)
+
+        s.close()
+        disc_release_event.set()
+        t_joiner.join(timeout=5)
+
+    results["r09_disconnect_joiner"] = {
+        "status": joiner_res.get("status"),
+        "ok": joiner_res.get("body", {}).get("ok"),
+    }
+
+    # -------------------------------------------------------------------------
+    # 7. R14 Real Temporary DB 0/1/Many League Counts in Status (Finding 5)
+    # -------------------------------------------------------------------------
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("GET", "/api/manager/status")
+    resp = conn.getresponse()
+    status_0 = json.loads(resp.read().decode())
+    conn.close()
+
+    mgr.save_league("lg_1", "sleeper", "League One", "2026", db_path=temp_db)
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("GET", "/api/manager/status")
+    resp = conn.getresponse()
+    status_1 = json.loads(resp.read().decode())
+    conn.close()
+
+    mgr.save_league("lg_2", "espn", "League Two", "2026", db_path=temp_db)
+    mgr.save_league("lg_3", "manual", "League Three", "2026", db_path=temp_db)
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("GET", "/api/manager/status")
+    resp = conn.getresponse()
+    status_3 = json.loads(resp.read().decode())
+    conn.close()
+
+    results["r14_status_counts"] = {
+        "count_0": status_0.get("leagues_count"),
+        "count_1": status_1.get("leagues_count"),
+        "count_3": status_3.get("leagues_count"),
+    }
+
+    # -------------------------------------------------------------------------
+    # 8. R17 Single-Header Cache Policy & Static Revalidation (Finding 6)
+    # -------------------------------------------------------------------------
+    def request_static(path, extra_headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", path, headers=extra_headers or {})
+        resp = conn.getresponse()
+        raw_headers = resp.getheaders()
+        cc_headers = [v for k, v in raw_headers if k.lower() == "cache-control"]
+        lm = resp.getheader("last-modified")
+        st = resp.status
+        b = resp.read()
+        conn.close()
+        return st, cc_headers, lm, b
+
+    # HTML: 200 and conditional 304
+    html_st, html_cc, html_lm, html_b = request_static("/draft-board.html")
+    html_cond_st, html_cond_cc, _, html_cond_b = request_static("/draft-board.html", {"If-Modified-Since": html_lm})
+
+    # JS: 200 and conditional 304
+    js_st, js_cc, js_lm, js_b = request_static("/draft-logic.js")
+    js_cond_st, js_cond_cc, _, js_cond_b = request_static("/draft-logic.js", {"If-Modified-Since": js_lm})
+
+    # CSS: 200 and conditional 304
+    css_st, css_cc, css_lm, css_b = request_static("/css/test.css")
+    css_cond_st, css_cond_cc, _, css_cond_b = request_static("/css/test.css", {"If-Modified-Since": css_lm})
+
+    # Generated data fixed ?v=20260831: 200, conditional 304, and whole-second mtime modification to 200
+    data_st, data_cc, data_lm, data_b = request_static("/data/players-data.js?v=20260831")
+    data_cond_st, data_cond_cc, _, data_cond_b = request_static("/data/players-data.js?v=20260831", {"If-Modified-Since": data_lm})
+
+    # Modify generated data across whole-second mtime boundary without elapsed sleep
+    with open(gen_data_path, "w", encoding="utf-8") as f:
+        f.write('window.PLAYERS_DATA = { version: "v2_updated_content" };\\n')
+    t_mod = t_base + 10
+    os.utime(gen_data_path, (t_mod, t_mod))
+
+    data_mod_st, data_mod_cc, data_mod_lm, data_mod_b = request_static(
+        "/data/players-data.js?v=20260831", {"If-Modified-Since": data_lm}
+    )
+
+    # Favicon
+    fav_st, fav_cc, _, _ = request_static("/favicon.ico")
+
+    # API routes
+    api_st, api_cc, _, _ = request_static("/api/manager/status")
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    with patch.object(server.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+        conn.request("POST", "/api/data/refresh")
+        resp = conn.getresponse()
+        api_refresh_raw = resp.getheaders()
+        api_refresh_cc = [v for k, v in api_refresh_raw if k.lower() == "cache-control"]
+        resp.read()
+    conn.close()
+
+    results["r17_caching"] = {
+        "html_status": html_st,
+        "html_cc": html_cc,
+        "html_cond_status": html_cond_st,
+        "html_cond_body_len": len(html_cond_b),
+        "js_status": js_st,
+        "js_cc": js_cc,
+        "js_cond_status": js_cond_st,
+        "js_cond_body_len": len(js_cond_b),
+        "css_status": css_st,
+        "css_cc": css_cc,
+        "css_cond_status": css_cond_st,
+        "css_cond_body_len": len(css_cond_b),
+        "data_status": data_st,
+        "data_cc": data_cc,
+        "data_cond_status": data_cond_st,
+        "data_mod_status": data_mod_st,
+        "data_mod_cc": data_mod_cc,
+        "data_mod_content": data_mod_b.decode(errors="replace"),
+        "fav_status": fav_st,
+        "fav_cc": fav_cc,
+        "api_status_cc": api_cc,
+        "api_refresh_cc": api_refresh_cc,
+    }
+
+finally:
+    httpd.shutdown()
+    httpd.server_close()
+    mgr.DB_PATH = orig_mgr_db
+    if orig_players_json is not None:
+        mgr.PLAYERS_JSON = orig_players_json
+    server.DIRECTORY = orig_server_dir
+    shutil.rmtree(temp_work_dir, ignore_errors=True)
+
+print(json.dumps(results))
+`;
+
+const refreshAndCacheResult = spawnSync('python', ['-c', refreshAndCacheTestScript], {
+  encoding: 'utf-8',
+});
+eq(
+  refreshAndCacheResult.status,
+  0,
+  `Refresh concurrency & caching harness dispatches (${refreshAndCacheResult.stderr || 'no Python errors'})`,
+);
+
+if (refreshAndCacheResult.status === 0) {
+  const r11 = JSON.parse(refreshAndCacheResult.stdout);
+
+  // R09/R10 Success Joining & Real Invalidation
+  eq(r11.r09_success_join.post_status, 200, 'POST /api/data/refresh returns 200 on child success');
+  eq(r11.r09_success_join.post_ok, true, 'POST /api/data/refresh payload reports ok: true');
+  eq(
+    r11.r09_success_join.get_status,
+    200,
+    'Concurrent GET /api/data/refresh joins in-flight operation and returns 200',
+  );
+  eq(r11.r09_success_join.get_ok, true, 'Joined GET /api/data/refresh payload reports ok: true');
+  eq(
+    r11.r09_success_join.child_calls,
+    1,
+    'Single child updater execution runs for concurrent GET and POST',
+  );
+  eq(
+    r11.r09_success_join.dataset_reloaded_len,
+    3,
+    'Real player dataset reload post-refresh contains newly added player without restart',
+  );
+  eq(
+    r11.r09_success_join.mahomes_injury,
+    'Questionable',
+    'Real dataset invalidation reflects updated injury status without restart',
+  );
+  eq(
+    r11.r09_success_join.depth_bal,
+    ['Lamar Jackson'],
+    'Real dataset invalidation reflects updated depth chart without restart',
+  );
+
+  // R09 Failure Joining
+  eq(
+    r11.r09_failure_join.post_status,
+    500,
+    'POST /api/data/refresh returns 500 on child exit code 1',
+  );
+  eq(r11.r09_failure_join.post_ok, false, 'POST /api/data/refresh failure reports ok: false');
+  eq(
+    r11.r09_failure_join.get_status,
+    500,
+    'Concurrent GET /api/data/refresh receives shared 500 on child failure',
+  );
+  eq(r11.r09_failure_join.get_ok, false, 'Joined GET /api/data/refresh failure reports ok: false');
+  eq(
+    r11.r09_failure_join.child_calls,
+    1,
+    'Single child updater execution runs for failed concurrent requests',
+  );
+
+  // Child Exception Releases Waiters
+  eq(
+    r11.r09_exception_join.post_status,
+    500,
+    'Child exception releases owner request with status 500',
+  );
+  eq(
+    r11.r09_exception_join.get_status,
+    500,
+    'Child exception releases waiting joiner request with status 500',
+  );
+  eq(r11.r09_exception_join.has_error, true, 'Safe exception message propagated without hang');
+
+  // R10 Invalidation Exception
+  eq(
+    r11.r10_invalidation_exception.status,
+    500,
+    'Invalidation exception propagates to outer failure status 500',
+  );
+  eq(r11.r10_invalidation_exception.ok, false, 'Invalidation exception reports ok: false');
+  eq(
+    r11.r10_invalidation_exception.has_error,
+    true,
+    'Invalidation exception message returned to client',
+  );
+
+  // Recovery
+  eq(
+    r11.r09_recovery.status,
+    200,
+    'Subsequent refresh request after failure starts new operation and succeeds',
+  );
+  eq(r11.r09_recovery.ok, true, 'Recovered refresh payload reports ok: true');
+
+  // Disconnected Client Joiner
+  eq(
+    r11.r09_disconnect_joiner.status,
+    200,
+    'Disconnected owner socket does not poison shared operation for joiner',
+  );
+  eq(
+    r11.r09_disconnect_joiner.ok,
+    true,
+    'Joiner receives successful response despite owner disconnection',
+  );
+
+  // R14 Real Temporary DB Status Counts
+  eq(
+    r11.r14_status_counts.count_0,
+    0,
+    'GET /api/manager/status returns leagues_count: 0 for empty database',
+  );
+  eq(
+    r11.r14_status_counts.count_1,
+    1,
+    'GET /api/manager/status returns leagues_count: 1 after inserting 1 league',
+  );
+  eq(
+    r11.r14_status_counts.count_3,
+    3,
+    'GET /api/manager/status returns leagues_count: 3 after inserting 3 leagues',
+  );
+
+  // R17 Single-Header Cache Policy & Static Revalidation
+  eq(r11.r17_caching.html_status, 200, 'Static HTML GET returns 200');
+  eq(
+    r11.r17_caching.html_cc.length,
+    1,
+    'Static HTML response has exactly one Cache-Control header',
+  );
+  eq(r11.r17_caching.html_cc[0], 'no-cache', 'Static HTML Cache-Control header is no-cache');
+  eq(
+    r11.r17_caching.html_cond_status,
+    304,
+    'Static HTML conditional GET with If-Modified-Since returns 304',
+  );
+  eq(r11.r17_caching.html_cond_body_len, 0, 'HTML 304 Not Modified response body is empty');
+
+  eq(r11.r17_caching.js_status, 200, 'Static JS GET returns 200');
+  eq(r11.r17_caching.js_cc.length, 1, 'Static JS response has exactly one Cache-Control header');
+  eq(r11.r17_caching.js_cc[0], 'no-cache', 'Static JS Cache-Control header is no-cache');
+  eq(
+    r11.r17_caching.js_cond_status,
+    304,
+    'Static JS conditional GET with If-Modified-Since returns 304',
+  );
+  eq(r11.r17_caching.js_cond_body_len, 0, 'JS 304 Not Modified response body is empty');
+
+  eq(r11.r17_caching.css_status, 200, 'Static CSS GET returns 200');
+  eq(r11.r17_caching.css_cc.length, 1, 'Static CSS response has exactly one Cache-Control header');
+  eq(r11.r17_caching.css_cc[0], 'no-cache', 'Static CSS Cache-Control header is no-cache');
+  eq(
+    r11.r17_caching.css_cond_status,
+    304,
+    'Static CSS conditional GET with If-Modified-Since returns 304',
+  );
+  eq(r11.r17_caching.css_cond_body_len, 0, 'CSS 304 Not Modified response body is empty');
+
+  eq(r11.r17_caching.data_status, 200, 'Generated data with query string returns 200');
+  eq(
+    r11.r17_caching.data_cc.length,
+    1,
+    'Generated data response has exactly one Cache-Control header',
+  );
+  eq(
+    r11.r17_caching.data_cc[0],
+    'no-cache',
+    'Generated data Cache-Control header is no-cache (no long freshness)',
+  );
+  eq(r11.r17_caching.data_cond_status, 304, 'Generated data conditional GET returns 304');
+  eq(
+    r11.r17_caching.data_mod_status,
+    200,
+    'Generated data fixed ?v= query returns 200 after whole-second mtime modification',
+  );
+  eq(
+    r11.r17_caching.data_mod_cc.length,
+    1,
+    'Modified generated data response has exactly one Cache-Control header',
+  );
+  eq(
+    r11.r17_caching.data_mod_cc[0],
+    'no-cache',
+    'Modified generated data Cache-Control header is no-cache',
+  );
+  assert(
+    r11.r17_caching.data_mod_content.includes('v2_updated_content'),
+    'Modified generated data returns updated content on conditional revalidation',
+  );
+
+  eq(r11.r17_caching.fav_status, 200, 'Favicon GET returns 200');
+  eq(r11.r17_caching.fav_cc.length, 1, 'Favicon response has exactly one Cache-Control header');
+  eq(
+    r11.r17_caching.fav_cc[0],
+    'no-cache',
+    'Favicon Cache-Control header is no-cache (conflicting max-age removed)',
+  );
+
+  eq(
+    r11.r17_caching.api_status_cc.length,
+    1,
+    'API manager status response has exactly one Cache-Control header',
+  );
+  eq(
+    r11.r17_caching.api_status_cc[0],
+    'no-store',
+    'API manager status Cache-Control header is no-store',
+  );
+  eq(
+    r11.r17_caching.api_refresh_cc.length,
+    1,
+    'API data refresh response has exactly one Cache-Control header',
+  );
+  eq(
+    r11.r17_caching.api_refresh_cc[0],
+    'no-store',
+    'API data refresh Cache-Control header is no-store',
+  );
 }
 const success = finishSuite('Server Startup & 1-Click Launchers');
 if (!success) {

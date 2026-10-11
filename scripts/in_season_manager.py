@@ -7,6 +7,7 @@ matrix calculation, lineup optimization, and league power rankings with trade ma
 """
 
 import contextlib
+import copy
 import datetime
 import email.utils
 import hashlib
@@ -34,21 +35,76 @@ DATA_DIR = os.path.join(PROJECT_ROOT, "data")
 DB_PATH = os.path.join(DATA_DIR, "in_season_store.db")
 PLAYERS_JSON = os.path.join(DATA_DIR, "players-data.json")
 
-# In-memory player index cache
+
+# Dataset generation container
+@dataclass(frozen=True)
+class _DatasetState:
+    generation: int
+    players: list[dict[str, Any]]
+    player_by_name: dict[str, dict[str, Any]]
+    player_name_counts: dict[str, int]
+    depth_charts: dict[str, Any]
+    injuries_updated: str | None
+
+
+# In-memory player index cache with generation lifecycle
+_DATASET_LOCK = threading.Lock()
+_DATASET_GENERATION: int = 0
+_CURRENT_DATASET: _DatasetState | None = None
 _PLAYERS_CACHE: list[dict[str, Any]] | None = None
 _PLAYER_BY_NAME: dict[str, dict[str, Any]] | None = None
+_PLAYER_NAME_COUNTS: dict[str, int] = {}
 _DEPTH_CHARTS_CACHE: dict[str, Any] | None = None
-_SCHEDULES_CACHE: dict[str, Any] | None = None
-_BYES_CACHE: dict[str, Any] | None = None
 _INJURIES_UPDATED_DATE: str | None = None
+
+# Sleeper cache with generation lifecycle
+_SLEEPER_CACHE_LOCK = threading.Lock()
+_SLEEPER_GENERATION: int = 0
+_SLEEPER_CACHE_ID: int = 0
 _SLEEPER_PLAYERS_CACHE: dict[str, dict[str, Any]] | None = None
 _SLEEPER_ID_BY_NORM_NAME: dict[str, str] | None = None
 _SLEEPER_IDS_BY_NAME_POS_TEAM: dict[tuple[str, str, str], list[str]] = {}
 
-# In-memory weekly projection cache (TTL 30 min)
+# Owned index bounded preparation cache
+_OWNED_CACHE_LOCK = threading.Lock()
+_OWNED_CACHE_GENERATION: int = 0
+_OWNED_INDEX_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+
+# In-memory weekly projection cache (TTL 30 min) with single-flight
 _PROJECTIONS_CACHE_LOCK = threading.Lock()
+_PROJECTION_GENERATION: int = 0
 _PROJECTIONS_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
 _NFL_STATE_CACHE: dict[str, Any] = {}
+
+
+class _InFlightOp:
+    def __init__(self, key: Any, generation: int):
+        self.key = key
+        self.generation = generation
+        self.event = threading.Event()
+        self.result: Any = None
+
+
+_IN_FLIGHT_STATE: _InFlightOp | None = None
+_IN_FLIGHT_PROJECTIONS: dict[tuple[str, int], _InFlightOp] = {}
+
+
+@dataclass
+class PreparedLeagueSync:
+    league_id: str
+    name: str
+    platform: str
+    season: str
+    discriminator: str  # "demo", "manual", "sleeper", "espn", "error"
+    ok: bool = True
+    error: str | None = None
+    remote_league_id: str | None = None
+    settings: dict[str, Any] | None = None
+    roster_rows: list[dict[str, Any]] | None = None
+    my_team_id: str | None = None
+    matching_roster_ids: list[str] | None = None
+    draft_state: dict[str, Any] | None = None
+    raw_response: dict[str, Any] | None = None
 
 
 def get_db_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
@@ -101,6 +157,7 @@ def init_db(db_path: str = DB_PATH) -> None:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     player_id TEXT,
                     player_name TEXT NOT NULL,
+                    player_name_normalized TEXT,
                     headline TEXT NOT NULL,
                     body TEXT NOT NULL,
                     source TEXT NOT NULL DEFAULT 'FantasyDrafter',
@@ -207,9 +264,20 @@ def init_db(db_path: str = DB_PATH) -> None:
                 "ALTER TABLE player_news ADD COLUMN canonical_player_key TEXT",
                 "ALTER TABLE player_news ADD COLUMN source_url TEXT",
                 "ALTER TABLE player_news ADD COLUMN origin TEXT NOT NULL DEFAULT 'legacy'",
+                "ALTER TABLE player_news ADD COLUMN player_name_normalized TEXT",
             ]:
                 with contextlib.suppress(sqlite3.OperationalError):
                     conn.execute(col_sql)
+
+            # Backfill missing/null normalized names using exact Python normalizer
+            unpopulated = conn.execute(
+                "SELECT id, player_name FROM player_news WHERE player_name_normalized IS NULL OR player_name_normalized = ''"
+            ).fetchall()
+            if unpopulated:
+                conn.executemany(
+                    "UPDATE player_news SET player_name_normalized = ? WHERE id = ?",
+                    [(normalize_name(r["player_name"]), r["id"]) for r in unpopulated],
+                )
 
             conn.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_player_news_feed_unique
@@ -223,93 +291,194 @@ def init_db(db_path: str = DB_PATH) -> None:
                 "CREATE INDEX IF NOT EXISTS idx_news_timestamp ON player_news(timestamp DESC)"
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_news_origin ON player_news(origin)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_player_news_norm_time ON player_news(player_name_normalized, timestamp DESC, id DESC)"
+            )
     finally:
         conn.close()
 
 
+def invalidate_owned_player_index(db_path: str | None = None) -> None:
+    """Invalidates the prepared owned player index cache."""
+    global _OWNED_CACHE_GENERATION
+    with _OWNED_CACHE_LOCK:
+        _OWNED_CACHE_GENERATION += 1
+        if db_path:
+            norm = os.path.abspath(db_path)
+            for k in [k for k in _OWNED_INDEX_CACHE if k[0] == norm]:
+                _OWNED_INDEX_CACHE.pop(k, None)
+        else:
+            _OWNED_INDEX_CACHE.clear()
+
+
+def invalidate_player_dataset() -> None:
+    """Advances dataset generation and invalidates coherent dataset and derived owned preparation."""
+    global _DATASET_GENERATION
+    with _DATASET_LOCK:
+        _DATASET_GENERATION += 1
+    invalidate_owned_player_index()
+
+
 def load_players_data() -> list[dict[str, Any]]:
-    """Loads player dataset from data/players-data.json with caching."""
+    """Loads player dataset from data/players-data.json with generation-safe caching."""
     global \
+        _DATASET_GENERATION, \
+        _CURRENT_DATASET, \
         _PLAYERS_CACHE, \
         _PLAYER_BY_NAME, \
+        _PLAYER_NAME_COUNTS, \
         _DEPTH_CHARTS_CACHE, \
-        _SCHEDULES_CACHE, \
-        _BYES_CACHE, \
         _INJURIES_UPDATED_DATE
-    if _PLAYERS_CACHE is not None:
-        return _PLAYERS_CACHE
 
-    target = (
-        PLAYERS_JSON
-        if os.path.exists(PLAYERS_JSON)
-        else os.path.join(PROJECT_ROOT, "players-data.json")
-    )
-    if os.path.exists(target):
-        try:
-            with open(target, encoding="utf-8") as f:
-                data = json.load(f)
-                _PLAYERS_CACHE = data.get("players", [])
-                _DEPTH_CHARTS_CACHE = data.get("depthCharts", {})
-                _SCHEDULES_CACHE = data.get("schedules", {})
-                _BYES_CACHE = data.get("byes", {})
-                _INJURIES_UPDATED_DATE = data.get("injuriesUpdated") or data.get("generated")
-        except Exception:
-            _PLAYERS_CACHE = []
-            _DEPTH_CHARTS_CACHE = {}
-            _SCHEDULES_CACHE = {}
-            _BYES_CACHE = {}
-            _INJURIES_UPDATED_DATE = None
-    else:
-        _PLAYERS_CACHE = []
-        _DEPTH_CHARTS_CACHE = {}
-        _SCHEDULES_CACHE = {}
-        _BYES_CACHE = {}
-        _INJURIES_UPDATED_DATE = None
-    _PLAYER_BY_NAME = {}
-    for p in _PLAYERS_CACHE:
-        n = normalize_name(p.get("name", ""))
-        if n and n not in _PLAYER_BY_NAME:
-            _PLAYER_BY_NAME[n] = p
+    while True:
+        with _DATASET_LOCK:
+            if _PLAYERS_CACHE is None:
+                _CURRENT_DATASET = None
+            if _CURRENT_DATASET is not None and _CURRENT_DATASET.generation == _DATASET_GENERATION:
+                _PLAYERS_CACHE = _CURRENT_DATASET.players
+                _PLAYER_BY_NAME = _CURRENT_DATASET.player_by_name
+                _PLAYER_NAME_COUNTS = _CURRENT_DATASET.player_name_counts
+                _DEPTH_CHARTS_CACHE = _CURRENT_DATASET.depth_charts
+                _INJURIES_UPDATED_DATE = _CURRENT_DATASET.injuries_updated
+                return _CURRENT_DATASET.players
+            captured_gen = _DATASET_GENERATION
 
-    return _PLAYERS_CACHE
+        target = (
+            PLAYERS_JSON
+            if os.path.exists(PLAYERS_JSON)
+            else os.path.join(PROJECT_ROOT, "players-data.json")
+        )
+        players_list: list[dict[str, Any]] = []
+        depth_charts: dict[str, Any] = {}
+        injuries_updated: str | None = None
+
+        if os.path.exists(target):
+            try:
+                with open(target, encoding="utf-8") as f:
+                    data = json.load(f)
+                    players_list = data.get("players", [])
+                    depth_charts = data.get("depthCharts", {})
+                    injuries_updated = data.get("injuriesUpdated") or data.get("generated")
+            except Exception:
+                players_list = []
+                depth_charts = {}
+                injuries_updated = None
+        else:
+            players_list = []
+            depth_charts = {}
+            injuries_updated = None
+
+        player_by_name: dict[str, dict[str, Any]] = {}
+        name_counts: dict[str, int] = {}
+        for p in players_list:
+            n = normalize_name(p.get("name", ""))
+            if n:
+                name_counts[n] = name_counts.get(n, 0) + 1
+                if n not in player_by_name:
+                    player_by_name[n] = p
+
+        new_state = _DatasetState(
+            generation=captured_gen,
+            players=players_list,
+            player_by_name=player_by_name,
+            player_name_counts=name_counts,
+            depth_charts=depth_charts,
+            injuries_updated=injuries_updated,
+        )
+
+        with _DATASET_LOCK:
+            if captured_gen != _DATASET_GENERATION:
+                continue
+            _CURRENT_DATASET = new_state
+            _PLAYERS_CACHE = new_state.players
+            _PLAYER_BY_NAME = new_state.player_by_name
+            _PLAYER_NAME_COUNTS = new_state.player_name_counts
+            _DEPTH_CHARTS_CACHE = new_state.depth_charts
+            _INJURIES_UPDATED_DATE = new_state.injuries_updated
+            return new_state.players
+
+
+def get_dataset_snapshot() -> _DatasetState:
+    """Returns a coherent, atomic snapshot of the current published dataset state."""
+    load_players_data()
+    with _DATASET_LOCK:
+        if _CURRENT_DATASET is not None:
+            return _CURRENT_DATASET
+        return _DatasetState(
+            generation=_DATASET_GENERATION,
+            players=_PLAYERS_CACHE or [],
+            player_by_name=_PLAYER_BY_NAME or {},
+            player_name_counts=_PLAYER_NAME_COUNTS,
+            depth_charts=_DEPTH_CHARTS_CACHE or {},
+            injuries_updated=_INJURIES_UPDATED_DATE,
+        )
 
 
 def load_sleeper_players_cache() -> dict[str, dict[str, Any]]:
     """Loads Sleeper player cache mapping player_id to metadata."""
-    global _SLEEPER_PLAYERS_CACHE, _SLEEPER_ID_BY_NORM_NAME, _SLEEPER_IDS_BY_NAME_POS_TEAM
-    if _SLEEPER_PLAYERS_CACHE is not None:
-        return _SLEEPER_PLAYERS_CACHE
-    path = os.path.join(DATA_DIR, "sleeper_players_cache.json")
-    if os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8") as f:
-                _SLEEPER_PLAYERS_CACHE = json.load(f)
-        except Exception:
-            _SLEEPER_PLAYERS_CACHE = {}
-    else:
-        _SLEEPER_PLAYERS_CACHE = {}
+    global \
+        _SLEEPER_PLAYERS_CACHE, \
+        _SLEEPER_ID_BY_NORM_NAME, \
+        _SLEEPER_IDS_BY_NAME_POS_TEAM, \
+        _SLEEPER_GENERATION, \
+        _SLEEPER_CACHE_ID
+    with _SLEEPER_CACHE_LOCK:
+        if _SLEEPER_PLAYERS_CACHE is not None and id(_SLEEPER_PLAYERS_CACHE) == _SLEEPER_CACHE_ID:
+            return _SLEEPER_PLAYERS_CACHE
 
-    _SLEEPER_ID_BY_NORM_NAME = {}
-    _SLEEPER_IDS_BY_NAME_POS_TEAM = {}
-    if isinstance(_SLEEPER_PLAYERS_CACHE, dict):
-        for pid, pdata in _SLEEPER_PLAYERS_CACHE.items():
-            if isinstance(pdata, dict):
-                fn = (
-                    pdata.get("full_name")
-                    or pdata.get("name")
-                    or f"{pdata.get('first_name', '')} {pdata.get('last_name', '')}".strip()
-                )
-                if fn:
-                    norm = normalize_name(fn)
-                    if norm and norm not in _SLEEPER_ID_BY_NORM_NAME:
-                        _SLEEPER_ID_BY_NORM_NAME[norm] = str(pid)
-                    pos = str(pdata.get("position") or "").upper()
-                    if pos in ("DEF", "D/ST"):
-                        pos = "DST"
-                    team = str(pdata.get("team") or "").upper()
-                    k = (norm, pos, team)
-                    _SLEEPER_IDS_BY_NAME_POS_TEAM.setdefault(k, []).append(str(pid))
-    return _SLEEPER_PLAYERS_CACHE
+        path = os.path.join(DATA_DIR, "sleeper_players_cache.json")
+        loaded_data = None
+        if _SLEEPER_PLAYERS_CACHE is not None:
+            loaded_data = _SLEEPER_PLAYERS_CACHE
+        elif os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    loaded_data = json.load(f)
+            except Exception:
+                loaded_data = {}
+        else:
+            loaded_data = {}
+
+        norm_name_map: dict[str, str] = {}
+        by_name_pos_team: dict[tuple[str, str, str], list[str]] = {}
+        if isinstance(loaded_data, dict):
+            for pid, pdata in loaded_data.items():
+                if isinstance(pdata, dict):
+                    fn = (
+                        pdata.get("full_name")
+                        or pdata.get("name")
+                        or f"{pdata.get('first_name', '')} {pdata.get('last_name', '')}".strip()
+                    )
+                    if fn:
+                        norm = normalize_name(fn)
+                        if norm and norm not in norm_name_map:
+                            norm_name_map[norm] = str(pid)
+                        pos = str(pdata.get("position") or "").upper()
+                        if pos in ("DEF", "D/ST"):
+                            pos = "DST"
+                        team = str(pdata.get("team") or "").upper()
+                        k = (norm, pos, team)
+                        by_name_pos_team.setdefault(k, []).append(str(pid))
+
+        _SLEEPER_PLAYERS_CACHE = loaded_data
+        _SLEEPER_ID_BY_NORM_NAME = norm_name_map
+        _SLEEPER_IDS_BY_NAME_POS_TEAM = by_name_pos_team
+        _SLEEPER_CACHE_ID = id(_SLEEPER_PLAYERS_CACHE)
+        _SLEEPER_GENERATION += 1
+        return _SLEEPER_PLAYERS_CACHE
+
+
+def get_sleeper_generation() -> int:
+    """Returns the current Sleeper identity cache generation, updating if cache was externally modified."""
+    global _SLEEPER_GENERATION, _SLEEPER_CACHE_ID
+    needs_reload = False
+    with _SLEEPER_CACHE_LOCK:
+        if _SLEEPER_PLAYERS_CACHE is not None and id(_SLEEPER_PLAYERS_CACHE) != _SLEEPER_CACHE_ID:
+            needs_reload = True
+    if needs_reload:
+        load_sleeper_players_cache()
+    with _SLEEPER_CACHE_LOCK:
+        return _SLEEPER_GENERATION
 
 
 def normalize_name(name: str) -> str:
@@ -326,16 +495,22 @@ def normalize_name(name: str) -> str:
 def get_player_by_name(name: str) -> dict[str, Any] | None:
     """Look up player details from consensus dataset."""
     load_players_data()
-    if not _PLAYER_BY_NAME:
+    with _DATASET_LOCK:
+        mapping = _CURRENT_DATASET.player_by_name if _CURRENT_DATASET else _PLAYER_BY_NAME
+    if not mapping:
         return None
-    return _PLAYER_BY_NAME.get(normalize_name(name))
+    return mapping.get(normalize_name(name))
 
 
 def clear_projection_cache() -> None:
     """Clears in-process weekly projection and NFL state cache."""
+    global _PROJECTION_GENERATION, _IN_FLIGHT_STATE
     with _PROJECTIONS_CACHE_LOCK:
+        _PROJECTION_GENERATION += 1
         _PROJECTIONS_CACHE.clear()
         _NFL_STATE_CACHE.clear()
+        _IN_FLIGHT_STATE = None
+        _IN_FLIGHT_PROJECTIONS.clear()
 
 
 def resolve_sleeper_player_id(player: dict[str, Any], platform: str = "sleeper") -> str | None:
@@ -532,6 +707,228 @@ ESPN_KNOWN_DST_STAT_IDS = {
 }
 
 
+def _fetch_nfl_state() -> dict[str, Any]:
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now_ts = time.time()
+    while True:
+        with _PROJECTIONS_CACHE_LOCK:
+            if _NFL_STATE_CACHE:
+                cached_gen = _NFL_STATE_CACHE.get("generation", 0)
+                cached_ts = _NFL_STATE_CACHE.get("timestamp", 0)
+                cached_status = _NFL_STATE_CACHE.get("status", "unavailable")
+                ttl = 1800 if cached_status == "ready" else 60
+                if cached_gen == _PROJECTION_GENERATION and (now_ts - cached_ts) < ttl:
+                    return dict(_NFL_STATE_CACHE)
+
+            global _IN_FLIGHT_STATE
+            if (
+                _IN_FLIGHT_STATE is not None
+                and _IN_FLIGHT_STATE.generation == _PROJECTION_GENERATION
+            ):
+                join_op = _IN_FLIGHT_STATE
+                is_owner = False
+            else:
+                owner_op = _InFlightOp(key="nfl_state", generation=_PROJECTION_GENERATION)
+                _IN_FLIGHT_STATE = owner_op
+                is_owner = True
+                current_gen = _PROJECTION_GENERATION
+
+        if not is_owner:
+            join_op.event.wait()
+            with _PROJECTIONS_CACHE_LOCK:
+                if join_op.generation == _PROJECTION_GENERATION and join_op.result is not None:
+                    return join_op.result
+            continue
+
+        # Owner execution with guaranteed finally settlement
+        res = {
+            "status": "unavailable",
+            "reason": "SOURCE_UNAVAILABLE",
+            "season": None,
+            "week": None,
+            "data": None,
+            "fetched_at": now_iso,
+            "timestamp": now_ts,
+            "generation": current_gen,
+        }
+        try:
+            nfl_state = None
+            try:
+                req = urllib.request.Request(
+                    "https://api.sleeper.app/v1/state/nfl",
+                    headers={"User-Agent": "Mozilla/5.0"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    nfl_state = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                nfl_state = None
+
+            is_valid_regular = False
+            st_season = None
+            st_week = None
+            if isinstance(nfl_state, dict):
+                season_type = str(nfl_state.get("season_type") or "").lower()
+                st_season = str(nfl_state.get("season") or "")
+                try:
+                    raw_w = nfl_state.get("week", 0)
+                    st_week = int(raw_w)
+                except (ValueError, TypeError, OverflowError):
+                    st_week = 0
+                if season_type == "regular" and (1 <= st_week <= 18):
+                    is_valid_regular = True
+
+            if is_valid_regular:
+                res = {
+                    "status": "ready",
+                    "reason": None,
+                    "season": st_season,
+                    "week": st_week,
+                    "data": nfl_state,
+                    "fetched_at": now_iso,
+                    "timestamp": now_ts,
+                    "generation": current_gen,
+                }
+            else:
+                res = {
+                    "status": "unavailable",
+                    "reason": "SOURCE_UNAVAILABLE",
+                    "season": st_season,
+                    "week": st_week if (st_week and 1 <= st_week <= 18) else None,
+                    "data": nfl_state if isinstance(nfl_state, dict) else None,
+                    "fetched_at": now_iso,
+                    "timestamp": now_ts,
+                    "generation": current_gen,
+                }
+        finally:
+            with _PROJECTIONS_CACHE_LOCK:
+                owner_op.result = res
+                if _IN_FLIGHT_STATE is owner_op:
+                    _IN_FLIGHT_STATE = None
+                if owner_op.generation == _PROJECTION_GENERATION:
+                    _NFL_STATE_CACHE.clear()
+                    _NFL_STATE_CACHE.update(res)
+                owner_op.event.set()
+        return res
+
+
+def _fetch_projections_data(state_season: str, state_week: int, state_gen: int) -> dict[str, Any]:
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now_ts = time.time()
+    cache_key = (state_season, state_week)
+    while True:
+        with _PROJECTIONS_CACHE_LOCK:
+            if state_gen != _PROJECTION_GENERATION:
+                return {
+                    "status": "unavailable",
+                    "reason": "SOURCE_UNAVAILABLE",
+                    "season": state_season,
+                    "week": state_week,
+                    "source": "Sleeper",
+                    "fetched_at": now_iso,
+                    "projections_by_player_id": {},
+                }
+
+            if cache_key in _PROJECTIONS_CACHE:
+                cached_entry = _PROJECTIONS_CACHE[cache_key]
+                cached_gen = cached_entry.get("generation", 0)
+                cached_ts = cached_entry.get("timestamp", 0)
+                cached_status = cached_entry.get("status", "unavailable")
+                ttl = 1800 if cached_status == "ready" else 60
+                if cached_gen == _PROJECTION_GENERATION and (now_ts - cached_ts) < ttl:
+                    ctx = dict(cached_entry["context"])
+                    ctx["fetched_at"] = cached_entry["fetched_at"]
+                    return ctx
+
+            if cache_key in _IN_FLIGHT_PROJECTIONS:
+                join_op = _IN_FLIGHT_PROJECTIONS[cache_key]
+                is_owner = False
+            else:
+                owner_op = _InFlightOp(key=cache_key, generation=_PROJECTION_GENERATION)
+                _IN_FLIGHT_PROJECTIONS[cache_key] = owner_op
+                is_owner = True
+                current_gen = _PROJECTION_GENERATION
+
+        if not is_owner:
+            join_op.event.wait()
+            with _PROJECTIONS_CACHE_LOCK:
+                if join_op.generation == _PROJECTION_GENERATION and join_op.result is not None:
+                    return join_op.result
+            continue
+
+        # Owner execution with guaranteed finally settlement
+        status = "unavailable"
+        ctx = {
+            "status": "unavailable",
+            "reason": "SOURCE_UNAVAILABLE",
+            "season": state_season,
+            "week": state_week,
+            "source": "Sleeper",
+            "fetched_at": now_iso,
+            "projections_by_player_id": {},
+        }
+        try:
+            projections_list = None
+            try:
+                proj_url = f"https://api.sleeper.app/projections/nfl/{state_season}/{state_week}?season_type=regular"
+                req = urllib.request.Request(proj_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    projections_list = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                projections_list = None
+
+            by_pid: dict[str, dict[str, Any]] = {}
+            if isinstance(projections_list, list):
+                for row in projections_list:
+                    if not isinstance(row, dict):
+                        continue
+                    if (
+                        str(row.get("season")) != state_season
+                        or row.get("season_type") != "regular"
+                    ):
+                        continue
+                    try:
+                        raw_w = row.get("week", 0)
+                        if int(raw_w) != state_week:
+                            continue
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+                    pid = str(row.get("player_id") or "").strip()
+                    stats = row.get("stats")
+                    if not pid or not isinstance(stats, dict):
+                        continue
+                    by_pid[pid] = row
+
+            if by_pid:
+                status = "ready"
+                ctx = {
+                    "status": "ready",
+                    "reason": None,
+                    "season": state_season,
+                    "week": state_week,
+                    "source": "Sleeper",
+                    "fetched_at": now_iso,
+                    "projections_by_player_id": by_pid,
+                }
+        finally:
+            with _PROJECTIONS_CACHE_LOCK:
+                owner_op.result = ctx
+                if _IN_FLIGHT_PROJECTIONS.get(cache_key) is owner_op:
+                    del _IN_FLIGHT_PROJECTIONS[cache_key]
+                if (
+                    owner_op.generation == _PROJECTION_GENERATION
+                    and owner_op.generation == state_gen
+                ):
+                    _PROJECTIONS_CACHE[cache_key] = {
+                        "timestamp": now_ts,
+                        "fetched_at": now_iso,
+                        "context": ctx,
+                        "status": status,
+                        "generation": current_gen,
+                    }
+                owner_op.event.set()
+        return ctx
+
+
 def get_weekly_projection_context(league: dict[str, Any] | None) -> dict[str, Any]:
     """Resolves one live, explicitly dated weekly projection snapshot for the requested league."""
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -546,140 +943,33 @@ def get_weekly_projection_context(league: dict[str, Any] | None) -> dict[str, An
         or "2026"
     )
 
-    with _PROJECTIONS_CACHE_LOCK:
-        nfl_state = None
-        if "timestamp" in _NFL_STATE_CACHE and time.time() - _NFL_STATE_CACHE["timestamp"] < 1800:
-            nfl_state = _NFL_STATE_CACHE.get("data")
-        else:
-            try:
-                req = urllib.request.Request(
-                    "https://api.sleeper.app/v1/state/nfl",
-                    headers={"User-Agent": "Mozilla/5.0"},
-                )
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    nfl_state = json.loads(resp.read().decode("utf-8"))
-                    if isinstance(nfl_state, dict):
-                        _NFL_STATE_CACHE["timestamp"] = time.time()
-                        _NFL_STATE_CACHE["data"] = nfl_state
-            except Exception:
-                nfl_state = None
+    state_info = _fetch_nfl_state()
+    if state_info.get("status") != "ready":
+        return {
+            "status": "unavailable",
+            "reason": "SOURCE_UNAVAILABLE",
+            "season": league_season,
+            "week": state_info.get("week"),
+            "source": "Sleeper",
+            "fetched_at": state_info.get("fetched_at") or now_iso,
+            "projections_by_player_id": {},
+        }
 
-        if not isinstance(nfl_state, dict):
-            return {
-                "status": "unavailable",
-                "reason": "SOURCE_UNAVAILABLE",
-                "season": league_season,
-                "week": None,
-                "source": "Sleeper",
-                "fetched_at": now_iso,
-                "projections_by_player_id": {},
-            }
+    state_season = str(state_info.get("season") or "")
+    state_week = int(state_info.get("week", 0))
 
-        season_type = str(nfl_state.get("season_type") or "").lower()
-        if season_type != "regular":
-            return {
-                "status": "unavailable",
-                "reason": "SOURCE_UNAVAILABLE",
-                "season": league_season,
-                "week": None,
-                "source": "Sleeper",
-                "fetched_at": now_iso,
-                "projections_by_player_id": {},
-            }
-
-        try:
-            state_week = int(nfl_state.get("week", 0))
-        except (ValueError, TypeError):
-            state_week = 0
-
-        if not (1 <= state_week <= 18):
-            return {
-                "status": "unavailable",
-                "reason": "SOURCE_UNAVAILABLE",
-                "season": league_season,
-                "week": None,
-                "source": "Sleeper",
-                "fetched_at": now_iso,
-                "projections_by_player_id": {},
-            }
-
-        state_season = str(nfl_state.get("season") or "")
-        if state_season != league_season:
-            return {
-                "status": "unavailable",
-                "reason": "SEASON_MISMATCH",
-                "season": league_season,
-                "week": state_week,
-                "source": "Sleeper",
-                "fetched_at": now_iso,
-                "projections_by_player_id": {},
-            }
-
-        cache_key = (state_season, state_week)
-        if cache_key in _PROJECTIONS_CACHE:
-            entry = _PROJECTIONS_CACHE[cache_key]
-            if time.time() - entry["timestamp"] < 1800:
-                return entry["context"]
-
-        projections_list = None
-        try:
-            proj_url = f"https://api.sleeper.app/projections/nfl/{state_season}/{state_week}?season_type=regular"
-            req = urllib.request.Request(proj_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                projections_list = json.loads(resp.read().decode("utf-8"))
-        except Exception:
-            projections_list = None
-
-        if not isinstance(projections_list, list) or len(projections_list) == 0:
-            return {
-                "status": "unavailable",
-                "reason": "SOURCE_UNAVAILABLE",
-                "season": state_season,
-                "week": state_week,
-                "source": "Sleeper",
-                "fetched_at": now_iso,
-                "projections_by_player_id": {},
-            }
-
-        by_pid: dict[str, dict[str, Any]] = {}
-        for row in projections_list:
-            if not isinstance(row, dict):
-                continue
-            if str(row.get("season")) != state_season or row.get("season_type") != "regular":
-                continue
-            try:
-                if int(row.get("week", 0)) != state_week:
-                    continue
-            except (ValueError, TypeError):
-                continue
-            pid = str(row.get("player_id") or "").strip()
-            stats = row.get("stats")
-            if not pid or not isinstance(stats, dict):
-                continue
-            by_pid[pid] = row
-
-        if not by_pid:
-            return {
-                "status": "unavailable",
-                "reason": "SOURCE_UNAVAILABLE",
-                "season": state_season,
-                "week": state_week,
-                "source": "Sleeper",
-                "fetched_at": now_iso,
-                "projections_by_player_id": {},
-            }
-
-        ctx = {
-            "status": "ready",
-            "reason": None,
-            "season": state_season,
+    if state_season != league_season:
+        return {
+            "status": "unavailable",
+            "reason": "SEASON_MISMATCH",
+            "season": league_season,
             "week": state_week,
             "source": "Sleeper",
-            "fetched_at": now_iso,
-            "projections_by_player_id": by_pid,
+            "fetched_at": state_info.get("fetched_at") or now_iso,
+            "projections_by_player_id": {},
         }
-        _PROJECTIONS_CACHE[cache_key] = {"timestamp": time.time(), "context": ctx}
-        return ctx
+
+    return _fetch_projections_data(state_season, state_week, state_info.get("generation", 0))
 
 
 def get_default_sleeper_scoring_settings(scoring_type: str = "half") -> dict[str, float]:
@@ -1129,16 +1419,11 @@ def resolve_player_injury_status(
                 return (None, "feed")
 
     # 2. Dated players-data.json if current-day
-    load_players_data()
-    global _INJURIES_UPDATED_DATE, _PLAYER_BY_NAME
+    ds = get_dataset_snapshot()
     today_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    if (
-        _INJURIES_UPDATED_DATE
-        and str(_INJURIES_UPDATED_DATE).startswith(today_str)
-        and _PLAYER_BY_NAME
-    ):
+    if ds.injuries_updated and str(ds.injuries_updated).startswith(today_str) and ds.player_by_name:
         norm = normalize_name(player.get("name", ""))
-        p_master = _PLAYER_BY_NAME.get(norm)
+        p_master = ds.player_by_name.get(norm)
         if p_master and isinstance(p_master.get("injury"), dict):
             m_status = p_master["injury"].get("status")
             if m_status and isinstance(m_status, str):
@@ -1268,6 +1553,7 @@ def save_league(
     finally:
         conn.close()
 
+    invalidate_owned_player_index(db_path)
     return {
         "id": league_id,
         "platform": platform,
@@ -1325,6 +1611,7 @@ def set_my_team(league_id: str, team_id: str, db_path: str = DB_PATH) -> dict[st
         res["is_dynasty"] = is_dynasty_league(res)
         res["league_type"] = "dynasty" if res["is_dynasty"] else "redraft"
         res["format_key"] = get_league_format_key(res)
+        invalidate_owned_player_index(db_path)
         return res
     finally:
         conn.close()
@@ -1417,6 +1704,18 @@ def get_league_format_key(league: dict[str, Any] | None) -> str:
     return "red_ppr"
 
 
+def get_leagues_count(db_path: str = DB_PATH) -> int:
+    """Retrieves the total number of registered leagues directly via SQL COUNT(*)."""
+    init_db(db_path)
+    conn = get_db_connection(db_path)
+    try:
+        cur = conn.execute("SELECT COUNT(*) FROM leagues")
+        row = cur.fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+
 def get_leagues(db_path: str = DB_PATH) -> list[dict[str, Any]]:
     """Retrieves all registered leagues with team count and latest refresh info."""
     init_db(db_path)
@@ -1425,6 +1724,22 @@ def get_leagues(db_path: str = DB_PATH) -> list[dict[str, Any]]:
     try:
         cur = conn.execute("SELECT * FROM leagues ORDER BY updated_at DESC")
         rows = cur.fetchall()
+
+        snap_cur = conn.execute(
+            """
+            WITH latest_snaps AS (
+                SELECT league_id, MAX(snapshot_date) AS max_date
+                FROM roster_snapshots
+                GROUP BY league_id
+            )
+            SELECT r.league_id, COUNT(r.team_id) AS team_count, ls.max_date AS latest_date, MAX(r.refreshed_at) AS last_refreshed
+            FROM roster_snapshots r
+            JOIN latest_snaps ls ON r.league_id = ls.league_id AND r.snapshot_date = ls.max_date
+            GROUP BY r.league_id, ls.max_date
+            """
+        )
+        snap_by_league = {str(sr["league_id"]): sr for sr in snap_cur.fetchall()}
+
         for r in rows:
             league = dict(r)
             league["settings"] = json.loads(league.get("settings_json") or "{}")
@@ -1432,18 +1747,7 @@ def get_leagues(db_path: str = DB_PATH) -> list[dict[str, Any]]:
             league["league_type"] = "dynasty" if league["is_dynasty"] else "redraft"
             league["format_key"] = get_league_format_key(league)
 
-            # Check latest snapshot for this league
-            snap_cur = conn.execute(
-                """
-                SELECT count(team_id) as team_count, max(snapshot_date) as latest_date, max(refreshed_at) as last_refreshed
-                FROM roster_snapshots
-                WHERE league_id = ? AND snapshot_date = (
-                    SELECT max(snapshot_date) FROM roster_snapshots WHERE league_id = ?
-                )
-            """,
-                (league["id"], league["id"]),
-            )
-            snap_info = snap_cur.fetchone()
+            snap_info = snap_by_league.get(str(league["id"]))
             league["team_count"] = snap_info["team_count"] if snap_info else 0
             league["latest_snapshot_date"] = snap_info["latest_date"] if snap_info else None
             league["last_refreshed"] = snap_info["last_refreshed"] if snap_info else None
@@ -1462,7 +1766,10 @@ def delete_league(league_id: str, db_path: str = DB_PATH) -> bool:
             conn.execute("DELETE FROM roster_snapshots WHERE league_id = ?", (league_id,))
             conn.execute("DELETE FROM waiver_snapshots WHERE league_id = ?", (league_id,))
             cur = conn.execute("DELETE FROM leagues WHERE id = ?", (league_id,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+            if deleted:
+                invalidate_owned_player_index(db_path)
+            return deleted
     finally:
         conn.close()
 
@@ -1550,6 +1857,7 @@ def save_roster_snapshots(
     finally:
         conn.close()
 
+    invalidate_owned_player_index(db_path)
     return inserted_count
 
 
@@ -1899,16 +2207,83 @@ def get_owned_player_index(season: str | None = None, db_path: str = DB_PATH) ->
     load_players_data()
     load_sleeper_players_cache()
 
+    gen_dataset = _DATASET_GENERATION
+    gen_sleeper = get_sleeper_generation()
+    with _OWNED_CACHE_LOCK:
+        gen_owned = _OWNED_CACHE_GENERATION
+
     try:
         current_season = str(season).strip() if season else get_current_season(db_path=db_path)
-        leagues_cur = conn.execute("SELECT * FROM leagues ORDER BY updated_at DESC")
-        all_leagues = [dict(r) for r in leagues_cur.fetchall()]
+        # Consistent read transaction for fixed small number of SELECTs independent of league count
+        conn.execute("BEGIN DEFERRED")
+        try:
+            leagues_cur = conn.execute("SELECT * FROM leagues ORDER BY updated_at DESC")
+            all_leagues = leagues_cur.fetchall()
+
+            meta_cur = conn.execute(
+                """
+                SELECT league_id, MAX(snapshot_date) as max_date, MAX(refreshed_at) as last_refreshed
+                FROM roster_snapshots
+                GROUP BY league_id
+                """
+            )
+            snap_meta_rows = meta_cur.fetchall()
+
+            rosters_cur = conn.execute(
+                """
+                WITH latest_snaps AS (
+                    SELECT league_id, MAX(snapshot_date) AS max_date
+                    FROM roster_snapshots
+                    GROUP BY league_id
+                )
+                SELECT r.league_id, r.snapshot_date, r.team_id, r.team_name, r.owner_name,
+                       r.starters_json, r.bench_json, r.taxi_json, r.ir_json, r.refreshed_at
+                FROM roster_snapshots r
+                JOIN latest_snaps ls ON r.league_id = ls.league_id AND r.snapshot_date = ls.max_date
+                ORDER BY r.league_id, r.team_id ASC
+                """
+            )
+            rosters_rows = rosters_cur.fetchall()
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        # Build raw key from exact ordered relevant raw batch values
+        raw_key = (
+            os.path.abspath(db_path),
+            current_season,
+            gen_dataset,
+            gen_sleeper,
+            tuple(tuple(r) for r in all_leagues),
+            tuple(tuple(r) for r in snap_meta_rows),
+            tuple(tuple(r) for r in rosters_rows),
+        )
+
+        cache_hit = None
+        with _OWNED_CACHE_LOCK:
+            cached_entry = _OWNED_INDEX_CACHE.get((os.path.abspath(db_path), current_season))
+            if (
+                cached_entry is not None
+                and cached_entry.get("generation") == gen_owned
+                and cached_entry.get("raw_key") == raw_key
+            ):
+                cache_hit = cached_entry["data"]
+        if cache_hit is not None:
+            return copy.deepcopy(cache_hit)
+
+        meta_by_league = {
+            str(r["league_id"]): (r["max_date"], r["last_refreshed"]) for r in snap_meta_rows
+        }
+        rosters_by_league: dict[str, list[sqlite3.Row]] = {}
+        for r in rosters_rows:
+            rosters_by_league.setdefault(str(r["league_id"]), []).append(r)
 
         included_leagues: list[dict[str, Any]] = []
         excluded_leagues: list[dict[str, Any]] = []
         raw_entries: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
-        for lg in all_leagues:
+        for lg_row in all_leagues:
+            lg = dict(lg_row)
             lid = lg["id"]
             lname = lg.get("name") or lid
             lplat = str(lg.get("platform") or "sleeper").lower()
@@ -1916,41 +2291,18 @@ def get_owned_player_index(season: str | None = None, db_path: str = DB_PATH) ->
             my_tid = lg.get("my_team_id")
             my_source = lg.get("my_team_source")
 
-            # Check latest snapshot date for this league independently
-            snap_cur = conn.execute(
-                """
-                SELECT max(snapshot_date) as max_date, max(refreshed_at) as last_refreshed
-                FROM roster_snapshots
-                WHERE league_id = ?
-                """,
-                (lid,),
-            )
-            snap_meta = snap_cur.fetchone()
-            latest_date = snap_meta["max_date"] if snap_meta else None
-            last_refreshed = snap_meta["last_refreshed"] if snap_meta else None
+            latest_date, last_refreshed = meta_by_league.get(lid, (None, None))
+            league_rosters = rosters_by_league.get(lid, [])
 
             # Gather eligible teams for frontend manual team selection
-            eligible_teams: list[dict[str, Any]] = []
-            if latest_date:
-                teams_cur = conn.execute(
-                    """
-                    SELECT team_id, team_name, owner_name
-                    FROM roster_snapshots
-                    WHERE league_id = ? AND snapshot_date = ?
-                    ORDER BY team_id ASC
-                    """,
-                    (lid, latest_date),
-                )
-                eligible_teams = []
-                for tr in teams_cur.fetchall():
-                    td = dict(tr)
-                    eligible_teams.append(
-                        {
-                            "team_id": str(td["team_id"]),
-                            "team_name": td.get("team_name") or f"Team {td['team_id']}",
-                            "owner_name": td.get("owner_name") or "",
-                        }
-                    )
+            eligible_teams = [
+                {
+                    "team_id": str(tr["team_id"]),
+                    "team_name": tr["team_name"] or f"Team {tr['team_id']}",
+                    "owner_name": tr["owner_name"] or "",
+                }
+                for tr in league_rosters
+            ]
 
             # Exclusion checks
             if lseason != current_season:
@@ -2005,15 +2357,9 @@ def get_owned_player_index(season: str | None = None, db_path: str = DB_PATH) ->
                 continue
 
             # Find the user's verified owned team in the latest snapshot
-            roster_cur = conn.execute(
-                """
-                SELECT team_id, team_name, owner_name, starters_json, bench_json, taxi_json, ir_json, refreshed_at
-                FROM roster_snapshots
-                WHERE league_id = ? AND snapshot_date = ? AND team_id = ?
-                """,
-                (lid, latest_date, str(my_tid)),
+            my_roster_row = next(
+                (tr for tr in league_rosters if str(tr["team_id"]) == str(my_tid)), None
             )
-            my_roster_row = roster_cur.fetchone()
             if not my_roster_row:
                 excluded_leagues.append(
                     {
@@ -2148,8 +2494,9 @@ def get_owned_player_index(season: str | None = None, db_path: str = DB_PATH) ->
                 }
             )
 
-        # Group raw players by canonical key
+        # Group raw players by canonical key using R25 companion membership sets
         players_by_key: dict[str, dict[str, Any]] = {}
+        companion_league_ids: dict[str, set[str]] = {}
         for rp in raw_players:
             ck = rp["canonical_key"]
             if ck not in players_by_key:
@@ -2163,9 +2510,12 @@ def get_owned_player_index(season: str | None = None, db_path: str = DB_PATH) ->
                     "platform_ids": {"sleeper": [], "espn": []},
                     "is_ambiguous": False,
                 }
+                companion_league_ids[ck] = set()
             rec = players_by_key[ck]
             lg_entry = rp["league_entry"]
-            if not any(lg["id"] == lg_entry["id"] for lg in rec["leagues"]):
+            lid_str = str(lg_entry["id"])
+            if lid_str not in companion_league_ids[ck]:
+                companion_league_ids[ck].add(lid_str)
                 rec["leagues"].append(
                     {
                         "id": lg_entry["id"],
@@ -2208,14 +2558,15 @@ def get_owned_player_index(season: str | None = None, db_path: str = DB_PATH) ->
                         else (espn_keys[0] if espn_keys else local_keys[0])
                     )
                     p_rec = players_by_key[primary_key]
+                    p_lids = companion_league_ids[primary_key]
                     for other_k in keys:
                         if other_k == primary_key:
                             continue
                         o_rec = players_by_key[other_k]
                         for lg in o_rec["leagues"]:
-                            if not any(
-                                existing_lg["id"] == lg["id"] for existing_lg in p_rec["leagues"]
-                            ):
+                            o_lid_str = str(lg["id"])
+                            if o_lid_str not in p_lids:
+                                p_lids.add(o_lid_str)
                                 p_rec["leagues"].append(lg)
                         for plat_name, pids in o_rec["platform_ids"].items():
                             for pid in pids:
@@ -2229,13 +2580,34 @@ def get_owned_player_index(season: str | None = None, db_path: str = DB_PATH) ->
                         rec["is_ambiguous"] = True
                         final_players[ck] = rec
                         unresolved_count += 1
-        return {
+
+        result = {
             "players": final_players,
             "unique_players": len(final_players),
             "unresolved_identities": unresolved_count,
             "included_leagues": included_leagues,
             "excluded_leagues": excluded_leagues,
         }
+
+        # Prepare copies and any Sleeper reload outside the publication locks.
+        cache_data = copy.deepcopy(result)
+        get_sleeper_generation()
+        with _DATASET_LOCK, _SLEEPER_CACHE_LOCK, _OWNED_CACHE_LOCK:
+            if (
+                gen_dataset == _DATASET_GENERATION
+                and gen_sleeper == _SLEEPER_GENERATION
+                and id(_SLEEPER_PLAYERS_CACHE) == _SLEEPER_CACHE_ID
+                and gen_owned == _OWNED_CACHE_GENERATION
+            ):
+                if len(_OWNED_INDEX_CACHE) >= 16:
+                    _OWNED_INDEX_CACHE.pop(next(iter(_OWNED_INDEX_CACHE)))
+                _OWNED_INDEX_CACHE[(os.path.abspath(db_path), current_season)] = {
+                    "raw_key": raw_key,
+                    "data": cache_data,
+                    "generation": gen_owned,
+                }
+
+        return result
     finally:
         conn.close()
 
@@ -2253,6 +2625,7 @@ def save_player_news(news_list: list[dict[str, Any]], db_path: str = DB_PATH) ->
                 headline = str(item.get("headline", "")).strip()
                 if not p_name or not headline:
                     continue
+                norm_p_name = normalize_name(p_name)
                 p_id = str(item.get("player_id", "") or "")
                 body = str(item.get("body", "") or "")
                 source = str(item.get("source", "FantasyDrafter") or "FantasyDrafter")
@@ -2287,24 +2660,36 @@ def save_player_news(news_list: list[dict[str, Any]], db_path: str = DB_PATH) ->
                         conn.execute(
                             """
                             UPDATE player_news
-                            SET headline = ?, body = ?, source_url = ?, impact = ?, timestamp = ?
+                            SET player_id = ?, player_name = ?, player_name_normalized = ?, headline = ?, body = ?, source = ?, source_url = ?, impact = ?, timestamp = ?
                             WHERE id = ?
                             """,
-                            (headline, body, source_url, impact, ts, existing["id"]),
+                            (
+                                p_id,
+                                p_name,
+                                norm_p_name,
+                                headline,
+                                body,
+                                source,
+                                source_url,
+                                impact,
+                                ts,
+                                existing["id"],
+                            ),
                         )
                         continue
 
                 conn.execute(
                     """
                     INSERT INTO player_news (
-                        player_id, player_name, headline, body, source, impact, timestamp,
+                        player_id, player_name, player_name_normalized, headline, body, source, impact, timestamp,
                         created_at, provider, upstream_item_id, canonical_player_key, source_url, origin
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         p_id,
                         p_name,
+                        norm_p_name,
                         headline,
                         body,
                         source,
@@ -2335,36 +2720,66 @@ def get_player_news(
     conn = get_db_connection(db_path)
     results = []
     try:
-        query = "SELECT * FROM player_news"
-        params: list[Any] = []
-        conditions = []
-
-        if impact:
-            conditions.append("impact = ?")
-            params.append(impact)
-
         if player_names:
-            normalized_targets = {normalize_name(n) for n in player_names if n}
-            if conditions:
-                query += " WHERE " + " AND ".join(conditions)
-            query += " ORDER BY timestamp DESC, id DESC"
-            cur = conn.execute(query, params)
-            for r in cur.fetchall():
+            normalized_targets = sorted({normalize_name(n) for n in player_names if n} - {""})
+            if not normalized_targets:
+                return []
+
+            effective_limit = 1 if limit <= 0 else limit
+
+            # Chunk normalized_targets to respect SQLite parameter limits
+            chunk_size = 200
+            target_chunks = [
+                normalized_targets[i : i + chunk_size]
+                for i in range(0, len(normalized_targets), chunk_size)
+            ]
+
+            candidate_rows: list[sqlite3.Row] = []
+            for chunk in target_chunks:
+                placeholders = ",".join("?" for _ in chunk)
+                where_clauses = [f"player_name_normalized IN ({placeholders})"]
+                params: list[Any] = list(chunk)
+                if impact:
+                    where_clauses.append("impact = ?")
+                    params.append(impact)
+
+                query = f"""
+                    SELECT * FROM player_news
+                    WHERE {" AND ".join(where_clauses)}
+                    ORDER BY timestamp DESC, id DESC
+                    LIMIT ?
+                """
+                params.append(effective_limit)
+                cur = conn.execute(query, params)
+                candidate_rows.extend(cur.fetchall())
+
+            if len(target_chunks) == 1:
+                final_rows = candidate_rows
+            else:
+                # Distinct normalized target chunks cannot yield duplicate rows.
+                candidate_rows.sort(key=lambda r: (str(r["timestamp"]), int(r["id"])), reverse=True)
+                final_rows = candidate_rows[:effective_limit]
+
+            for r in final_rows:
                 d = dict(r)
-                if normalize_name(d["player_name"]) in normalized_targets:
-                    results.append(d)
-                    if len(results) >= limit:
-                        break
+                d.pop("player_name_normalized", None)
+                results.append(d)
             return results
 
-        if conditions:
-            query += " WHERE " + " AND ".join(conditions)
+        # Unfiltered path
+        query = "SELECT * FROM player_news"
+        params = []
+        if impact:
+            query += " WHERE impact = ?"
+            params.append(impact)
         query += " ORDER BY timestamp DESC, id DESC LIMIT ?"
         params.append(limit)
 
         cur = conn.execute(query, params)
         for r in cur.fetchall():
-            results.append(dict(r))
+            d = dict(r)
+            d.pop("player_name_normalized", None)
+            results.append(d)
     finally:
         conn.close()
     return results
@@ -2605,13 +3020,17 @@ def refresh_player_news(
         try:
             current_season = get_current_season(db_path=db_path)
             all_leagues = get_leagues(db_path=db_path)
-            for lg in all_leagues:
-                lid = str(lg.get("id", ""))
-                lg_season = str(lg.get("season") or "").strip()
-                if lg_season and lg_season != current_season:
-                    continue
-                status_entry = sync_single_league(lg, db_path=db_path)
-                league_statuses[lid] = status_entry
+            target_leagues = [
+                lg
+                for lg in all_leagues
+                if not str(lg.get("season") or "").strip()
+                or str(lg.get("season") or "").strip() == current_season
+            ]
+            statuses = sync_portfolio_leagues(target_leagues, db_path=db_path)
+            for s in statuses:
+                lid = str(s.get("league_id", ""))
+                if lid:
+                    league_statuses[lid] = s
         except Exception as e:
             logger.warning(f"Error during roster sync: {e}")
 
@@ -2627,21 +3046,22 @@ def refresh_player_news(
     last_success_iso = None
 
     try:
-        for prov_id, prov_conf in DEFAULT_NEWS_PROVIDERS.items():
-            prov_name = str(prov_conf["name"])
-            feed_url = str(prov_conf["url"])
+        # 1. Read cadence/state in SQLite on main thread
+        prov_state_rows = conn.execute("SELECT * FROM news_provider_state").fetchall()
+        prov_states = {r["provider"]: dict(r) for r in prov_state_rows}
 
-            # Check provider state
-            st_cur = conn.execute(
-                "SELECT * FROM news_provider_state WHERE provider = ?", (prov_id,)
-            )
-            st_row = st_cur.fetchone()
+        for st_row in prov_states.values():
+            l_succ = st_row.get("last_success")
+            if l_succ and (not last_success_iso or l_succ > last_success_iso):
+                last_success_iso = l_succ
+
+        # 2. Determine which providers need network fetch vs throttled
+        to_fetch: list[tuple[str, dict[str, Any], str | None, str | None]] = []
+        for prov_id, prov_conf in DEFAULT_NEWS_PROVIDERS.items():
+            st_row = prov_states.get(prov_id)
             cached_etag = st_row["etag"] if st_row else None
             cached_last_mod = st_row["last_modified"] if st_row else None
             last_success = st_row["last_success"] if st_row else None
-
-            if last_success and (not last_success_iso or last_success > last_success_iso):
-                last_success_iso = last_success
 
             # Check refresh cadence: auto-refresh throttles to 30 min unless force or fixture
             if not force and not feed_fixtures and last_success:
@@ -2658,45 +3078,91 @@ def refresh_player_news(
                 except Exception:
                     pass
 
-            xml_data = None
-            new_etag = cached_etag
-            new_last_mod = cached_last_mod
-            fetch_error = None
+            to_fetch.append((prov_id, prov_conf, cached_etag, cached_last_mod))
 
-            if feed_fixtures and prov_id in feed_fixtures:
-                xml_data = feed_fixtures[prov_id]
+        def _fetch_feed_transport(
+            p_id: str,
+            p_conf: dict[str, Any],
+            c_etag: str | None,
+            c_lmod: str | None,
+        ) -> dict[str, Any]:
+            f_url = str(p_conf["url"])
+            x_data = None
+            n_etag = c_etag
+            n_lmod = c_lmod
+            f_err = None
+
+            if feed_fixtures and p_id in feed_fixtures:
+                x_data = feed_fixtures[p_id]
             else:
                 req = urllib.request.Request(
-                    feed_url,
+                    f_url,
                     headers={
                         "User-Agent": "FantasyDrafter/1.0 (NFL Player News Aggregator; +https://github.com/FantasyDrafter)",
                         "Accept": "application/rss+xml, application/xml, text/xml; q=0.9, */*; q=0.8",
                     },
                 )
-                # A forced Sync Now must re-match the full publisher feed after roster changes.
-                if not force and cached_etag:
-                    req.add_header("If-None-Match", cached_etag)
-                if not force and cached_last_mod:
-                    req.add_header("If-Modified-Since", cached_last_mod)
+                if not force and c_etag:
+                    req.add_header("If-None-Match", c_etag)
+                if not force and c_lmod:
+                    req.add_header("If-Modified-Since", c_lmod)
 
                 try:
                     with urllib.request.urlopen(req, timeout=10.0) as resp:
-                        new_etag = resp.headers.get("ETag") or cached_etag
-                        new_last_mod = resp.headers.get("Last-Modified") or cached_last_mod
+                        n_etag = resp.headers.get("ETag") or c_etag
+                        n_lmod = resp.headers.get("Last-Modified") or c_lmod
                         raw_bytes = resp.read(MAX_FEED_BYTES + 1)
                         if len(raw_bytes) > MAX_FEED_BYTES:
                             raise ValueError(
-                                f"Payload from {prov_id} exceeded maximum size limit of {MAX_FEED_BYTES} bytes"
+                                f"Payload from {p_id} exceeded maximum size limit of {MAX_FEED_BYTES} bytes"
                             )
-                        xml_data = raw_bytes
+                        x_data = raw_bytes
                 except urllib.error.HTTPError as he:
                     if he.code == 304:
-                        # Not modified, success
-                        xml_data = None
+                        x_data = None
                     else:
-                        fetch_error = f"HTTP {he.code}: {he.reason}"
+                        f_err = f"HTTP {he.code}: {he.reason}"
                 except Exception as e:
-                    fetch_error = str(e)
+                    f_err = str(e)
+
+            return {
+                "prov_id": p_id,
+                "xml_data": x_data,
+                "new_etag": n_etag,
+                "new_last_mod": n_lmod,
+                "fetch_error": f_err,
+            }
+
+        fetched_results: dict[str, dict[str, Any]] = {}
+        if to_fetch:
+            import concurrent.futures
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_fetch))) as pool:
+                futures = {
+                    pool.submit(_fetch_feed_transport, pid, pconf, cetag, clmod): pid
+                    for pid, pconf, cetag, clmod in to_fetch
+                }
+                for fut in concurrent.futures.as_completed(futures):
+                    res = fut.result()
+                    fetched_results[res["prov_id"]] = res
+
+        # 4. Parse, match, and save in deterministic DEFAULT_NEWS_PROVIDERS order
+        for prov_id, prov_conf in DEFAULT_NEWS_PROVIDERS.items():
+            if prov_id in provider_status_dict:
+                continue
+
+            prov_name = str(prov_conf["name"])
+            st_row = prov_states.get(prov_id)
+            last_success = st_row["last_success"] if st_row else None
+
+            fetch_res = fetched_results.get(prov_id)
+            if not fetch_res:
+                continue
+
+            xml_data = fetch_res["xml_data"]
+            new_etag = fetch_res["new_etag"]
+            new_last_mod = fetch_res["new_last_mod"]
+            fetch_error = fetch_res["fetch_error"]
 
             prov_items_count = 0
             if xml_data and not fetch_error:
@@ -2731,9 +3197,7 @@ def refresh_player_news(
                     if news_to_insert:
                         prov_items_count = save_player_news(news_to_insert, db_path=db_path)
                         total_ingested += prov_items_count
-                    # A publisher may revise an existing GUID to name different players.
-                    # Reconcile only GUIDs present in this successful response; older
-                    # stories absent from a rolling feed remain available until expiry.
+
                     with conn:
                         stored = conn.execute(
                             """
@@ -2753,9 +3217,10 @@ def refresh_player_news(
                         conn.executemany("DELETE FROM player_news WHERE id = ?", stale_ids)
                 except Exception as e:
                     fetch_error = str(e)
+
             if fetch_error:
-                new_etag = cached_etag
-                new_last_mod = cached_last_mod
+                new_etag = st_row["etag"] if st_row else None
+                new_last_mod = st_row["last_modified"] if st_row else None
 
             status = "error" if fetch_error else "ok"
             succ_time = now_iso if not fetch_error else last_success
@@ -4821,16 +5286,25 @@ def discover_sleeper_leagues(
     return discovered
 
 
-def sync_sleeper_league(
+def fetch_sleeper_league(
     remote_league_id: str | int,
     my_username: str | None = None,
-    db_path: str = DB_PATH,
     target_league_id: str | None = None,
-) -> dict[str, Any]:
-    """Syncs a Sleeper league's rosters, users, and standings into SQLite."""
+    league_name: str | None = None,
+) -> PreparedLeagueSync:
+    """Fetches and normalizes a Sleeper league's metadata, rosters, and user mappings without saving to SQLite."""
     clean_id = extract_sleeper_league_id(str(remote_league_id))
+    local_lid = target_league_id or f"sleeper_{clean_id}"
     if not clean_id:
-        return {"ok": False, "error": f"Invalid Sleeper league ID '{remote_league_id}'"}
+        return PreparedLeagueSync(
+            league_id=local_lid,
+            name=league_name or f"Sleeper League {remote_league_id}",
+            platform="sleeper",
+            season="2026",
+            discriminator="sleeper",
+            ok=False,
+            error=f"Invalid Sleeper league ID '{remote_league_id}'",
+        )
 
     # 1. Fetch league metadata
     league_url = f"https://api.sleeper.app/v1/league/{clean_id}"
@@ -4839,7 +5313,15 @@ def sync_sleeper_league(
         with urllib.request.urlopen(req, timeout=10) as res:
             lg_data = json.loads(res.read().decode("utf-8"))
     except Exception as e:
-        return {"ok": False, "error": f"Could not fetch Sleeper league {clean_id}: {e}"}
+        return PreparedLeagueSync(
+            league_id=local_lid,
+            name=league_name or f"Sleeper League {clean_id}",
+            platform="sleeper",
+            season="2026",
+            discriminator="sleeper",
+            ok=False,
+            error=f"Could not fetch Sleeper league {clean_id}: {e}",
+        )
 
     # 2. Fetch users
     users_url = f"https://api.sleeper.app/v1/league/{clean_id}/users"
@@ -4864,6 +5346,7 @@ def sync_sleeper_league(
             matching_user_ids.append(uid)
 
     my_user_id = matching_user_ids[0] if len(matching_user_ids) == 1 else None
+
     # 3. Fetch rosters
     rosters_url = f"https://api.sleeper.app/v1/league/{clean_id}/rosters"
     req_r = urllib.request.Request(rosters_url, headers={"User-Agent": "FantasyDrafter/1.1"})
@@ -4871,7 +5354,15 @@ def sync_sleeper_league(
         with urllib.request.urlopen(req_r, timeout=10) as res:
             rosters_data = json.loads(res.read().decode("utf-8"))
     except Exception as e:
-        return {"ok": False, "error": f"Could not fetch Sleeper rosters: {e}"}
+        return PreparedLeagueSync(
+            league_id=local_lid,
+            name=lg_data.get("name") or league_name or f"Sleeper League {clean_id}",
+            platform="sleeper",
+            season=str(lg_data.get("season", "2026")),
+            discriminator="sleeper",
+            ok=False,
+            error=f"Could not fetch Sleeper rosters: {e}",
+        )
 
     load_players_data()
     sleeper_player_dict = load_sleeper_players()
@@ -4905,7 +5396,6 @@ def sync_sleeper_league(
 
         def resolve_player(pid: Any) -> dict[str, Any]:
             pid_str = str(pid).strip()
-            # 1. Lookup in Sleeper player dictionary
             sp = sleeper_player_dict.get(pid_str, {})
             pname = (
                 sp.get("full_name")
@@ -4917,7 +5407,6 @@ def sync_sleeper_league(
                 ppos = "DST"
             pteam = sp.get("team") or "FA"
 
-            # 2. Match against consensus dataset
             if pname:
                 consensus_match = get_player_by_name(pname)
                 if consensus_match:
@@ -4933,7 +5422,6 @@ def sync_sleeper_league(
                     "score": 50,
                 }
 
-            # 3. Fallback to name search directly
             consensus_match = get_player_by_name(pid_str)
             if consensus_match:
                 item = dict(consensus_match)
@@ -5028,8 +5516,6 @@ def sync_sleeper_league(
             }
         )
 
-    # Save league and snapshots
-    local_lid = target_league_id or f"sleeper_{clean_id}"
     new_settings = {
         "platformLeagueId": clean_id,
         "total_rosters": lg_data.get("total_rosters"),
@@ -5038,68 +5524,44 @@ def sync_sleeper_league(
     }
     if my_username:
         new_settings["username"] = my_username
-    existing_list = get_leagues(db_path=db_path)
-    existing_league = next((lg for lg in existing_list if lg.get("id") == local_lid), None)
-    if existing_league and existing_league.get("settings"):
-        merged = dict(existing_league["settings"])
-        merged.update(new_settings)
-        new_settings = merged
 
-    if len(matching_roster_ids) == 1:
-        final_my_team_id = matching_roster_ids[0]
-        final_team_source = "platform"
-    elif (
-        existing_league
-        and existing_league.get("my_team_source") == "user"
-        and existing_league.get("my_team_id")
-    ):
-        final_my_team_id = existing_league["my_team_id"]
-        final_team_source = "user"
-    else:
-        final_my_team_id = None
-        final_team_source = "unverified"
-
-    save_league(
+    return PreparedLeagueSync(
         league_id=local_lid,
+        name=lg_data.get("name") or league_name or f"Sleeper League {clean_id}",
         platform="sleeper",
-        name=lg_data.get("name", "Sleeper League"),
         season=str(lg_data.get("season", "2026")),
+        discriminator="sleeper",
+        ok=True,
+        remote_league_id=clean_id,
         settings=new_settings,
-        my_team_id=final_my_team_id,
-        my_team_source=final_team_source,
-        db_path=db_path,
+        roster_rows=roster_rows,
+        matching_roster_ids=matching_roster_ids,
     )
-    save_roster_snapshots(local_lid, roster_rows, db_path=db_path)
-
-    return {
-        "ok": True,
-        "league_id": local_lid,
-        "remote_league_id": clean_id,
-        "name": lg_data.get("name"),
-        "teams_synced": len(roster_rows),
-        "my_team_id": final_my_team_id,
-        "my_team_source": final_team_source,
-    }
 
 
-def sync_espn_league(
+def fetch_espn_league(
     remote_league_id: str | int,
     season: str | None = None,
     swid: str | None = None,
     espn_s2: str | None = None,
     my_team_id: str | None = None,
-    db_path: str = DB_PATH,
     target_league_id: str | None = None,
-) -> dict[str, Any]:
-    """Syncs an ESPN fantasy football league's rosters, teams, and standings into SQLite.
-
-    Supports both public leagues and private leagues requiring SWID and espn_s2 cookies.
-    """
+    league_name: str | None = None,
+) -> PreparedLeagueSync:
+    """Fetches and normalizes an ESPN league's metadata, rosters, and user mappings without saving to SQLite."""
     clean_id = extract_espn_league_id(str(remote_league_id))
+    local_lid = target_league_id or f"espn_{clean_id}"
     if not clean_id or not clean_id.isdigit():
-        return {"ok": False, "error": f"Invalid ESPN league ID '{remote_league_id}'"}
+        return PreparedLeagueSync(
+            league_id=local_lid,
+            name=league_name or f"ESPN League {remote_league_id}",
+            platform="espn",
+            season="2026",
+            discriminator="espn",
+            ok=False,
+            error=f"Invalid ESPN league ID '{remote_league_id}'",
+        )
 
-    # Determine cookie header if provided
     cookie_parts = []
     if swid:
         clean_swid = str(swid).strip()
@@ -5110,9 +5572,8 @@ def sync_espn_league(
         cookie_parts.append(f"espn_s2={str(espn_s2).strip()}")
     cookie_header = "; ".join(cookie_parts) if cookie_parts else None
 
-    # Probe seasons: requested season first, with fallbacks to adjacent seasons
     req_season = str(season).strip() if season else None
-    current_s = get_current_season(db_path=db_path)
+    current_s = get_current_season()
     try:
         cur_year_int = int(current_s)
     except Exception:
@@ -5149,7 +5610,6 @@ def sync_espn_league(
             last_err = str(e)
             continue
 
-    # If standard endpoint didn't succeed, attempt leagueHistory endpoint
     if not league_data:
         for s_year in seasons_to_check:
             hist_url = (
@@ -5172,11 +5632,27 @@ def sync_espn_league(
         err_hint = f"Could not retrieve ESPN league {clean_id}: {last_err or 'League not found or unauthorized'}"
         if not cookie_header:
             err_hint += ". If this is a private league, please provide SWID and espn_s2 cookies."
-        return {"ok": False, "error": err_hint}
+        return PreparedLeagueSync(
+            league_id=local_lid,
+            name=league_name or f"ESPN League {clean_id}",
+            platform="espn",
+            season=str(actual_season),
+            discriminator="espn",
+            ok=False,
+            error=err_hint,
+        )
 
     teams_data = league_data.get("teams", [])
     if not teams_data:
-        return {"ok": False, "error": f"No teams found in ESPN league {clean_id}"}
+        return PreparedLeagueSync(
+            league_id=local_lid,
+            name=league_name or f"ESPN League {clean_id}",
+            platform="espn",
+            season=str(actual_season),
+            discriminator="espn",
+            ok=False,
+            error=f"No teams found in ESPN league {clean_id}",
+        )
 
     # Member mapping
     members_list = league_data.get("members", [])
@@ -5309,10 +5785,9 @@ def sync_espn_league(
             }
         )
 
-    # Save league and snapshots
-    local_lid = target_league_id or f"espn_{clean_id}"
-    lg_name = league_data.get("settings", {}).get("name") or f"ESPN League {clean_id}"
-
+    lg_name = (
+        league_data.get("settings", {}).get("name") or league_name or f"ESPN League {clean_id}"
+    )
     new_settings = {
         "platformLeagueId": clean_id,
         "espnSwid": swid or "",
@@ -5322,69 +5797,26 @@ def sync_espn_league(
         "roster_settings": league_data.get("settings", {}).get("rosterSettings", {}),
     }
 
-    existing_list = get_leagues(db_path=db_path)
-    existing_league = next((lg for lg in existing_list if lg.get("id") == local_lid), None)
-    if existing_league and existing_league.get("settings"):
-        merged = dict(existing_league["settings"])
-        merged.update(new_settings)
-        new_settings = merged
-
-    if resolved_my_team_id:
-        final_my_team_id = resolved_my_team_id
-        my_team_source = "platform"
-    elif my_team_id is not None:
-        selected_team = str(my_team_id)
-        if not any(str(team.get("id")) == selected_team for team in teams_data):
-            return {
-                "ok": False,
-                "error": f"Selected team {selected_team} is not in ESPN league {clean_id}",
-            }
-        final_my_team_id = selected_team
-        my_team_source = "user"
-    elif (
-        existing_league
-        and existing_league.get("my_team_source") == "user"
-        and any(
-            str(team.get("id")) == str(existing_league.get("my_team_id")) for team in teams_data
-        )
-    ):
-        final_my_team_id = existing_league["my_team_id"]
-        my_team_source = "user"
-    else:
-        final_my_team_id = None
-        my_team_source = "unverified"
-    save_league(
+    return PreparedLeagueSync(
         league_id=local_lid,
-        platform="espn",
         name=lg_name,
+        platform="espn",
         season=str(actual_season),
+        discriminator="espn",
+        ok=True,
+        remote_league_id=clean_id,
         settings=new_settings,
-        my_team_id=final_my_team_id,
-        my_team_source=my_team_source,
-        db_path=db_path,
+        roster_rows=roster_rows,
+        my_team_id=resolved_my_team_id,
+        raw_response={"teams": teams_data, "requested_my_team_id": my_team_id},
     )
-    save_roster_snapshots(local_lid, roster_rows, db_path=db_path)
-
-    return {
-        "ok": True,
-        "league_id": local_lid,
-        "remote_league_id": clean_id,
-        "name": lg_name,
-        "season": str(actual_season),
-        "teams_synced": len(roster_rows),
-        "my_team_id": final_my_team_id,
-        "my_team_source": my_team_source,
-    }
 
 
-def sync_single_league(
+def fetch_single_league(
     league: dict[str, Any],
     draft_state: dict[str, Any] | None = None,
-    db_path: str = DB_PATH,
-) -> dict[str, Any]:
-    """Synchronizes a single league roster snapshot using existing platform functions,
-    returning the per-league status result without throwing unhandled exceptions.
-    """
+) -> PreparedLeagueSync:
+    """Fetches and normalizes a single league independently without SQLite access."""
     lid = str(league.get("id") or "")
     name = str(league.get("name") or "League")
     platform = str(league.get("platform") or "manual").lower()
@@ -5406,108 +5838,427 @@ def sync_single_league(
     my_team_source = league.get("my_team_source")
 
     try:
-        # Handle demo leagues
         if str(lid).startswith("league_demo_"):
-            seed_demo_data(db_path=db_path)
-            return {
-                "ok": True,
-                "league_id": lid,
-                "name": name,
-                "platform": "demo",
-                "status": "synced",
-                "teams_synced": 12,
-            }
+            return PreparedLeagueSync(
+                league_id=lid,
+                name=name,
+                platform="demo",
+                season=season,
+                discriminator="demo",
+                ok=True,
+            )
 
-        # Handle manual leagues
         if platform == "manual":
             if not isinstance(draft_state, dict):
-                return {
-                    "ok": False,
-                    "league_id": lid,
-                    "name": name,
-                    "platform": platform,
-                    "status": "skipped",
-                    "error": "Manual draft state unavailable; re-sync this roster from Draft Board.",
-                }
-            result = ingest_draft_board_rosters(lid, draft_state, db_path=db_path)
-            return {
-                **result,
-                "league_id": lid,
-                "name": name,
-                "platform": platform,
-                "status": "synced" if result.get("ok") else "error",
-            }
+                return PreparedLeagueSync(
+                    league_id=lid,
+                    name=name,
+                    platform=platform,
+                    season=season,
+                    discriminator="manual",
+                    ok=False,
+                    error="Manual draft state unavailable; re-sync this roster from Draft Board.",
+                )
+            return PreparedLeagueSync(
+                league_id=lid,
+                name=name,
+                platform=platform,
+                season=season,
+                discriminator="manual",
+                ok=True,
+                draft_state=draft_state,
+            )
 
         if platform == "sleeper":
             clean_id = extract_sleeper_league_id(remote_id)
             if not clean_id or not clean_id.isdigit():
-                return {
-                    "ok": False,
-                    "league_id": lid,
-                    "name": name,
-                    "platform": platform,
-                    "error": "No valid numeric Sleeper League ID found",
-                }
+                return PreparedLeagueSync(
+                    league_id=lid,
+                    name=name,
+                    platform=platform,
+                    season=season,
+                    discriminator="sleeper",
+                    ok=False,
+                    error="No valid numeric Sleeper League ID found",
+                )
             username = settings.get("username")
             if not username and my_team_id and not str(my_team_id).isdigit():
                 username = str(my_team_id)
-            res = sync_sleeper_league(
+            return fetch_sleeper_league(
                 clean_id,
                 my_username=username,
                 target_league_id=lid,
-                db_path=db_path,
+                league_name=name,
             )
-            if isinstance(res, dict):
-                res.setdefault("league_id", lid)
-                res.setdefault("name", name)
-                res.setdefault("platform", platform)
-                return res
-            return {"ok": True, "league_id": lid, "name": name, "platform": platform}
 
         if platform == "espn":
             clean_id = extract_espn_league_id(remote_id)
             if not clean_id or not clean_id.isdigit():
-                return {
-                    "ok": False,
-                    "league_id": lid,
-                    "name": name,
-                    "platform": platform,
-                    "error": "No valid numeric ESPN League ID found",
-                }
+                return PreparedLeagueSync(
+                    league_id=lid,
+                    name=name,
+                    platform=platform,
+                    season=season,
+                    discriminator="espn",
+                    ok=False,
+                    error="No valid numeric ESPN League ID found",
+                )
             swid = settings.get("espnSwid") or settings.get("swid")
             espn_s2 = settings.get("espnS2")
             verified_team_id = my_team_id if my_team_source == "user" else None
-            res = sync_espn_league(
+            return fetch_espn_league(
                 clean_id,
                 season=season,
                 swid=swid,
                 espn_s2=espn_s2,
                 my_team_id=verified_team_id,
                 target_league_id=lid,
-                db_path=db_path,
+                league_name=name,
             )
-            if isinstance(res, dict):
-                res.setdefault("league_id", lid)
-                res.setdefault("name", name)
-                res.setdefault("platform", platform)
-                return res
-            return {"ok": True, "league_id": lid, "name": name, "platform": platform}
 
-        return {
-            "ok": False,
-            "league_id": lid,
-            "name": name,
-            "platform": platform,
-            "error": f"Unsupported platform '{platform}'",
-        }
+        return PreparedLeagueSync(
+            league_id=lid,
+            name=name,
+            platform=platform,
+            season=season,
+            discriminator="error",
+            ok=False,
+            error=f"Unsupported platform '{platform}'",
+        )
     except Exception as e:
+        return PreparedLeagueSync(
+            league_id=lid,
+            name=name,
+            platform=platform,
+            season=season,
+            discriminator="error",
+            ok=False,
+            error=str(e),
+        )
+
+
+def persist_prepared_sync(
+    prepared: PreparedLeagueSync,
+    db_path: str = DB_PATH,
+) -> dict[str, Any]:
+    """Persists a prepared league sync result serially into SQLite, preserving user selections."""
+    if not prepared.ok and prepared.discriminator == "error":
+        return {
+            "ok": False,
+            "league_id": prepared.league_id,
+            "name": prepared.name,
+            "platform": prepared.platform,
+            "error": prepared.error,
+        }
+
+    if prepared.discriminator == "demo":
+        seed_demo_data(db_path=db_path)
+        return {
+            "ok": True,
+            "league_id": prepared.league_id,
+            "name": prepared.name,
+            "platform": "demo",
+            "status": "synced",
+            "teams_synced": 12,
+        }
+
+    if prepared.discriminator == "manual":
+        if not prepared.ok:
+            return {
+                "ok": False,
+                "league_id": prepared.league_id,
+                "name": prepared.name,
+                "platform": "manual",
+                "status": "skipped",
+                "error": prepared.error,
+            }
+        result = ingest_draft_board_rosters(
+            prepared.league_id, prepared.draft_state or {}, db_path=db_path
+        )
+        return {
+            **result,
+            "league_id": prepared.league_id,
+            "name": prepared.name,
+            "platform": "manual",
+            "status": "synced" if result.get("ok") else "error",
+        }
+
+    if prepared.discriminator == "sleeper":
+        if not prepared.ok:
+            return {
+                "ok": False,
+                "league_id": prepared.league_id,
+                "name": prepared.name,
+                "platform": "sleeper",
+                "error": prepared.error,
+            }
+
+        existing_list = get_leagues(db_path=db_path)
+        existing_league = next(
+            (lg for lg in existing_list if lg.get("id") == prepared.league_id), None
+        )
+        new_settings = dict(prepared.settings or {})
+        if existing_league and existing_league.get("settings"):
+            merged = dict(existing_league["settings"])
+            merged.update(new_settings)
+            new_settings = merged
+
+        matching_ids = prepared.matching_roster_ids or []
+        if len(matching_ids) == 1:
+            final_my_team_id = matching_ids[0]
+            final_team_source = "platform"
+        elif (
+            existing_league
+            and existing_league.get("my_team_source") == "user"
+            and existing_league.get("my_team_id")
+        ):
+            final_my_team_id = existing_league["my_team_id"]
+            final_team_source = "user"
+        else:
+            final_my_team_id = None
+            final_team_source = "unverified"
+
+        save_league(
+            league_id=prepared.league_id,
+            platform="sleeper",
+            name=prepared.name,
+            season=prepared.season,
+            settings=new_settings,
+            my_team_id=final_my_team_id,
+            my_team_source=final_team_source,
+            db_path=db_path,
+        )
+        save_roster_snapshots(prepared.league_id, prepared.roster_rows or [], db_path=db_path)
+        return {
+            "ok": True,
+            "league_id": prepared.league_id,
+            "remote_league_id": prepared.remote_league_id,
+            "name": prepared.name,
+            "platform": "sleeper",
+            "teams_synced": len(prepared.roster_rows or []),
+            "my_team_id": final_my_team_id,
+            "my_team_source": final_team_source,
+        }
+
+    if prepared.discriminator == "espn":
+        if not prepared.ok:
+            return {
+                "ok": False,
+                "league_id": prepared.league_id,
+                "name": prepared.name,
+                "platform": "espn",
+                "error": prepared.error,
+            }
+
+        existing_list = get_leagues(db_path=db_path)
+        existing_league = next(
+            (lg for lg in existing_list if lg.get("id") == prepared.league_id), None
+        )
+        new_settings = dict(prepared.settings or {})
+        if existing_league and existing_league.get("settings"):
+            merged = dict(existing_league["settings"])
+            merged.update(new_settings)
+            new_settings = merged
+
+        teams_data = (prepared.raw_response or {}).get("teams", [])
+        resolved_my_team_id = prepared.my_team_id
+        requested_my_team_id = (
+            (prepared.raw_response or {}).get("requested_my_team_id")
+            if prepared.raw_response
+            else None
+        )
+
+        if resolved_my_team_id:
+            final_my_team_id = resolved_my_team_id
+            my_team_source = "platform"
+        elif requested_my_team_id is not None:
+            selected_team = str(requested_my_team_id)
+            if not any(str(team.get("id")) == selected_team for team in teams_data):
+                return {
+                    "ok": False,
+                    "league_id": prepared.league_id,
+                    "name": prepared.name,
+                    "platform": "espn",
+                    "error": f"Selected team {selected_team} is not in ESPN league {prepared.remote_league_id}",
+                }
+            final_my_team_id = selected_team
+            my_team_source = "user"
+        elif (
+            existing_league
+            and existing_league.get("my_team_source") == "user"
+            and any(
+                str(team.get("id")) == str(existing_league.get("my_team_id")) for team in teams_data
+            )
+        ):
+            final_my_team_id = existing_league["my_team_id"]
+            my_team_source = "user"
+        else:
+            final_my_team_id = None
+            my_team_source = "unverified"
+
+        save_league(
+            league_id=prepared.league_id,
+            platform="espn",
+            name=prepared.name,
+            season=prepared.season,
+            settings=new_settings,
+            my_team_id=final_my_team_id,
+            my_team_source=my_team_source,
+            db_path=db_path,
+        )
+        save_roster_snapshots(prepared.league_id, prepared.roster_rows or [], db_path=db_path)
+        return {
+            "ok": True,
+            "league_id": prepared.league_id,
+            "remote_league_id": prepared.remote_league_id,
+            "name": prepared.name,
+            "platform": "espn",
+            "season": prepared.season,
+            "teams_synced": len(prepared.roster_rows or []),
+            "my_team_id": final_my_team_id,
+            "my_team_source": my_team_source,
+        }
+
+    return {
+        "ok": False,
+        "league_id": prepared.league_id,
+        "name": prepared.name,
+        "platform": prepared.platform,
+        "error": f"Unsupported platform '{prepared.platform}'",
+    }
+
+
+def sync_sleeper_league(
+    remote_league_id: str | int,
+    my_username: str | None = None,
+    db_path: str = DB_PATH,
+    target_league_id: str | None = None,
+) -> dict[str, Any]:
+    """Syncs a Sleeper league's rosters, users, and standings into SQLite."""
+    prep = fetch_sleeper_league(
+        remote_league_id,
+        my_username=my_username,
+        target_league_id=target_league_id,
+    )
+    if not prep.ok:
+        return {"ok": False, "error": prep.error or "Failed to sync Sleeper league"}
+    return persist_prepared_sync(prep, db_path=db_path)
+
+
+def sync_espn_league(
+    remote_league_id: str | int,
+    season: str | None = None,
+    swid: str | None = None,
+    espn_s2: str | None = None,
+    my_team_id: str | None = None,
+    db_path: str = DB_PATH,
+    target_league_id: str | None = None,
+) -> dict[str, Any]:
+    """Syncs an ESPN fantasy football league's rosters, teams, and standings into SQLite.
+
+    Supports both public leagues and private leagues requiring SWID and espn_s2 cookies.
+    """
+    prep = fetch_espn_league(
+        remote_league_id,
+        season=season,
+        swid=swid,
+        espn_s2=espn_s2,
+        my_team_id=my_team_id,
+        target_league_id=target_league_id,
+    )
+    if not prep.ok:
+        return {"ok": False, "error": prep.error or "Failed to sync ESPN league"}
+    return persist_prepared_sync(prep, db_path=db_path)
+
+
+def sync_single_league(
+    league: dict[str, Any],
+    draft_state: dict[str, Any] | None = None,
+    db_path: str = DB_PATH,
+) -> dict[str, Any]:
+    """Synchronizes a single league roster snapshot using existing platform functions,
+    returning the per-league status result without throwing unhandled exceptions.
+    """
+    try:
+        prep = fetch_single_league(league, draft_state=draft_state)
+        res = persist_prepared_sync(prep, db_path=db_path)
+        res.setdefault("platform", prep.platform)
+        res.setdefault("league_id", prep.league_id)
+        res.setdefault("name", prep.name)
+        return res
+    except Exception as e:
+        lid = str(league.get("id") or "")
         return {
             "ok": False,
             "league_id": lid,
-            "name": name,
-            "platform": platform,
+            "name": str(league.get("name") or lid),
+            "platform": str(league.get("platform") or "manual"),
             "error": str(e),
         }
+
+
+def sync_portfolio_leagues(
+    leagues: list[dict[str, Any]],
+    manual_drafts: dict[str, Any] | None = None,
+    db_path: str = DB_PATH,
+) -> list[dict[str, Any]]:
+    """Synchronizes an ordered list of leagues concurrently using at most 4 workers,
+    persisting results serially into SQLite, and returning one status dict per league in input order.
+    """
+    if not leagues:
+        return []
+
+    drafts = manual_drafts or {}
+    import concurrent.futures
+
+    max_w = min(4, len(leagues))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
+        futures = {
+            pool.submit(
+                fetch_single_league,
+                lg,
+                draft_state=drafts.get(str(lg.get("id", ""))),
+            ): idx
+            for idx, lg in enumerate(leagues)
+        }
+        ordered_prepared: list[PreparedLeagueSync | None] = [None] * len(leagues)
+        for fut in concurrent.futures.as_completed(futures):
+            idx = futures[fut]
+            try:
+                ordered_prepared[idx] = fut.result()
+            except Exception as exc:
+                lg = leagues[idx]
+                lid = str(lg.get("id", ""))
+                ordered_prepared[idx] = PreparedLeagueSync(
+                    league_id=lid,
+                    name=str(lg.get("name") or lid),
+                    platform=str(lg.get("platform") or "manual"),
+                    season=str(lg.get("season") or "2026"),
+                    discriminator="error",
+                    ok=False,
+                    error=str(exc),
+                )
+
+    results: list[dict[str, Any]] = []
+    for prep in ordered_prepared:
+        if prep is None:
+            continue
+        try:
+            status = persist_prepared_sync(prep, db_path=db_path)
+            status.setdefault("platform", prep.platform)
+            status.setdefault("league_id", prep.league_id)
+            status.setdefault("name", prep.name)
+        except Exception as exc:
+            status = {
+                "ok": False,
+                "league_id": prep.league_id,
+                "name": prep.name,
+                "platform": prep.platform,
+                "error": str(exc),
+            }
+        results.append(status)
+
+    return results
 
 
 # ==============================================================================
@@ -6273,7 +7024,8 @@ def get_player_details(
     conn = get_db_connection(db_path)
 
     # 1. Base player metadata
-    players_cache = load_players_data()
+    ds = get_dataset_snapshot()
+    players_cache = ds.players
     base_player = next(
         (p for p in players_cache if normalize_name(p.get("name", "")) == norm_target),
         None,
@@ -6493,7 +7245,7 @@ def get_player_details(
         }
 
     # 4. Depth Chart & Positional Room
-    depth_charts = _DEPTH_CHARTS_CACHE or {}
+    depth_charts = ds.depth_charts or {}
     t_depth = depth_charts.get(p_team, {})
     pos_key = p_pos.lower()
     if pos_key in ("dst", "def"):
@@ -6528,20 +7280,28 @@ def get_player_details(
 
     enriched_room: list[dict[str, Any]] = []
     my_depth_rank = None
+    room_names = [str(rp.get("name") or "") for rp in room_players if rp.get("name")]
+    stats_by_name: dict[str, sqlite3.Row] = {}
+    if room_names:
+        placeholders = ",".join("?" for _ in room_names)
+        cur = conn.execute(
+            f"""
+            SELECT player_name, sum(off_snp) as total_snaps, avg(snap_pct) as avg_pct
+            FROM player_game_logs
+            WHERE season=2026 AND player_name IN ({placeholders})
+            GROUP BY player_name
+            """,
+            room_names,
+        )
+        stats_by_name = {r["player_name"]: r for r in cur.fetchall()}
+
     for rp in room_players:
         rp_name = str(rp.get("name") or "")
         rp_rank = rp.get("rank")
         if normalize_name(rp_name) == norm_target:
             my_depth_rank = rp_rank
 
-        s_row = conn.execute(
-            """
-            SELECT sum(off_snp) as total_snaps, avg(snap_pct) as avg_pct
-            FROM player_game_logs
-            WHERE season=2026 AND player_name=?
-        """,
-            (rp_name,),
-        ).fetchone()
+        s_row = stats_by_name.get(rp_name)
         snaps_val = float(s_row["total_snaps"] or 0.0) if s_row else 0.0
         pct_val = round(float(s_row["avg_pct"] or 0.0), 1) if s_row else 0.0
         enriched_room.append(
@@ -6599,20 +7359,40 @@ def get_player_details(
         else set()
     )
 
+    # Batch fetch all newest snapshot rows for all included leagues
+    rosters_by_league: dict[str, list[dict[str, Any]]] = {}
+    included_ids = [str(lg["id"]) for lg in owned_index["included_leagues"] if lg.get("id")]
+    if included_ids:
+        placeholders = ",".join("?" for _ in included_ids)
+        snap_rows = conn.execute(
+            f"""
+            WITH latest_snaps AS (
+                SELECT league_id, MAX(snapshot_date) AS max_date
+                FROM roster_snapshots
+                WHERE league_id IN ({placeholders})
+                GROUP BY league_id
+            )
+            SELECT r.league_id, r.team_id, r.team_name, r.owner_name,
+                   r.wins, r.losses,
+                   r.starters_json, r.bench_json, r.taxi_json, r.ir_json
+            FROM roster_snapshots r
+            JOIN latest_snaps ls ON r.league_id = ls.league_id AND r.snapshot_date = ls.max_date
+            WHERE r.league_id IN ({placeholders})
+            ORDER BY r.league_id, r.team_id ASC
+            """,
+            included_ids + included_ids,
+        ).fetchall()
+        for sr in snap_rows:
+            d = dict(sr)
+            rosters_by_league.setdefault(str(d["league_id"]), []).append(d)
+
     if owned_p:
         for ol in owned_p.get("leagues", []):
-            lid = ol["id"]
+            lid = str(ol["id"])
             lg_meta = included_league_map.get(lid, {})
-            rec_cur = conn.execute(
-                """
-                SELECT wins, losses FROM roster_snapshots
-                WHERE league_id = ? AND team_id = ? AND snapshot_date = (
-                    SELECT max(snapshot_date) FROM roster_snapshots WHERE league_id = ?
-                )
-                """,
-                (lid, str(lg_meta.get("my_team_id")), lid),
-            )
-            rec_row = rec_cur.fetchone()
+            my_tid = str(lg_meta.get("my_team_id"))
+            league_rows = rosters_by_league.get(lid, [])
+            rec_row = next((r for r in league_rows if str(r["team_id"]) == my_tid), None)
             wins = rec_row["wins"] if rec_row else 0
             losses = rec_row["losses"] if rec_row else 0
             slot_str = ol.get("slot") or "Starter"
@@ -6629,23 +7409,14 @@ def get_player_details(
 
     # For other verified included leagues, check opponents or waivers (unverified leagues are excluded):
     for lg in owned_index["included_leagues"]:
-        lid = lg["id"]
+        lid = str(lg["id"])
         if lid in ambiguous_leagues:
             continue
-        if owned_p and any(ol["id"] == lid for ol in owned_p.get("leagues", [])):
+        if owned_p and any(str(ol["id"]) == lid for ol in owned_p.get("leagues", [])):
             continue
-        snap_cur = conn.execute(
-            """
-            SELECT * FROM roster_snapshots
-            WHERE league_id = ? AND snapshot_date = (
-                SELECT max(snapshot_date) FROM roster_snapshots WHERE league_id = ?
-            )
-            """,
-            (lid, lid),
-        )
-        rosters = [dict(r) for r in snap_cur.fetchall()]
+        league_rosters = rosters_by_league.get(lid, [])
         found_in_league = False
-        for r in rosters:
+        for r in league_rosters:
             tid = str(r["team_id"])
             if tid == str(lg.get("my_team_id")):
                 continue
@@ -6733,8 +7504,10 @@ def get_player_details(
     news_list = []
     for n in news_rows:
         item = dict(n)
+        item.pop("player_name_normalized", None)
         item["leagues"] = player_leagues
         news_list.append(item)
+
     # 7. Deep Links
     q_name = urllib.parse.quote_plus(p_name)
     links = {

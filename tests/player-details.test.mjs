@@ -1974,6 +1974,26 @@ print(json.dumps({
     'Renders depth tab content on cache hit',
   );
   context.closePlayerModal();
+
+  // Phase 3 R13: Batched Dossier Assembly Verification
+  const r13ProbeScript = `
+import json, sys, os
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+db = os.environ["TEST_DB"]
+dossier = mgr.get_player_details("Baker Mayfield", db_path=db)
+no_leaked_col = all("player_name_normalized" not in item for item in dossier.get("news", []))
+print(json.dumps({
+    "has_dossier": bool(dossier.get("depth_chart")),
+    "no_leaked_col": no_leaked_col,
+    "has_portfolio": "portfolio" in dossier,
+}))
+`;
+  const r13Res = pyRunner(r13ProbeScript);
+  assert(r13Res.has_dossier, 'R13: Batched dossier retrieves depth chart and stats');
+  assert(r13Res.no_leaked_col, 'R13: Dossier news items do not leak player_name_normalized column');
+  assert(r13Res.has_portfolio, 'R13: Dossier contains portfolio matrix');
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }

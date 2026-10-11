@@ -888,6 +888,11 @@ from scripts import in_season_manager as mgr
 
 with tempfile.TemporaryDirectory(prefix='r07-selection-') as td:
     db = os.path.join(td, 'selection.db')
+    mgr.PLAYERS_JSON = os.path.join(td, 'players.json')
+    def set_pool(players):
+        with open(mgr.PLAYERS_JSON, 'w', encoding='utf-8') as f:
+            json.dump({'players': players}, f)
+        mgr.invalidate_player_dataset()
     mgr.init_db(db)
     mgr.save_league(
         'lg1', 'manual', 'Dynasty 1',
@@ -909,8 +914,7 @@ with tempfile.TemporaryDirectory(prefix='r07-selection-') as td:
         {'id': 'p3', 'name': 'Player Three', 'pos': 'TE', 'team': 'NYJ', 'dynSF': 30, 'dyn1QB': 30, 'redraft': 30},
         {'id': 'p_zero', 'name': 'Player Rank Zero', 'pos': 'QB', 'team': 'BAL', 'adp': 0},
     ]
-    mgr._PLAYERS_CACHE = pool
-    mgr._PLAYER_BY_NAME = {mgr.normalize_name(p['name']): p for p in pool}
+    set_pool(pool)
 
     res_1 = mgr.get_waiver_matrix(limit=1, db_path=db)
     res_2 = mgr.get_waiver_matrix(limit=2, db_path=db)
@@ -958,8 +962,7 @@ with tempfile.TemporaryDirectory(prefix='r07-selection-') as td:
         {'id': 'tie_a', 'name': 'Tie High Avail', 'pos': 'WR', 'team': 'NE', 'dynSF': 25, 'dyn1QB': 25, 'redraft': 25},
         {'id': 'tie_b', 'name': 'Rostered B', 'pos': 'WR', 'team': 'MIA', 'dynSF': 25, 'dyn1QB': 25, 'redraft': 25},
     ]
-    mgr._PLAYERS_CACHE = tie_pool
-    mgr._PLAYER_BY_NAME = {mgr.normalize_name(p['name']): p for p in tie_pool}
+    set_pool(tie_pool)
 
     tie_normal = mgr.get_waiver_matrix(limit=3, needs_only=False, db_path=db)
     tie_needs = mgr.get_waiver_matrix(limit=3, needs_only=True, db_path=db)
@@ -1079,6 +1082,11 @@ from scripts import in_season_manager as mgr
 
 with tempfile.TemporaryDirectory(prefix='r07-needs-') as td:
     db = os.path.join(td, 'needs.db')
+    mgr.PLAYERS_JSON = os.path.join(td, 'players.json')
+    def set_pool(players):
+        with open(mgr.PLAYERS_JSON, 'w', encoding='utf-8') as f:
+            json.dump({'players': players}, f)
+        mgr.invalidate_player_dataset()
     mgr.init_db(db)
 
     mgr.save_league(
@@ -1124,8 +1132,7 @@ with tempfile.TemporaryDirectory(prefix='r07-needs-') as td:
         {'id': 'ir_guy', 'name': 'IR Veteran', 'pos': 'RB', 'team': 'BAL', 'dynSF': 80, 'redraft': 80},
         {'id': 'owned_star', 'name': 'Ken Walker', 'pos': 'RB', 'team': 'SEA', 'bye': 10, 'dynSF': 15, 'redraft': 15},
     ]
-    mgr._PLAYERS_CACHE = pool
-    mgr._PLAYER_BY_NAME = {mgr.normalize_name(p['name']): p for p in pool}
+    set_pool(pool)
 
     res1 = mgr.get_waiver_matrix(league_id='lg_dyn', db_path=db)
     wr9_rec = next(r for r in res1 if r['player']['id'] == 'cand_wr_bye9')
@@ -1270,14 +1277,12 @@ with tempfile.TemporaryDirectory(prefix='r07-needs-') as td:
         [{'team_id': 'mine', 'starters': [{'name': 'Injured QB', 'pos': 'QB', 'injury': {'status': 'OUT'}}], 'bench': []}],
         snapshot_date='2026-09-01', db_path=db
      )
-    mgr._PLAYERS_CACHE = [{'id': 'qb1', 'name': 'Test QB', 'pos': 'QB', 'dynSF': 10, 'redraft': 10}]
-    mgr._PLAYER_BY_NAME = {'test qb': mgr._PLAYERS_CACHE[0]}
+    set_pool([{'id': 'qb1', 'name': 'Test QB', 'pos': 'QB', 'dynSF': 10, 'redraft': 10}])
     res_fallback_team = mgr.get_waiver_matrix(league_id='lg_fallback', db_path=db)
     fallback_needs = res_fallback_team[0]['need_matches'] if res_fallback_team else []
 
     # Mixed format isolation and override
-    mgr._PLAYERS_CACHE = [{'id': 'p_mix', 'name': 'Player Mix', 'pos': 'RB', 'dynSF': 12, 'dyn1QB': 25, 'redraft': 45}]
-    mgr._PLAYER_BY_NAME = {'player mix': mgr._PLAYERS_CACHE[0]}
+    set_pool([{'id': 'p_mix', 'name': 'Player Mix', 'pos': 'RB', 'dynSF': 12, 'dyn1QB': 25, 'redraft': 45}])
     red_single = mgr.get_waiver_matrix(league_id='lg_red', format_key='dyn_sf', db_path=db)
     dyn_all = mgr.get_waiver_matrix(format_key='dyn_sf', db_path=db)
     red_all = mgr.get_waiver_matrix(format_key='red_ppr', db_path=db)
@@ -1311,8 +1316,7 @@ with tempfile.TemporaryDirectory(prefix='r07-needs-') as td:
     all_needs_candidate = [
         {'id': 'all_needs_rb', 'name': 'All Needs RB', 'pos': 'RB', 'team': 'SEA', 'bye': 9, 'dynSF': 50, 'redraft': 50}
     ]
-    mgr._PLAYERS_CACHE = all_needs_candidate
-    mgr._PLAYER_BY_NAME = {'all needs rb': all_needs_candidate[0]}
+    set_pool(all_needs_candidate)
     all_needs_res = mgr.get_waiver_matrix(league_id='lg_all_needs', db_path=db)
     full_ordered_matches = [
         {'type': m['type'], 'tag': m['tag']}

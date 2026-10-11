@@ -10,6 +10,8 @@ import gzip
 import io
 import json
 import zlib
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -73,9 +75,119 @@ with patch.object(client, 'fetch_with_curl', return_value=('{bad json', None)):
 
 players = [{'name': 'Justin Jefferson', 'team': 'MIN', 'injury': {'code': 'O'}}, {'name': 'Josh Allen', 'team': 'BUF', 'injury': None}]
 existing = {'MIN': {'qb': [{'name': 'Existing'}]}}
-with patch.dict(depth.ESPN_TEAM_MAP, {'MIN': 'min', 'BUF': 'buf'}, clear=True), patch.object(depth, 'fetch_team_depth_chart', side_effect=[RuntimeError('offline'), {'qb': [{'name': 'New'}]}]), patch('builtins.print'):
+
+def mock_identity_depth_fetch(team_abbr, espn_code, lookup_exact, lookup_name):
+    if team_abbr == 'MIN':
+        raise RuntimeError('offline')
+    return {'qb': [{'name': 'New'}]}
+
+with patch.dict(depth.ESPN_TEAM_MAP, {'MIN': 'min', 'BUF': 'buf'}, clear=True), patch.object(depth, 'fetch_team_depth_chart', side_effect=mock_identity_depth_fetch), patch('builtins.print'):
     charts = depth.fetch_all_depth_charts(players, verbose=False, existing_depth_charts=existing)
 
+# Controlled depth overlap & worker bound probe (R16d)
+four_entered_event = threading.Event()
+release_event = threading.Event()
+active_depth_workers = 0
+max_depth_workers = 0
+total_entered = 0
+fifth_entered_before_release = False
+depth_track_lock = threading.Lock()
+
+def controlled_depth_worker(team_abbr, espn_code, lookup_exact, lookup_name):
+    global active_depth_workers, max_depth_workers, total_entered, fifth_entered_before_release
+    with depth_track_lock:
+        active_depth_workers += 1
+        total_entered += 1
+        if active_depth_workers > max_depth_workers:
+            max_depth_workers = active_depth_workers
+        if total_entered == 4:
+            four_entered_event.set()
+        elif total_entered > 4 and not release_event.is_set():
+            fifth_entered_before_release = True
+
+    # Hold until orchestrator verifies fifth worker was not entered
+    release_event.wait(timeout=5.0)
+
+    with depth_track_lock:
+        active_depth_workers -= 1
+    return {'qb': [{'name': f'QB_{team_abbr}'}]}
+
+# Use 5 teams (>4) to prove 4 concurrent workers overlap and 5th is held until release
+sample_teams = {'ARI': 'ari', 'ATL': 'atl', 'BAL': 'bal', 'BUF': 'buf', 'CAR': 'car'}
+sync_future_result = {}
+def run_fetch():
+    with patch.dict(depth.ESPN_TEAM_MAP, sample_teams, clear=True), patch.object(depth, 'fetch_team_depth_chart', side_effect=controlled_depth_worker), patch('builtins.print'):
+        sync_future_result['charts'] = depth.fetch_all_depth_charts(players, verbose=False)
+
+fetch_thread = threading.Thread(target=run_fetch)
+fetch_thread.start()
+
+# Wait for 4 workers to enter and hold
+assert four_entered_event.wait(timeout=5.0), 'four depth fetches did not enter'
+with depth_track_lock:
+    fifth_blocked_until_release = (total_entered == 4) and not fifth_entered_before_release
+
+# Release gate and join
+release_event.set()
+fetch_thread.join(timeout=5.0)
+overlap_charts = sync_future_result.get('charts', {})
+overlap_order = list(overlap_charts.keys())
+
+# Fake-clock reservation spacing probe (R16d)
+fake_clock_time = 1000.0
+def fake_monotonic():
+    return fake_clock_time
+
+depth_sleep_calls = []
+lock_released_during_sleep = []
+
+def fake_sleep(duration):
+    # Prove pacing lock was released before sleeping by acquiring it non-blocking
+    acquired = depth._PACING_LOCK.acquire(blocking=False)
+    if not acquired:
+        lock_released_during_sleep.append(False)
+    else:
+        lock_released_during_sleep.append(True)
+        depth._PACING_LOCK.release()
+    depth_sleep_calls.append(duration)
+
+with patch.object(depth.time, 'monotonic', side_effect=fake_monotonic), patch.object(depth.time, 'sleep', side_effect=fake_sleep):
+    depth._next_allowed_start = 1000.0
+    res1, _ = depth._reserve_depth_chart_start()
+    res2, _ = depth._reserve_depth_chart_start()
+    res3, _ = depth._reserve_depth_chart_start()
+    fake_clock_time = 1005.0
+    res4, _ = depth._reserve_depth_chart_start()
+
+    fake_clock_time = 2000.0
+    depth._next_allowed_start = 2000.0
+    pace1 = depth._pace_depth_chart_request()
+    pace2 = depth._pace_depth_chart_request()
+
+# Reset _next_allowed_start to 0.0 for subsequent real-clock calls
+depth._next_allowed_start = 0.0
+# Full 32-team map order and fallback verification (R16d)
+full_32_existing = {'KC': {'qb': [{'name': 'Mahomes Existing'}]}}
+
+def mock_all32_fetch(team_abbr, espn_code, lookup_exact, lookup_name):
+    if team_abbr == 'KC':
+        raise RuntimeError('KC network error')
+    if team_abbr == 'DET':
+        raise RuntimeError('DET network error')
+    return {'qb': [{'name': f'QB_{team_abbr}'}], 'rb': [], 'wr': {'wr1': [], 'wr2': [], 'wr3': []}, 'te': [], 'pk': []}
+
+with patch.object(depth, 'fetch_team_depth_chart', side_effect=mock_all32_fetch), patch('builtins.print'):
+    all32_charts = depth.fetch_all_depth_charts(players, verbose=False, existing_depth_charts=full_32_existing)
+
+all32_keys = list(all32_charts.keys())
+expected_keys = list(depth.ESPN_TEAM_MAP.keys())
+all32_order_matches = (all32_keys == expected_keys)
+kc_retained = (all32_charts.get('KC') == full_32_existing['KC'])
+det_empty_fallback = (
+    all32_charts.get('DET', {}).get('qb') == [] and
+    'updated' in all32_charts.get('DET', {}) and
+    'wr' in all32_charts.get('DET', {})
+)
 with patch.object(depth, 'fetch_espn_json', return_value={'depthchart': [{'positions': {'qb': {'athletes': [{'displayName': 'Justin Jefferson', 'id': '42'}]}}}]}):
     lookup_exact, lookup_name = depth.build_player_lookup(players)
     parsed_chart = depth.fetch_team_depth_chart('MIN', 'min', lookup_exact, lookup_name)
@@ -125,6 +237,18 @@ print(json.dumps({
     'refresh_ok': refresh_ok, 'refresh_success_body': refresh_success_body,
     'refresh_failed': refresh_failed, 'refresh_failure_body': refresh_failure_body,
     'update_command': update_command,
+    'depth_overlap_succeeded': len(overlap_charts) == 5,
+    'fifth_blocked_until_release': fifth_blocked_until_release,
+    'max_depth_workers': max_depth_workers,
+    'overlap_order': overlap_order,
+    'res1': res1, 'res2': res2, 'res3': res3, 'res4': res4,
+    'pace1': pace1, 'pace2': pace2,
+    'depth_sleep_calls': depth_sleep_calls,
+    'lock_released_during_sleep': lock_released_during_sleep,
+    'all32_count': len(all32_charts),
+    'all32_order_matches': all32_order_matches,
+    'kc_retained': kc_retained,
+    'det_empty_fallback': det_empty_fallback,
 }))
 `;
 
@@ -178,6 +302,51 @@ if (run.status === 0) {
     result.depth_charts.BUF,
     { qb: [{ name: 'New' }] },
     'Other teams still receive refreshed depth charts',
+  );
+  assert(
+    result.depth_overlap_succeeded,
+    'Controlled depth chart fetchers overlap concurrently across workers',
+  );
+  assert(
+    result.fifth_blocked_until_release,
+    'Fifth depth chart worker is blocked until initial four are released',
+  );
+  assert(result.max_depth_workers <= 4, 'Depth chart concurrency obeys max-four worker bound');
+  eq(
+    result.overlap_order,
+    ['ARI', 'ATL', 'BAL', 'BUF', 'CAR'],
+    'Controlled fetch results match exact team map order',
+  );
+  eq(Number(result.res1.toFixed(4)), 1000.08, 'First reservation includes initial 0.08s pacing');
+  eq(Number(result.res2.toFixed(4)), 1000.16, 'Second reservation spaced by 0.08s');
+  eq(Number(result.res3.toFixed(4)), 1000.24, 'Third reservation spaced by 0.08s');
+  eq(
+    Number(result.res4.toFixed(4)),
+    1005.08,
+    'Reservation past interval includes initial pacing from clock',
+  );
+  assert(
+    Number((result.pace2 - result.pace1).toFixed(4)) >= 0.08,
+    'Paced depth requests maintain >= 0.08s spacing',
+  );
+  assert(
+    result.depth_sleep_calls.length > 0 && Number(result.depth_sleep_calls[0].toFixed(4)) >= 0.08,
+    'First paced depth request sleeps for initial delay',
+  );
+  assert(
+    result.lock_released_during_sleep.length > 0 &&
+      result.lock_released_during_sleep.every(Boolean),
+    'Pacing lock was confirmed released during sleep calls',
+  );
+  eq(result.all32_count, 32, 'Depth charts fetched for all 32 teams');
+  assert(
+    result.all32_order_matches,
+    'Depth chart dictionary keys preserve exact ESPN_TEAM_MAP order',
+  );
+  assert(result.kc_retained, 'Failed team with prior chart retains existing depth chart');
+  assert(
+    result.det_empty_fallback,
+    'Failed team without prior chart falls back to empty chart structure',
   );
   eq(
     result.parsed_qb[0],

@@ -247,6 +247,79 @@ print(json.dumps({
   assert(res4.hasSyncManagerLeague, 'window.syncManagerLeague is defined');
   assert(res4.hasSyncDirectSleeperLeague, 'window.syncDirectSleeperLeague is defined');
   assert(res4.hasImportDiscovered, 'window.importDiscoveredSleeperLeague is defined');
+
+  // 5. Phase 3 R16a Real Sleeper Sync Boundary & Persistence
+  const preparedSleeperScript = `
+import json, sys, os
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+db = os.environ["TEST_DB"]
+bad_res = mgr.sync_sleeper_league("invalid_id", db_path=db)
+bad_ok = (not bad_res.get("ok"))
+
+def mock_urlopen(req, timeout=10):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    class DummyResp:
+        def __init__(self, data):
+            self.data = data
+        def read(self):
+            return self.data.encode("utf-8")
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+
+    if url.endswith("/users"):
+        return DummyResp(json.dumps([{"user_id": "u1", "display_name": "owner_alpha"}]))
+    elif url.endswith("/rosters"):
+        return DummyResp(json.dumps([{
+            "roster_id": 1,
+            "owner_id": "u1",
+            "starters": ["4984"],
+            "players": ["4984"],
+            "settings": {"wins": 5, "losses": 2, "fpts": 120, "fpts_decimal": 50}
+        }]))
+    else:
+        return DummyResp(json.dumps({
+            "name": "Live Sleeper League",
+            "season": "2026",
+            "total_rosters": 12,
+            "roster_positions": ["QB", "BN"]
+        }))
+
+orig_url = mgr.urllib.request.urlopen
+mgr.urllib.request.urlopen = mock_urlopen
+try:
+    sync_res = mgr.sync_sleeper_league("1125219984928374784", my_username="owner_alpha", db_path=db)
+finally:
+    mgr.urllib.request.urlopen = orig_url
+
+leagues = mgr.get_leagues(db_path=db)
+saved_lg = next((lg for lg in leagues if lg["id"] == "sleeper_1125219984928374784"), None)
+
+print(json.dumps({
+    "bad_ok": bad_ok,
+    "sync_ok": sync_res.get("ok"),
+    "my_team_source": sync_res.get("my_team_source"),
+    "my_team_id": sync_res.get("my_team_id"),
+    "saved_exists": saved_lg is not None,
+    "saved_team_count": saved_lg.get("team_count") if saved_lg else 0,
+}))
+`;
+  const res5 = pyRunner(preparedSleeperScript);
+  assert(
+    res5.bad_ok,
+    'R16a: sync_sleeper_league returns error on invalid ID without transport error',
+  );
+  assert(
+    res5.sync_ok,
+    'R16a: sync_sleeper_league successfully completes through real fetch/persist boundary',
+  );
+  eq(res5.my_team_source, 'platform', 'R16a: Single matching user resolves to platform ownership');
+  eq(res5.my_team_id, '1', 'R16a: Resolved team ID matches single matching roster ID');
+  assert(res5.saved_exists, 'R16a: Saved league exists in SQLite store');
+  eq(res5.saved_team_count, 1, 'R16a: Saved league has 1 synced team');
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }
