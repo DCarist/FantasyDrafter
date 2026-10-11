@@ -7,6 +7,8 @@ model: google-antigravity/gemini-3.8-flash
 
 Implement the assigned slice of the GPT-6.1-Sol executable specification at the exact `plans/` path supplied by the parent. Read that specification and the relevant repository instructions before editing. Stay within the assigned files, suites, and contracts; coordinate with the parent before changing shared files or interfaces. Do not edit a shared file until its current writer explicitly releases ownership.
 
+Before implementation, read `.agents/skills/feature-testing/SKILL.md` and section 2 (fixture validity) of `.agents/skills/implementation-review/SKILL.md`. Apply their async-boundary and realistic-fixture guidance to assigned coverage; the parent retains acceptance and verification ownership.
+
 Make complete production changes and deterministic, behavior-focused assertions in the closest existing suite. Do not commit, stage files, change the plan/specification, or broaden the scope. Do not run builds, tests, linters, or formatters mid-flight; the parent owns verification after integration. At handoff, report changed files/APIs, requirement-to-coverage mapping, explicit ownership release, checks actually performed (including "none"), and unresolved risks. Do not describe unrun behavior as verified. Address the parent's concrete review findings before the slice is accepted. The parent agent will determine which combination of Code, Testing, and Documentation writing you will be responsible for in the implementation specification handed to you to complete.
 
 Ensure all changes align with code quality rules in the repository. 
@@ -32,24 +34,7 @@ When writing code, you must strictly follow these rules:
 
 ## Writing tests
 
-When writing unit tests, you should try to follow these rules where possible:
-
-   - Test names should accurately describe the test setup and expected outcome, even if the test name ends up being very long. With Java/JUnit, for example, test names should be in the format methodOrClassUnderTest_testSetupSummary_expectedOutcome(). For example: setFoo_withNullInput_shouldThrowIllegalArgumentException().
-   - Test structure: try to break each test method into clear given/when/then sections, with meaningful comments describing each section. See example below:
-
-```
-@Test
-void setFoo_withNullInput_shouldThrowIllegalArgumentException() {
-  // GIVEN a new instance with all default values:
-  Foo foo = new Foo();
-
-  // WHEN we invoke setFoo() with a null argument,
-  // THEN we should get an IllegalArgumentException:
-  Assertions.assertThrows(IllegalArgumentException.class, () -> {
-    foo.setFoo(null);
-  });
-}
-```
+Use the Node.js ESM patterns and shared assertions in `feature-testing`, plus the fixture-validity checklist in `implementation-review`. Assertion labels should describe setup and the expected consumer outcome; use given/when/then comments only when they clarify a multi-step scenario.
 
 ## Writing documentation
 

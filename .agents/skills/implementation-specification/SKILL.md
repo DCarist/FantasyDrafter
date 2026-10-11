@@ -32,6 +32,13 @@ Repository instructions remain authoritative. This skill defines specification c
 6. **Write the executable specification** under `plans/<feature-or-phase>-spec.md`. Reuse an existing source plan; do not create a duplicate roadmap. New planning/research/review artifacts stay under `plans/` and are never committed.
 7. **Check dispatch readiness.** Every requested item must have a contract, owner, and observable acceptance. Resolve repository-answerable questions directly. Ask only about materially different product tradeoffs the user must decide. Record any unreachable prerequisite explicitly.
 
+### Async/cache contracts, when applicable
+
+- **Freshness versus fallback:** distinguish invalidating freshness from deleting last-good payloads. Specify which hidden snapshots remain available offline, how online entry obtains fresh data, and when persisted snapshots are replaced. Do not add a dirty flag unless something consumes it.
+- **Visible read set:** account for shared selectors/status metadata as well as the displayed view's main payload. Specify one owner for post-sync reads and renders, whether view/league selection occurs at initiation or completion, and the behavior of hidden views.
+- **Capture boundaries:** identify what each request/view/modal token or cache generation protects, when it is captured, and where it is rechecked before publication. An action's modal session may begin before stylesheet loading, while its data generation belongs immediately before the subsequent data fetch; unrelated awaited preparation must not make fresh data look stale.
+- **Failure and transitions:** specify pending/optimistic ownership, last-good fallback, timestamp meaning, and error visibility. Failed synchronization or entry reads must not silently erase fallback data or relabel an earlier successful snapshot as fresh.
+
 ## Required specification sections
 
 - **Scope/source:** requested IDs, branch, prerequisites, non-goals, user approval holds.

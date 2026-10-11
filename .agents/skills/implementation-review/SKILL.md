@@ -25,6 +25,7 @@ Check the rules relevant to the task:
 - **Async/cache lifecycle:** request/view/modal ownership, separate cache generations, stale success/failure, pending transitions, and invalidation during inflight work.
 - **API cutover:** all static/dynamic/HTTP/CLI consumers migrated; no ignored arguments, redundant wrappers, unused flexibility, or obsolete aliases.
 - **Work and maintainability:** bounded selection really retains bounded candidates, expensive preparation is outside repeated loops, no redundant copying or broadened architecture solely for delegation.
+- **Stylesheet dependencies and cascade:** classify selectors by actual consumers, not contiguous file ranges. Navigation, shared badges/tokens, and direct draft modals may depend on apparently manager-only rules. Check specificity, source order, inheritance, and duplicated generic rules when a lazy stylesheet is appended; shared styles must remain correct both before and after loading.
 - **Scope:** no unrelated roadmap work, production-data writes, suppressed failures, or lost meaningful coverage.
 
 Do not require a separate reviewer agent for every task or blindly re-audit each applied edit. The integration owner reviews the changes and re-reviews concrete revisions; additional reviewers are optional under the existing delegation rules.
@@ -53,6 +54,8 @@ Exercise the actual changed path with isolated data and controlled transports:
 - **Bug:** demonstrate the original defect and the corrected behavior; keep a meaningful regression where practical.
 - **Refactor/optimization:** compare complete outputs on fixed fixtures, with explicit edge/boundary scenarios. Differential digests supplement, not replace, exact consumer assertions.
 - **Performance:** preserve the workload and measurement method before/after, separate preparation from per-item work, and state environmental limitations. Operation counters and timing probes stay temporary. Do not turn local medians into production guarantees or wall-clock test thresholds.
+
+For stylesheet extraction or lazy loading, compare screenshots and relevant computed styles before and after first load on both shared and manager surfaces. Use controlled stylesheet transport to exercise pending hidden surfaces, abandoned view/modal entries, load failure with visible feedback, retry, and repeated entry without duplicate links. Verify relative asset paths over HTTP and local-file loading when supported; otherwise state the unexercised surface explicitly. Follow `feature-testing` for event-driven barriers and renderable fixtures; stylesheet source text or exact rule counts are not behavioral proof.
 
 Do not hit live providers or mutate production data merely to demonstrate correctness/concurrency. State any unavailable surface and the exact fixture-backed evidence that was exercised; do not fabricate coverage.
 

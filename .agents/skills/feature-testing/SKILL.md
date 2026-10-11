@@ -28,6 +28,10 @@ Use `implementation-review` under `.agents/skills/` for fixture-validity checks 
    * Use fixed fixtures and mocked external transports instead of live APIs, current data, or timing assumptions. Preserve success and failure paths that consumers observe.
    * Use unique temporary files/databases for mutable fixtures and clean up with `finally`. Suites must pass when run concurrently or repeatedly.
    * Tests run directly in Node.js ESM without an external test framework; use the shared `tests/test-helper.mjs` assertions.
+   * Synchronize deferred scenarios with explicit promises resolved at the actual request dispatch, stylesheet readiness, or DOM publication boundary. Hold/release the response only after observing the intended boundary; do not rely on fixed sleeps or a presumed number of microtasks. Assert meaningful pending/optimistic state while held, then the final consumer outcome after completion.
+   * Preserve the prerequisites that select the intended path: feed freshness/cadence, cache-hit status, selected league, and dataset readiness. Control relevant clocks and timestamps. When production adds an `await`, check whether fixture setup now triggers an unrelated automatic refresh or bypasses the deferred operation.
+   * Mock JSON transport with detached decoded payloads, using serialization/parsing where appropriate. Keep simulated server state separate from each client response so optimistic client mutations cannot alter the server's acknowledgement. Match the production response envelope and success/failure semantics.
+   * UI fixtures must supply the fields and DOM capabilities used by the real renderer, such as player position, element datasets, and load/error listeners. Exercise modal/view ownership through real open, replace, and close entry points; assigning fake globals cannot change private lexical state.
 
 
 4. **Feature Plans Live in `plans/`:**
