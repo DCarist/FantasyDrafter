@@ -290,14 +290,6 @@ with patch.object(mgr, 'clear_player_news_summaries', mock_clear_alias, create=T
     s_alias, _, d_alias = request('/api/manager/news/clear', 'do_POST', b'{}')
     results['ai_clear_alias'] = {'status': s_alias, 'data': d_alias}
 
-# 7. Player details routes
-mock_details = MagicMock(return_value={"name": "Patrick Mahomes", "position": "QB"})
-with patch.object(mgr, 'get_player_details', mock_details):
-    s_det_get, _, d_det_get = request('/api/manager/player/details?name=Patrick%20Mahomes&league_id=lg1', 'do_GET')
-    s_det_post, _, d_det_post = request('/api/manager/player/details', 'do_POST', json.dumps({"name": "Patrick Mahomes", "league_id": "lg1"}).encode())
-    results['details_get'] = {'status': s_det_get, 'data': d_det_get}
-    results['details_post'] = {'status': s_det_post, 'data': d_det_post}
-
 # 8. Manager status API version & legacy distinguishability
 mock_status_leagues = MagicMock(return_value=[{"id": "lg1"}])
 with patch.object(mgr, 'get_leagues', mock_status_leagues):
@@ -532,15 +524,6 @@ if (newsRoutesResult.status === 0) {
   eq(r.ai_clear_alias.status, 200, 'AI clear summaries alias succeeds');
   eq(r.ai_clear_alias.data.cleared, 2, 'AI clear summaries alias returns cleared count');
 
-  // Player details routes unchanged interface
-  eq(r.details_get.status, 200, 'GET /api/manager/player/details returns 200');
-  eq(r.details_get.data.details.name, 'Patrick Mahomes', 'GET player details returns player info');
-  eq(r.details_post.status, 200, 'POST /api/manager/player/details returns 200');
-  eq(
-    r.details_post.data.details.name,
-    'Patrick Mahomes',
-    'POST player details returns player info',
-  );
   // Manager status API version & legacy distinguishability
   eq(r.manager_status.status, 200, 'GET /api/manager/status returns 200');
   eq(r.manager_status.data.ok, true, 'GET /api/manager/status returns ok: true');
@@ -1485,6 +1468,101 @@ if (refreshAndCacheResult.status === 0) {
     'no-store',
     'API data refresh Cache-Control header is no-store',
   );
+}
+// Dossiers remain portfolio-wide through both HTTP methods, independent of active league.
+const dossierRoutesScript = `
+import functools, json, os, tempfile, threading, urllib.request
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
+from server import SyncRelayHandler
+from scripts import in_season_manager as mgr
+
+class FixedDateTime(mgr.datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 9, 20, tzinfo=mgr.datetime.timezone.utc).astimezone(tz)
+
+with tempfile.TemporaryDirectory(prefix="dossier-http-") as directory:
+    db = os.path.join(directory, "manager.db")
+    dataset = os.path.join(directory, "players.json")
+    with open(dataset, "w", encoding="utf-8") as file:
+        json.dump({"players": [{"name": "Portfolio Runner", "pos": "RB", "team": "MIN", "bye": 6}]}, file)
+    mgr.PLAYERS_JSON = dataset
+    mgr._PLAYERS_CACHE = None
+    mgr._SLEEPER_PLAYERS_CACHE = {}
+    mgr.init_db(db)
+    player = {"name": "Portfolio Runner", "pos": "RB", "team": "MIN"}
+    for league, date, group in [
+        ("own", "2026-09-01", "starters"),
+        ("opponent", "2026-09-08", "taxi"),
+        ("available", "2026-09-15", None),
+    ]:
+        mgr.save_league(league, "manual", league, "2026", {}, my_team_id="1", my_team_source="user", db_path=db)
+        mine = {"team_id": "1", "team_name": "Mine", "wins": 3, "losses": 1}
+        other = {"team_id": "2", "team_name": "Other", "owner_name": "Opponent"}
+        if league == "own":
+            mine[group] = [player]
+        elif group:
+            other[group] = [player]
+        mgr.save_roster_snapshots(league, [mine, other], snapshot_date=date, db_path=db)
+    real_details = mgr.get_player_details
+    class QuietHandler(SyncRelayHandler):
+        def log_message(self, *args):
+            pass
+    with patch.object(mgr, "get_player_details", functools.partial(real_details, db_path=db)), \\
+         patch.object(mgr, "sync_nfl_schedules", return_value=0), \\
+         patch.object(mgr, "sync_nfl_weekly_stats", return_value=0), \\
+         patch.object(mgr.datetime, "datetime", FixedDateTime), \\
+         patch("server.log_event"):
+        http = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+        worker = threading.Thread(target=http.serve_forever, daemon=True)
+        worker.start()
+        try:
+            base = f"http://127.0.0.1:{http.server_port}/api/manager/player/details"
+            requests = [
+                urllib.request.Request(base + "?name=Portfolio%20Runner"),
+                urllib.request.Request(base, data=json.dumps({"name": "Portfolio Runner"}).encode(), headers={"Content-Type": "application/json"}),
+            ]
+            responses = []
+            for request in requests:
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    responses.append(json.load(response))
+            print(json.dumps(responses))
+        finally:
+            http.shutdown()
+            worker.join()
+            http.server_close()
+`;
+const dossierRoutesResult = spawnSync('python', ['-'], {
+  input: dossierRoutesScript,
+  encoding: 'utf-8',
+});
+eq(
+  dossierRoutesResult.status,
+  0,
+  `Real dossier HTTP routes succeed (${dossierRoutesResult.stderr || 'no Python errors'})`,
+);
+if (dossierRoutesResult.status === 0) {
+  const responses = JSON.parse(dossierRoutesResult.stdout);
+  for (const [index, response] of responses.entries()) {
+    const method = index === 0 ? 'GET' : 'POST';
+    eq(response.ok, true, `${method} dossier succeeds`);
+    eq(
+      response.details.portfolio.rostered.map((league) => league.league_id),
+      ['own'],
+      `${method} dossier includes owned league`,
+    );
+    eq(
+      response.details.portfolio.opponent_owned.map((league) => league.league_id),
+      ['opponent'],
+      `${method} dossier includes opponent taxi ownership from its own latest snapshot`,
+    );
+    eq(
+      response.details.portfolio.waivers.map((league) => league.league_id),
+      ['available'],
+      `${method} dossier includes available league from its own latest snapshot`,
+    );
+  }
 }
 const success = finishSuite('Server Startup & 1-Click Launchers');
 if (!success) {

@@ -653,7 +653,7 @@ if (typeof window !== 'undefined' && !window.global) {
                 <div style="margin-top:8px; display:flex; flex-direction:column; gap:6px">
                   <input type="text" id="espn_import_swid" placeholder="SWID (e.g. {12345678-ABCD-...})">
                   <input type="text" id="espn_import_s2" placeholder="espn_s2 cookie string">
-                  <div class="meta" style="font-size:11px">See <a href="espn_cookies.md" target="_blank" style="color:var(--pri)">espn_cookies.md</a> for quick cookie retrieval steps.</div>
+                  <div class="meta" style="font-size:11px">See <a href="espn_cookies.md" target="_blank" style="color:var(--accent)">espn_cookies.md</a> for quick cookie retrieval steps.</div>
                 </div>
               </details>
             </div>
@@ -1507,9 +1507,6 @@ if (typeof window !== 'undefined' && !window.global) {
     await global.inSeasonManager.fetchNews({ impact: filterKey, offset: 0 });
     renderManagerView();
   };
-
-  // Legacy alias
-  global.setNewsFilter = global.setNewsImpactFilter;
 
   global.setNewsLeagueFilter = async (leagueId) => {
     global.inSeasonState.newsLeagueFilter = leagueId;

@@ -12,6 +12,15 @@ import sys
 from collections import Counter
 from datetime import date
 
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+try:
+    from names_util import norm_name
+except ImportError:
+    from scripts.names_util import norm_name
+
 TEAM_FIX = {
     "JAC": "JAX",
     "WSH": "WAS",
@@ -30,13 +39,6 @@ TEAM_FIX = {
     "TAM": "TB",
     "LVR": "LV",
 }
-
-
-def norm_name(name):
-    s = str(name).lower()
-    s = re.sub(r"[.'’,-]", "", s)
-    s = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b", "", s)
-    return re.sub(r"\s+", " ", s).strip()
 
 
 def norm_team(team):
@@ -70,7 +72,6 @@ def main():
             key = norm_name(row.get("name", ""))
             if not key:
                 continue
-            rec = players.setdefault(key, {"name": row["name"], "teams": [], "positions": []})
             rec = players.setdefault(key, {"name": row["name"], "teams": [], "positions": []})
             val = row.get(value_from) if value_from else row.get("rank")
             if val is None:
@@ -162,7 +163,6 @@ def main():
 
     # Keep only players ranked by at least one source, sorted by best available rank
     out = [p for p in out if p["dynSF"] or p["redraft"] or p["adp"]]
-    out.sort(key=lambda p: min(x for x in (p["dynSF"], p["redraft"], p["adp"], 9999) if x))
     out.sort(key=lambda p: min(x for x in (p["dynSF"], p["redraft"], p["adp"], 9999) if x))
 
     payload = {

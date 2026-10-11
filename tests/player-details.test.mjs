@@ -3,13 +3,19 @@
 // Depth Chart Unit Rooms, Defensive Matchup Rankings, Multi-League Portfolio Matrix,
 // and Frontend Dossier Modal Rendering & Tab Navigation.
 
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import vm from 'node:vm';
-import { assert, eq, finishSuite, printSuiteHeader, resetFailures } from './test-helper.mjs';
+import {
+  assert,
+  createTempFixture,
+  eq,
+  finishSuite,
+  printSuiteHeader,
+  resetFailures,
+  runPythonJson,
+} from './test-helper.mjs';
 
 const require = createRequire(import.meta.url);
 const draftLogic = require('../draft-logic.js');
@@ -17,16 +23,10 @@ const draftLogic = require('../draft-logic.js');
 resetFailures();
 printSuiteHeader('Player Details Intelligence Dossier & Matchup Engine');
 
-const tempDir = mkdtempSync(join(tmpdir(), 'fantasy-player-details-'));
+const { dir: tempDir, cleanup: cleanupTempDir } = createTempFixture('fantasy-player-details-');
 const TEST_DB = join(tempDir, 'dossier.db');
 try {
-  const pyRunner = (script) => {
-    const output = execFileSync(process.execPath ? 'python' : 'python3', ['-c', script], {
-      encoding: 'utf-8',
-      env: { ...process.env, TEST_DB },
-    });
-    return JSON.parse(output.trim());
-  };
+  const pyRunner = (script) => runPythonJson(script, { env: { TEST_DB } });
 
   // ----------------------------------------------------------------------------
   // 1. Pipeline Initialization & Database Schema
@@ -2071,8 +2071,351 @@ print(json.dumps({
   assert(r13Res.has_dossier, 'R13: Batched dossier retrieves depth chart and stats');
   assert(r13Res.no_leaked_col, 'R13: Dossier news items do not leak player_name_normalized column');
   assert(r13Res.has_portfolio, 'R13: Dossier contains portfolio matrix');
+
+  // ----------------------------------------------------------------------------
+  // 9. Phase 5 R22, R24, R25, R27 Consolidation & Dossier Indexing
+  // ----------------------------------------------------------------------------
+  const phase5Script = `
+import json, sys, os
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+class FixedDateTime(mgr.datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 9, 20, tzinfo=mgr.datetime.timezone.utc).astimezone(tz)
+mgr.datetime.datetime = FixedDateTime
+
+# Disable external schedules and stats calls deterministically
+mgr.sync_nfl_schedules = lambda *args, **kwargs: 0
+mgr.sync_nfl_weekly_stats = lambda *args, **kwargs: 0
+
+db = os.environ["TEST_DB"]
+test_players_json = os.path.join(os.path.dirname(db), "test_players.json")
+orig_players_json = mgr.PLAYERS_JSON
+mgr.PLAYERS_JSON = test_players_json
+
+# Step 1: Real loader lifecycle with duplicate master player in temp JSON
+with open(test_players_json, "w", encoding="utf-8") as f:
+    json.dump({
+        "players": [
+            {"name": "Twin Master", "pos": "WR", "team": "MIA", "age": 24, "bye": 6, "dynSF": 10, "rookie": False},
+            {"name": "Twin Master", "pos": "CB", "team": "NE", "age": 29, "bye": 10, "dynSF": 99, "rookie": False},
+            {"name": "", "pos": "K", "team": "FA"},
+        ]
+    }, f)
+
+mgr.invalidate_player_dataset()
+
+# Verify first duplicate winner from real JSON dataset load
+dossier_v1 = mgr.get_player_details("Twin Master", db_path=db)
+r24_master_dup_winner = (
+    dossier_v1["player"]["pos"] == "WR"
+    and dossier_v1["player"]["team"] == "MIA"
+    and dossier_v1["player"]["ranks"]["dynSF"] == 10
+)
+
+# Seed legacy story for "Twin Master"
+mgr.save_player_news([{
+    "player_name": "Twin Master",
+    "headline": "Twin Master Legacy Headline",
+    "body": "Story body",
+    "source": "Local",
+    "impact": "info",
+    "timestamp": "2026-09-01T12:00:00Z",
+    "origin": "legacy",
+}], db_path=db)
+
+# Verify legacy story is suppressed while duplicate master exists
+dossier_v1_news = mgr.get_player_details("Twin Master", db_path=db)
+r24_dup_news_suppressed = (len(dossier_v1_news.get("news", [])) == 0)
+
+# Step 2: Replace duplicate master with UNIQUE updated metadata in temp JSON dataset
+with open(test_players_json, "w", encoding="utf-8") as f:
+    json.dump({
+        "players": [
+            {"name": "Twin Master", "pos": "QB", "team": "BUF", "age": 28, "bye": 12, "dynSF": 1, "rookie": False},
+            {"name": "", "pos": "K", "team": "FA"},
+        ]
+    }, f)
+
+mgr.invalidate_player_dataset()
+
+# Assert metadata changes after replacing duplicate master with unique updated metadata
+# AND same legacy story is now allowed!
+dossier_v2 = mgr.get_player_details("Twin Master", db_path=db)
+r24_metadata_updated = (
+    dossier_v2["player"]["pos"] == "QB"
+    and dossier_v2["player"]["team"] == "BUF"
+    and dossier_v2["player"]["ranks"]["dynSF"] == 1
+)
+r24_same_news_allowed = (
+    len(dossier_v2.get("news", [])) == 1
+    and dossier_v2["news"][0]["headline"] == "Twin Master Legacy Headline"
+)
+
+# Seed Sleeper player cache via cache loader:
+mgr._SLEEPER_PLAYERS_CACHE = {
+    # Duplicate Sleeper full_name (first match wins):
+    "101": {
+        "full_name": "Sleeper Twin",
+        "position": "RB",
+        "team": "DAL",
+        "college": "Texas",
+        "years_exp": 3,
+        "age": 25,
+    },
+    "102": {
+        "full_name": "Sleeper Twin",
+        "position": "DB",
+        "team": "PHI",
+        "college": "Ohio State",
+        "years_exp": 1,
+        "age": 23,
+    },
+    # Missing full_name (incomplete Sleeper record):
+    "201": {
+        "name": "Only Name Field",
+        "first_name": "Only",
+        "last_name": "Field",
+        "position": "WR",
+        "team": "GB",
+        "college": "Michigan",
+        "years_exp": 2,
+    },
+    # Multi-platform hero player:
+    "s_hero_1": {
+        "full_name": "Multi Platform Hero",
+        "position": "WR",
+        "team": "SF",
+    },
+    # Ambiguous identity candidates (two distinct players with same name/pos/team in Sleeper):
+    "s_ambig_1": {
+        "full_name": "Ambiguous Runner",
+        "position": "RB",
+        "team": "DEN",
+    },
+    "s_ambig_2": {
+        "full_name": "Ambiguous Runner",
+        "position": "RB",
+        "team": "DEN",
+    },
+}
+# Run actual cache loader to build indexes
+mgr.load_sleeper_players_cache()
+
+# First duplicate Sleeper winner:
+dossier_s_twin = mgr.get_player_details("Sleeper Twin", db_path=db)
+r24_sleeper_dup_winner = (
+    dossier_s_twin["player"]["pos"] == "RB"
+    and dossier_s_twin["player"]["team"] == "DAL"
+    and dossier_s_twin["player"]["college"] == "Texas"
+    and dossier_s_twin["player"]["exp"] == 3
+    and dossier_s_twin["player"]["headshot_url"] == "https://sleepercdn.com/content/nfl/players/101.jpg"
+    and "101" in dossier_s_twin["links"]["sleeper"]
+)
+
+# Incomplete Sleeper name exclusion:
+dossier_incomplete = mgr.get_player_details("Only Name Field", db_path=db)
+r24_incomplete_excluded = (
+    dossier_incomplete["player"]["headshot_url"] == ""
+    and dossier_incomplete["player"]["college"] == ""
+    and dossier_incomplete["player"]["exp"] is None
+    and "search?q=Only+Name+Field" in dossier_incomplete["links"]["sleeper"]
+)
+
+# Empty query direct-call edge:
+dossier_empty = mgr.get_player_details("", db_path=db)
+r24_empty_edge_preserved = (
+    dossier_empty["player"]["pos"] == "K"
+    and dossier_empty["player"]["headshot_url"] == "https://sleepercdn.com/content/nfl/players/201.jpg"
+)
+
+# Dynamic cache replacement:
+mgr._SLEEPER_PLAYERS_CACHE = {
+    "999": {
+        "full_name": "Replaced Star",
+        "position": "WR",
+        "team": "SEA",
+        "college": "Washington",
+        "years_exp": 1,
+    }
+}
+dossier_replaced = mgr.get_player_details("Replaced Star", db_path=db)
+r24_cache_replacement = (
+    dossier_replaced["player"]["college"] == "Washington"
+    and dossier_replaced["player"]["headshot_url"] == "https://sleepercdn.com/content/nfl/players/999.jpg"
+)
+
+# Reset Sleeper cache for R25 multi-league test:
+mgr._SLEEPER_PLAYERS_CACHE = {
+    "s_hero_1": {"full_name": "Multi Platform Hero", "position": "WR", "team": "SF"},
+    "s_ambig_1": {"full_name": "Ambiguous Runner", "position": "RB", "team": "DEN"},
+    "s_ambig_2": {"full_name": "Ambiguous Runner", "position": "RB", "team": "DEN"},
+}
+mgr.load_sleeper_players_cache()
+
+fixed_season = "2026"
+fixed_date = "2026-09-12"
+
+mgr.save_league("lg_s1", "sleeper", "Sleeper Alpha", season=fixed_season, settings={"total_rosters": 10}, my_team_id="t_s1", my_team_source="user", db_path=db)
+mgr.save_league("lg_e1", "espn", "ESPN Beta", season=fixed_season, settings={"total_rosters": 10}, my_team_id="t_e1", my_team_source="user", db_path=db)
+
+# Roster snapshots lg_s1 and lg_e1
+mgr.save_roster_snapshots("lg_s1", [
+    {
+        "team_id": "t_s1",
+        "team_name": "My Team S1",
+        "owner_name": "Me",
+        "wins": 2,
+        "losses": 1,
+        "starters": [
+            {"id": "s_hero_1", "name": "Multi Platform Hero", "pos": "WR", "team": "SF", "slot": "WR"},
+            {"id": "s_ambig_1", "name": "Ambiguous Runner", "pos": "RB", "team": "DEN", "slot": "RB"},
+        ],
+        "bench": [
+            {"id": "s_hero_1", "name": "Multi Platform Hero", "pos": "WR", "team": "SF", "slot": "BENCH"},
+        ],
+        "taxi": [],
+        "ir": [],
+    }
+], snapshot_date=fixed_date, db_path=db)
+
+mgr.save_roster_snapshots("lg_e1", [
+    {
+        "team_id": "t_e1",
+        "team_name": "My Team E1",
+        "owner_name": "Me",
+        "wins": 3,
+        "losses": 0,
+        "starters": [
+            {"id": "e_hero_1", "name": "Multi Platform Hero", "pos": "WR", "team": "SF", "slot": "FLEX"},
+            {"id": "s_ambig_2", "name": "Ambiguous Runner", "pos": "RB", "team": "DEN", "slot": "RB"},
+        ],
+        "bench": [],
+        "taxi": [],
+        "ir": [],
+    }
+], snapshot_date=fixed_date, db_path=db)
+
+mgr.invalidate_owned_player_index()
+owned_idx = mgr.get_owned_player_index(db_path=db)
+dossier_hero = mgr.get_player_details("Multi Platform Hero", db_path=db)
+dossier_ambig = mgr.get_player_details("Ambiguous Runner", db_path=db)
+
+hero_rec = owned_idx["players"].get("sleeper:s_hero_1", {})
+hero_leagues = hero_rec.get("leagues", [])
+
+expected_hero_leagues = [
+    {"id": "lg_s1", "name": "Sleeper Alpha", "platform": "sleeper", "slot": "WR"},
+    {"id": "lg_e1", "name": "ESPN Beta", "platform": "espn", "slot": "FLEX"},
+]
+r25_hero_leagues_exact = (hero_leagues == expected_hero_leagues)
+
+expected_platform_ids = {"sleeper": ["s_hero_1"], "espn": ["e_hero_1"]}
+r25_hero_platform_ids_exact = (hero_rec.get("platform_ids") == expected_platform_ids)
+r25_hero_not_ambiguous = (hero_rec.get("is_ambiguous") is False)
+
+expected_dossier_rostered = [
+    {"league_id": "lg_s1", "league_name": "Sleeper Alpha", "platform": "sleeper", "format": "standard", "slot": "WR", "record": "2-1"},
+    {"league_id": "lg_e1", "league_name": "ESPN Beta", "platform": "espn", "format": "standard", "slot": "FLEX", "record": "3-0"},
+]
+r25_dossier_portfolio_exact = (
+    dossier_hero["portfolio"]["rostered"] == expected_dossier_rostered
+    and dossier_hero["portfolio"]["identity_ambiguous"] is False
+)
+
+ambig_recs = [p for p in owned_idx["players"].values() if p.get("norm_name") == "ambiguous runner"]
+r25_ambig_unresolved = (
+    len(ambig_recs) == 2
+    and all(p.get("is_ambiguous") is True for p in ambig_recs)
+    and {p.get("canonical_key") for p in ambig_recs} == {"sleeper:s_ambig_1", "espn:s_ambig_2"}
+    and dossier_ambig["portfolio"]["identity_ambiguous"] is True
+    and dossier_ambig["portfolio"]["rostered"] == []
+)
+
+r25_serialization_clean = (
+    isinstance(hero_leagues, list)
+    and isinstance(hero_rec.get("platform_ids", {}).get("sleeper"), list)
+    and isinstance(hero_rec.get("platform_ids", {}).get("espn"), list)
+    and all(not isinstance(v, set) for v in hero_rec.values())
+    and json.loads(json.dumps(owned_idx))["players"]["sleeper:s_hero_1"]["leagues"] == expected_hero_leagues
+    and json.loads(json.dumps(dossier_hero))["portfolio"]["rostered"] == expected_dossier_rostered
+)
+
+print(json.dumps({
+    "r24_master_dup_winner": r24_master_dup_winner,
+    "r24_dup_news_suppressed": r24_dup_news_suppressed,
+    "r24_metadata_updated": r24_metadata_updated,
+    "r24_same_news_allowed": r24_same_news_allowed,
+    "r24_sleeper_dup_winner": r24_sleeper_dup_winner,
+    "r24_incomplete_excluded": r24_incomplete_excluded,
+    "r24_empty_edge_preserved": r24_empty_edge_preserved,
+    "r24_cache_replacement": r24_cache_replacement,
+    "r25_hero_leagues_exact": r25_hero_leagues_exact,
+    "r25_hero_platform_ids_exact": r25_hero_platform_ids_exact,
+    "r25_hero_not_ambiguous": r25_hero_not_ambiguous,
+    "r25_dossier_portfolio_exact": r25_dossier_portfolio_exact,
+    "r25_ambig_unresolved": r25_ambig_unresolved,
+    "r25_serialization_clean": r25_serialization_clean,
+}))
+`;
+  const r24Res = pyRunner(phase5Script);
+  assert(
+    r24Res.r24_master_dup_winner,
+    'R24: Duplicate master name resolves to first-match metadata and ranks from real JSON dataset',
+  );
+  assert(r24Res.r24_dup_news_suppressed, 'R24: Duplicate master name suppresses legacy news rows');
+  assert(
+    r24Res.r24_metadata_updated,
+    'R24: Replacing duplicate master with unique metadata updates returned dossier fields',
+  );
+  assert(
+    r24Res.r24_same_news_allowed,
+    'R24: Previously suppressed legacy news is now permitted once master metadata is unique',
+  );
+  assert(
+    r24Res.r24_sleeper_dup_winner,
+    'R24: Duplicate Sleeper full_name resolves to first matching ID and metadata',
+  );
+  assert(
+    r24Res.r24_incomplete_excluded,
+    'R24: Incomplete Sleeper names lacking full_name are excluded from matching',
+  );
+  assert(
+    r24Res.r24_empty_edge_preserved,
+    'R24: Direct-call blank query edge preserves first blank master and Sleeper entries',
+  );
+  assert(
+    r24Res.r24_cache_replacement,
+    'R24: Sleeper cache replacement rebuilds full_name index dynamically under cache lifecycle',
+  );
+  assert(
+    r24Res.r25_hero_leagues_exact,
+    'R25: Exact ordered public league records with duplicate slot in same league excluded',
+  );
+  assert(
+    r24Res.r25_hero_platform_ids_exact,
+    'R25: Platform IDs across Sleeper and ESPN are captured accurately without loss',
+  );
+  assert(
+    r24Res.r25_hero_not_ambiguous,
+    'R25: Unique multi-platform player is resolved cleanly as non-ambiguous',
+  );
+  assert(
+    r24Res.r25_dossier_portfolio_exact,
+    'R25: Dossier portfolio rostered list reflects verified cross-platform order and record',
+  );
+  assert(
+    r24Res.r25_ambig_unresolved,
+    'R25: Ambiguous cross-platform player remains separate unresolved identities with no roster attribution',
+  );
+  assert(
+    r24Res.r25_serialization_clean,
+    'R25: JSON serialization completes with clean lists/dicts and zero leaked companion sets',
+  );
 } finally {
-  rmSync(tempDir, { recursive: true, force: true });
+  cleanupTempDir();
 }
 
 const success = finishSuite('Player Details Intelligence Dossier & Matchup Engine');

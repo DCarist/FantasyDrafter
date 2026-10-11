@@ -280,5 +280,213 @@ try {
   rmSync(dryFixtureDir, { recursive: true, force: true });
 }
 
+// --- Test 6: Pipeline Name Normalization & Caller Imports (R23) ---
+const normCases = [
+  ['Patrick Mahomes II', 'patrick mahomes'],
+  ['Kenneth Walker III', 'kenneth walker'],
+  ['Marvin Harrison Jr.', 'marvin harrison'],
+  ['Steve Smith Sr.', 'steve smith'],
+  ['John Smith IV', 'john smith'],
+  ['Robert Griffin V', 'robert griffin'],
+  ["Ja'Marr Chase", 'jamarr chase'],
+  ['A.J. Brown', 'aj brown'],
+  ['De’Von Achane', 'devon achane'],
+  ['Amon-Ra St. Brown', 'amonra st brown'],
+  ['  C.J.   Stroud,  Jr.  ', 'cj stroud'],
+  ['Kaimi Fairbairn', 'kaimi fairbairn'],
+];
+
+const normScript = `
+import importlib
+import json
+import os
+import sys
+from scripts.names_util import norm_name as pkg_norm
+sys.path.insert(0, os.path.abspath("scripts"))
+import names_util as direct_names_util
+
+# Verify all callers import norm_name successfully in package and direct modes
+from scripts.fetch_injuries import norm_name as pkg_inj_norm
+from scripts.fetch_depth_charts import norm_name as pkg_depth_norm
+from scripts.merge_data import norm_name as pkg_merge_norm
+from scripts.patch_extras import norm_name as pkg_extras_norm
+
+direct_norm = direct_names_util.norm_name
+direct_callers = [importlib.import_module(name).norm_name for name in ["fetch_injuries", "fetch_depth_charts", "merge_data", "patch_extras"]]
+
+cases = json.loads(sys.argv[1])
+results = []
+for raw, expected in cases:
+    pkg_val = pkg_norm(raw)
+    direct_val = direct_norm(raw)
+    inj_val = pkg_inj_norm(raw)
+    depth_val = pkg_depth_norm(raw)
+    merge_val = pkg_merge_norm(raw)
+    extras_val = pkg_extras_norm(raw)
+    results.append({
+        "raw": raw,
+        "expected": expected,
+        "pkg_val": pkg_val,
+        "direct_val": direct_val,
+        "all_match": pkg_val == direct_val == inj_val == depth_val == merge_val == extras_val == expected and all(fn(raw) == expected for fn in direct_callers)
+    })
+
+print(json.dumps(results))
+`;
+
+const normProc = spawnSync('python', ['-c', normScript, JSON.stringify(normCases)], {
+  encoding: 'utf-8',
+  cwd: process.cwd(),
+});
+eq(normProc.status, 0, `norm_name test script exits with 0 (${normProc.stderr || ''})`);
+if (normProc.status === 0) {
+  const parsedNorm = JSON.parse(normProc.stdout);
+  for (const item of parsedNorm) {
+    eq(
+      item.pkg_val,
+      item.expected,
+      `norm_name correctly normalizes "${item.raw}" -> "${item.expected}"`,
+    );
+    eq(item.all_match, true, `All callers and import modes match expected for "${item.raw}"`);
+  }
+}
+
+// --- Test 7: Merge Data Duplication, Precedence, Tied Ranks & Byes (R26) ---
+const mergeFixtureDir = mkdtempSync(join(tmpdir(), 'fantasy-drafter-merge-'));
+const mergeInputPath = join(mergeFixtureDir, 'workflow_input.json');
+
+const mockWorkflowPayload = {
+  result: {
+    dynastySF: {
+      players: [
+        // Tied best rank (rank 1), testing stable input order preservation
+        { name: 'Alpha Player Jr.', rank: 1, team: 'KC', pos: 'WR', age: 24 },
+        { name: 'Beta Player II', rank: 1, team: 'BUF', pos: 'RB', age: 25 },
+        // Normalized duplicate with differing casing/punctuation and conflicting positions/teams
+        { name: 'A.J. Multi-Source', rank: 10, team: 'TEN', pos: 'WR', age: 26 },
+        { name: "AJ Multi'Source", rank: 99 },
+        // Non-QB missing dynSF should borrow dyn1QB, but QB should never borrow
+        { name: 'Charlie QB', rank: null, team: 'BAL', pos: 'QB' },
+        { name: 'Delta TE', rank: null, team: 'SF', pos: 'TE' },
+      ],
+      sourceUrls: ['https://example.com/dyn-sf'],
+    },
+    dynasty1QB: {
+      players: [
+        { name: 'A.J. Multi-Source', rank: 12, team: 'PHI', pos: 'TE' },
+        { name: 'Charlie QB', rank: 5, team: 'BAL', pos: 'QB' },
+        { name: 'Delta TE', rank: 8, team: 'SF', pos: 'TE' },
+      ],
+      sourceUrls: ['https://example.com/dyn-1qb'],
+    },
+    redraft: {
+      players: [
+        // Duplicate entry for AJ Multi-Source in redraft; redraft pos priority breaks ties
+        { name: "AJ Multi'Source", rank: 8, team: 'PHI', pos: 'TE' },
+      ],
+      sourceUrls: ['https://example.com/redraft'],
+    },
+    adp: {
+      players: [
+        { name: 'Alpha Player', adp: 5 },
+        { name: 'AJ MultiSource', adp: 20, pos: 'WR' },
+      ],
+      sourceUrls: ['https://example.com/adp'],
+    },
+    rookies: {
+      players: [{ name: 'Beta Player', age: 25 }],
+      sourceUrls: ['https://example.com/rookies'],
+    },
+    byes: {
+      teams: [
+        { abbr: 'KC', week: 6 },
+        { abbr: 'BUF', week: 12 },
+        { abbr: 'PHI', week: 5 },
+        { abbr: 'SF', week: 9 },
+      ],
+      sourceUrls: ['https://example.com/byes'],
+    },
+  },
+};
+
+writeFileSync(mergeInputPath, JSON.stringify(mockWorkflowPayload, null, 2), 'utf-8');
+
+const mergeScript = join(process.cwd(), 'scripts', 'merge_data.py');
+try {
+  const mergeRun = spawnSync('python', [mergeScript, mergeInputPath], {
+    encoding: 'utf-8',
+    cwd: mergeFixtureDir,
+  });
+  eq(mergeRun.status, 0, `merge_data.py execution exits with 0 (${mergeRun.stderr || ''})`);
+
+  const mergedJsContent = readFileSync(join(mergeFixtureDir, 'players-data.js'), 'utf-8');
+
+  const sandbox = { window: {} };
+  runInNewContext(mergedJsContent, sandbox);
+  const mergedData = sandbox.window.DRAFT_DATA;
+
+  eq(mergedData.byes.KC, 6, 'byes map contains KC: 6');
+  eq(mergedData.byes.BUF, 12, 'byes map contains BUF: 12');
+  eq(mergedData.byes.PHI, 5, 'byes map contains PHI: 5');
+  eq(mergedData.sources.dynastySF[0], 'https://example.com/dyn-sf', 'dynastySF source preserved');
+
+  const players = mergedData.players;
+  eq(
+    players.map((player) => player.name),
+    ['Alpha Player Jr.', 'Beta Player II', 'A.J. Multi-Source', 'Delta TE'],
+    'Normalized duplicates merge once and tied ranks retain source order',
+  );
+
+  // Check stable sort on tied ranks (both rank 1; Alpha Player Jr. appeared before Beta Player II)
+  eq(
+    players[0].name,
+    'Alpha Player Jr.',
+    'Tied rank 1 preserves source input order for Alpha Player',
+  );
+  eq(players[0].pos, 'WR', 'Alpha Player pos is WR');
+  eq(players[0].team, 'KC', 'Alpha Player team is KC');
+  eq(players[0].bye, 6, 'Alpha Player bye is 6');
+  eq(players[0].dynSF, 1, 'Alpha Player dynSF is 1');
+  eq(players[0].adp, 5, 'Alpha Player adp is 5');
+  eq(players[0].rookie, false, 'Alpha Player is not rookie');
+
+  eq(players[1].name, 'Beta Player II', 'Tied rank 1 preserves source input order for Beta Player');
+  eq(players[1].pos, 'RB', 'Beta Player pos is RB');
+  eq(players[1].team, 'BUF', 'Beta Player team is BUF');
+  eq(players[1].bye, 12, 'Beta Player bye is 12');
+  eq(players[1].dynSF, 1, 'Beta Player dynSF is 1');
+  eq(players[1].rookie, true, 'Beta Player flagged as rookie via matching norm_name in rookies');
+
+  // Check normalized duplicate merge
+  const aj = players.find((p) => p.name === 'A.J. Multi-Source');
+  assert(Boolean(aj), 'Normalized duplicates folded into single record for A.J. Multi-Source');
+  eq(aj.dynSF, 10, 'A.J. Multi-Source dynSF from dynastySF source');
+  eq(aj.dyn1QB, 12, 'A.J. Multi-Source dyn1QB from dynasty1QB source');
+  eq(aj.redraft, 8, 'A.J. Multi-Source redraft from redraft source');
+  eq(aj.pos, 'TE', 'Redraft position priority resolves the WR/TE vote tie');
+  // Majority team: PHI (2 votes from dynasty1QB and redraft) vs TEN (1 vote from dynastySF) -> PHI
+  eq(aj.team, 'PHI', 'Team voting selects majority PHI over TEN');
+  eq(aj.bye, 5, 'A.J. Multi-Source receives PHI bye 5');
+
+  // Check superflex fallback borrowing:
+  // Delta TE (non-QB) has dynSF=null and dyn1QB=8 -> dynSF borrowed as 8
+  const delta = players.find((p) => p.name === 'Delta TE');
+  assert(Boolean(delta), 'Delta TE present in output');
+  eq(delta.dynSF, 8, 'Non-QB missing dynSF borrows dyn1QB');
+  eq(delta.dyn1QB, 8, 'Delta TE dyn1QB is 8');
+  eq(delta.team, 'SF', 'Delta TE team is SF');
+  eq(delta.bye, 9, 'Delta TE bye is 9');
+
+  // Charlie QB has dynSF=null, redraft=null, adp=null -> filtered out of out (not superflex ranked and QB never borrows)
+  const charlie = players.find((p) => p.name === 'Charlie QB');
+  eq(
+    charlie,
+    undefined,
+    'QB missing dynSF never borrows dyn1QB and is filtered out if unranked otherwise',
+  );
+} finally {
+  rmSync(mergeFixtureDir, { recursive: true, force: true });
+}
+
 const success = finishSuite('Data Pipeline & Ingestion');
 process.exit(success ? 0 : 1);

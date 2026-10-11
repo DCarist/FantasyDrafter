@@ -1,23 +1,27 @@
 // Test Suite for Waivers & Market Radar, Need Matching Tiers, Watchlist, and Positional Depth Rooms
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import vm from 'node:vm';
-import { assert, eq, finishSuite, printSuiteHeader, resetFailures } from './test-helper.mjs';
+import {
+  assert,
+  createTempFixture,
+  eq,
+  finishSuite,
+  printSuiteHeader,
+  resetFailures,
+  runPythonJson,
+} from './test-helper.mjs';
 
 resetFailures();
 printSuiteHeader('Waivers & Market Radar, Need Matching & Team Rooms');
 
-const tempDir = mkdtempSync(join(tmpdir(), 'fantasy-waivers-market-'));
+const { dir: tempDir, cleanup: cleanupTempDir } = createTempFixture('fantasy-waivers-market-');
 const TEST_DB = join(tempDir, 'waivers.db');
 try {
   const pyRunner = (script, watchlistPlayer = '') => {
-    const output = execFileSync(process.execPath ? 'python' : 'python3', ['-c', script], {
-      encoding: 'utf-8',
-      env: { ...process.env, TEST_DB, WATCHLIST_PLAYER: watchlistPlayer },
+    return runPythonJson(script, {
+      env: { TEST_DB, WATCHLIST_PLAYER: watchlistPlayer },
     });
-    return JSON.parse(output.trim());
   };
 
   // 1. Availability Exclusion & Roster Protection
@@ -492,8 +496,6 @@ print(json.dumps({
     // Dispatch request 2
     const p2 = mgr.fetchWaivers(filter2);
 
-    eq(state.loading, true, `Loading is true while both requests pending for ${categoryName}`);
-
     // Resolve request 2 first (reverse-order)
     resolveReq2();
     await p2;
@@ -604,7 +606,7 @@ print(json.dumps({
     'Obsolete search debounce does NOT dispatch fetch after filter change',
   );
 
-  // Test: Stale success/failure while newer pending preserves loading indicator
+  // Stale success/failure cannot replace last-good rows while the latest request is pending.
   let resolveStaleReq;
   let resolveNewerReq;
   let isStaleFailing = false;
@@ -628,23 +630,18 @@ print(json.dumps({
   };
 
   // Dispatch req1 then req2
+  state.waivers = [{ name: 'Before pending' }];
   const pending1 = mgr.fetchWaivers({ pos: 'WR' });
   const pending2 = mgr.fetchWaivers({ pos: 'RB' });
-  eq(state.loading, true, 'Loading is true with two requests pending');
 
   // Stale success arrives while newer is pending
   resolveStaleReq();
   await pending1;
-  eq(
-    state.loading,
-    true,
-    'Loading remains true after stale completion while newer request is pending',
-  );
+  eq(state.waivers, [{ name: 'Before pending' }], 'Stale success preserves last-good rows');
 
   // Newer resolves
   resolveNewerReq();
   await pending2;
-  eq(state.loading, false, 'Loading is false once newer request settles');
   eq(state.waivers[0].name, 'Newer', 'Newer rows committed to state');
 
   // Test: Stale failure while newer pending
@@ -653,24 +650,18 @@ print(json.dumps({
   isStaleFailing = true;
   const failPending1 = mgr.fetchWaivers({ pos: 'WR' });
   const failPending2 = mgr.fetchWaivers({ pos: 'RB' });
-  eq(state.loading, true, 'Loading is true with two requests pending');
 
   // Stale fails
   resolveStaleReq();
   await failPending1;
-  eq(
-    state.loading,
-    true,
-    'Loading remains true after stale failure while newer request is pending',
-  );
+  eq(state.waivers, [{ name: 'Newer' }], 'Stale failure preserves the latest successful rows');
 
   // Newer resolves
   resolveNewerReq();
   await failPending2;
-  eq(state.loading, false, 'Loading is false once newer settles after stale failure');
   eq(state.waivers[0].name, 'Newer', 'Newer rows committed');
 
-  // Test: Latest failure preserves last valid rows and clears only latest pending state
+  // Latest failure preserves last valid rows.
   state.waivers = [{ name: 'Last Valid Player' }];
   ctx.fetch = async () => ({
     ok: false,
@@ -678,7 +669,6 @@ print(json.dumps({
     json: async () => ({ ok: false, error: 'Internal Error' }),
   });
   const failResult = await mgr.fetchWaivers({ pos: 'ALL' });
-  eq(state.loading, false, 'Latest failure clears pending indicator');
   eq(
     state.waivers,
     [{ name: 'Last Valid Player' }],
@@ -1538,7 +1528,7 @@ with tempfile.TemporaryDirectory(prefix='r07-needs-') as td:
     'Need matches emitted in strict canonical tier order: all INJURY_SUB in starter order, HANDCUFF, UPGRADE, BYE_FILLER, EMPTY_SLOT',
   );
 } finally {
-  rmSync(tempDir, { recursive: true, force: true });
+  cleanupTempDir();
 }
 
 const suitePassed = finishSuite('Waivers & Market Radar, Need Matching & Team Rooms');

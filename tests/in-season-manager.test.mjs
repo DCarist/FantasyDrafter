@@ -1,59 +1,41 @@
 // Test Suite for In-Season Roster Management, Date-Partitioned Snapshots,
 // News Aggregation, Waiver Matrix, and Power Rankings
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { assert, eq, finishSuite, printSuiteHeader, resetFailures } from './test-helper.mjs';
+import {
+  assert,
+  createTempFixture,
+  eq,
+  finishSuite,
+  printSuiteHeader,
+  resetFailures,
+  runPythonJson,
+} from './test-helper.mjs';
 
 resetFailures();
 printSuiteHeader('In-Season Roster Management & Multi-League Engine');
 
-const tempDir = mkdtempSync(join(tmpdir(), 'fantasy-in-season-manager-'));
+const { dir: tempDir, cleanup: cleanupTempDir } = createTempFixture('fantasy-in-season-manager-');
 const TEST_DB = join(tempDir, 'manager.db');
 try {
   // 1. Python In-Season Manager Core Engine & SQLite Verification
   const pyRunner = (script) => {
-    const output = execFileSync(process.execPath ? 'python' : 'python3', ['-c', script], {
-      encoding: 'utf-8',
-      env: { ...process.env, TEST_DB },
+    return runPythonJson(script, {
+      env: { TEST_DB },
     });
-    return JSON.parse(output.trim());
   };
 
-  const initAndSeedScript = `
-import json, sys, os
-sys.path.insert(0, os.path.abspath('.'))
-from scripts import in_season_manager as mgr
-
-mgr.init_db(os.environ["TEST_DB"])
-mgr.seed_demo_data(db_path=os.environ["TEST_DB"])
-leagues = mgr.get_leagues(db_path=os.environ["TEST_DB"])
-
-print(json.dumps({
-    "leagues_count": len(leagues),
-    "leagues": leagues
-}))
-`;
-
-  const res1 = pyRunner(initAndSeedScript);
-  eq(res1.leagues_count, 2, 'Seeded exactly 2 leagues (Sleeper + ESPN)');
-  assert(
-    res1.leagues.some((l) => l.platform === 'sleeper'),
-    'Contains Sleeper league',
-  );
-  assert(
-    res1.leagues.some((l) => l.platform === 'espn'),
-    'Contains ESPN league',
-  );
-
-  // 2. Date-Partitioned Historical Snapshots & Daily Upsert
-  const historyScript = `
+  // 1 & 2. Cohesive Initialization, Seed Data, and Date-Partitioned Historical Snapshots Daily Upsert
+  const initSeedAndHistoryScript = `
 import json, sys, os
 sys.path.insert(0, os.path.abspath('.'))
 from scripts import in_season_manager as mgr
 
 db = os.environ["TEST_DB"]
+mgr.init_db(db)
+mgr.seed_demo_data(db_path=db)
+leagues = mgr.get_leagues(db_path=db)
+
 lid = 'league_demo_sleeper_dynasty'
 
 # Fetch history for Team 1
@@ -71,14 +53,32 @@ updated_team_12 = mgr.get_roster_snapshots(lid, snapshot_date=today, db_path=db)
 t12_points = [r["points"] for r in updated_team_12 if r["team_id"] == "12"][0]
 
 print(json.dumps({
-    "initial_history_len": initial_count,
-    "after_history_len": len(history_after_upsert),
-    "updated_points": t12_points,
-    "latest_teams_count": len(latest_rosters)
+    "init_seed": {
+        "leagues_count": len(leagues),
+        "leagues": leagues
+    },
+    "history": {
+        "initial_history_len": initial_count,
+        "after_history_len": len(history_after_upsert),
+        "updated_points": t12_points,
+        "latest_teams_count": len(latest_rosters)
+    }
 }))
 `;
 
-  const res2 = pyRunner(historyScript);
+  const resInitHistory = pyRunner(initSeedAndHistoryScript);
+  const res1 = resInitHistory.init_seed;
+  eq(res1.leagues_count, 2, 'Seeded exactly 2 leagues (Sleeper + ESPN)');
+  assert(
+    res1.leagues.some((l) => l.platform === 'sleeper'),
+    'Contains Sleeper league',
+  );
+  assert(
+    res1.leagues.some((l) => l.platform === 'espn'),
+    'Contains ESPN league',
+  );
+
+  const res2 = resInitHistory.history;
   eq(res2.initial_history_len, 2, 'History tracks multiple dates (Yesterday + Today)');
   eq(res2.after_history_len, 2, 'Same-day refresh upserts in-place without duplicate rows');
   eq(res2.updated_points, 999.0, 'Snapshot data successfully updated on upsert');
@@ -1616,7 +1616,7 @@ sync_rosters_status = (
     and ref_sync.get("league_statuses", {}).get("sleeper_sync_test", {}).get("platform") == "sleeper"
 )
 
-print(json.dumps({
+feed_results = {
     "doctype_err": doctype_err,
     "malformed_err": malformed_err,
     "oversize_err": oversize_err,
@@ -1634,9 +1634,80 @@ print(json.dumps({
     "paged_different": paged_p1["news"][0]["id"] != paged_p2["news"][0]["id"] if paged_p1["news"] and paged_p2["news"] else False,
     "sync_rosters_saved": sync_rosters_saved,
     "sync_rosters_status": sync_rosters_status,
+}
+
+# 9.B Prepared News Matcher Direct Identity & Impact Contract Tests
+p_mahomes = {"id": "p1", "name": "Patrick Mahomes", "pos": "QB", "canonical_key": "k:p1"}
+p_kelce = {"id": "p2", "name": "Travis Kelce", "pos": "TE", "canonical_key": "k:p2"}
+p_harrison = {"id": "p3", "name": "Marvin Harrison Jr.", "pos": "WR", "canonical_key": "k:p3"}
+p_walker = {"id": "p4", "name": "Kenneth Walker III", "pos": "RB", "canonical_key": "k:p4"}
+p_aj = {"id": "p5", "name": "A.J. Brown", "pos": "WR", "canonical_key": "k:p5"}
+p_green = {"id": "p6", "name": "A.J. Green.", "pos": "WR", "canonical_key": "k:p6"}
+p_cowboys = {"id": "p7", "name": "Dallas Cowboys", "pos": "DST", "canonical_key": "k:p7"}
+p_bills = {"id": "p8", "name": "Buffalo Bills D/ST", "pos": "DST", "canonical_key": "k:p8"}
+p_lamar = {"id": "p9", "name": "Lamar", "pos": "QB", "canonical_key": "k:p9"}
+p_empty_name = {"id": "p10", "name": "", "pos": "RB", "canonical_key": "k:p10"}
+p_josh1 = {"id": "p11", "name": "Josh Allen", "pos": "QB", "canonical_key": "k:p11"}
+p_josh2 = {"id": "p12", "name": "Josh Allen", "pos": "LB", "canonical_key": "k:p12"}
+p_dj1 = {"id": "p13", "name": "D.J. Moore", "pos": "WR", "canonical_key": "k:p13"}
+p_dj2 = {"id": "p14", "name": "DJ Moore", "pos": "WR", "canonical_key": "k:p14"}
+p_broncos = {"id": "p_single_dst", "name": "Broncos", "pos": "DST", "canonical_key": "k:broncos"}
+
+owned = {
+    p["canonical_key"]: p
+    for p in [
+        p_mahomes, p_kelce, p_harrison, p_walker, p_aj, p_green,
+        p_cowboys, p_bills, p_lamar, p_empty_name,
+        p_josh1, p_josh2, p_dj1, p_dj2, p_broncos
+    ]
+}
+
+prep = mgr.prepare_news_matcher(owned)
+prep_rev = mgr.prepare_news_matcher({p["canonical_key"]: p for p in [p_kelce, p_mahomes]})
+
+def run_match(item, matcher=prep):
+    return [{"name": p["name"], "impact": imp} for p, imp in mgr.match_feed_item_to_players(item, matcher)]
+
+matcher_results = {
+    "full_name_title": run_match({"title": "Patrick Mahomes throws 5 touchdowns in dominant win", "description": ""}),
+    "full_name_body": run_match({"title": "Game Highlights", "description": "Chiefs tight end Travis Kelce recorded 10 receptions for 120 yards."}),
+    "case_insensitivity": run_match({"title": "patrick mahomes and TRAVIS KELCE celebrate after victory", "description": ""}),
+    "token_boundary": run_match({"title": "Patrick Mahomesian passes and Kelceesque catches amaze fans", "description": ""}),
+    "suffix_full": run_match({"title": "Marvin Harrison Jr. made an incredible toe-tap catch", "description": ""}),
+    "suffix_stripped": run_match({"title": "Marvin Harrison made an incredible catch, while Kenneth Walker rushed for 100 yards", "description": ""}),
+    "literal_punctuation": run_match({"title": "A.J. Brown catches game-winner", "description": ""}),
+    "punctuation_mismatch": run_match({"title": "AJ Brown catches game-winner", "description": ""}),
+    "trailing_period_stripped": run_match({"title": "Veteran A.J. Green announces retirement", "description": "Ten-time Pro Bowler steps away."}),
+    "empty_text": run_match({"title": "", "description": ""}),
+    "whitespace_only": run_match({"title": "   ", "description": "  " + chr(9) + chr(10) + "  "}),
+    "missing_keys": run_match({}),
+    "unnamed_and_single_token_excluded": run_match({"title": "Lamar ran for 80 yards", "description": ""}),
+    "normalized_collisions_excluded": run_match({"title": "Josh Allen passed for 300 yards and D.J. Moore had 8 catches", "description": ""}),
+    "surname_only_rejected": run_match({"title": "Mahomes led the drive, but Kelce was stopped short", "description": ""}),
+    "multiple_names_stable_owned_order": run_match({"title": "Travis Kelce and Patrick Mahomes connect on game-winner", "description": ""}),
+    "reverse_owned_order": run_match({"title": "Patrick Mahomes and Travis Kelce connect on game-winner", "description": ""}, matcher=prep_rev),
+    "dst_bare_name_rejected": run_match({"title": "Dallas Cowboys trade backup quarterback to rivals", "description": "Front office news."}),
+    "dst_accepted_defense_context": run_match({"title": "Dallas Cowboys defense held opponents to under 200 yards", "description": ""}),
+    "dst_accepted_dst_context": run_match({"title": "Dallas Cowboys D/ST scored two defensive touchdowns", "description": ""}),
+    "dst_accepted_special_teams_context": run_match({"title": "Dallas Cowboys special teams forced a crucial fumble", "description": ""}),
+    "dst_name_contains_dst_accepted": run_match({"title": "Buffalo Bills D/ST ranks first in fantasy points", "description": ""}),
+    "dst_first_occurrence_no_context_later_has_context": run_match({"title": "Dallas Cowboys traded a draft pick, but later Dallas Cowboys defense held strong.", "description": ""}),
+    "dst_distant_context_rejected": run_match({"title": "Dallas Cowboys were excellent in yesterday's big divisional game and their defense was dominant.", "description": ""}),
+    "dst_single_token_accepted": run_match({"title": "Broncos defense forced five turnovers in blowout victory", "description": ""}),
+    "impact_injury_only": run_match({"title": "Patrick Mahomes suffered an ankle sprain", "description": "Ruled out for week."}),
+    "impact_breaking_only": run_match({"title": "Breaking: Patrick Mahomes signed a record contract extension", "description": "Major transaction."}),
+    "impact_precedence_injury_over_breaking": run_match({"title": "Breaking: Patrick Mahomes placed on IR after surgery", "description": "Traded player is out."}),
+    "impact_info_only": run_match({"title": "Patrick Mahomes attends charity press conference", "description": "Speaking to media."}),
+}
+
+print(json.dumps({
+    "feed": feed_results,
+    "matcher": matcher_results,
 }))
 `;
-  const res9 = pyRunner(newsFeedScript);
+  const resNewsFeedAndMatcher = pyRunner(newsFeedScript);
+  const res9 = resNewsFeedAndMatcher.feed;
+  const resMatcher = resNewsFeedAndMatcher.matcher;
   assert(res9.doctype_err, 'parse_rss_feed_xml strictly rejects DOCTYPE and ENTITY declarations');
   assert(
     res9.malformed_err,
@@ -1686,77 +1757,6 @@ print(json.dumps({
   assert(res9.paged_different, 'Pagination offsets yield stable distinct pages');
 
   // 9.B Prepared News Matcher Direct Identity & Impact Contract Tests
-  const preparedNewsMatcherScript = `
-import json, sys, os
-sys.path.insert(0, os.path.abspath('.'))
-from scripts import in_season_manager as mgr
-
-p_mahomes = {"id": "p1", "name": "Patrick Mahomes", "pos": "QB", "canonical_key": "k:p1"}
-p_kelce = {"id": "p2", "name": "Travis Kelce", "pos": "TE", "canonical_key": "k:p2"}
-p_harrison = {"id": "p3", "name": "Marvin Harrison Jr.", "pos": "WR", "canonical_key": "k:p3"}
-p_walker = {"id": "p4", "name": "Kenneth Walker III", "pos": "RB", "canonical_key": "k:p4"}
-p_aj = {"id": "p5", "name": "A.J. Brown", "pos": "WR", "canonical_key": "k:p5"}
-p_green = {"id": "p6", "name": "A.J. Green.", "pos": "WR", "canonical_key": "k:p6"}
-p_cowboys = {"id": "p7", "name": "Dallas Cowboys", "pos": "DST", "canonical_key": "k:p7"}
-p_bills = {"id": "p8", "name": "Buffalo Bills D/ST", "pos": "DST", "canonical_key": "k:p8"}
-p_lamar = {"id": "p9", "name": "Lamar", "pos": "QB", "canonical_key": "k:p9"}
-p_empty_name = {"id": "p10", "name": "", "pos": "RB", "canonical_key": "k:p10"}
-p_josh1 = {"id": "p11", "name": "Josh Allen", "pos": "QB", "canonical_key": "k:p11"}
-p_josh2 = {"id": "p12", "name": "Josh Allen", "pos": "LB", "canonical_key": "k:p12"}
-p_dj1 = {"id": "p13", "name": "D.J. Moore", "pos": "WR", "canonical_key": "k:p13"}
-p_dj2 = {"id": "p14", "name": "DJ Moore", "pos": "WR", "canonical_key": "k:p14"}
-p_broncos = {"id": "p_single_dst", "name": "Broncos", "pos": "DST", "canonical_key": "k:broncos"}
-
-owned = {
-    p["canonical_key"]: p
-    for p in [
-        p_mahomes, p_kelce, p_harrison, p_walker, p_aj, p_green,
-        p_cowboys, p_bills, p_lamar, p_empty_name,
-        p_josh1, p_josh2, p_dj1, p_dj2, p_broncos
-    ]
-}
-
-prep = mgr.prepare_news_matcher(owned)
-prep_rev = mgr.prepare_news_matcher({p["canonical_key"]: p for p in [p_kelce, p_mahomes]})
-
-def run_match(item, matcher=prep):
-    return [{"name": p["name"], "impact": imp} for p, imp in mgr.match_feed_item_to_players(item, matcher)]
-
-results = {
-    "full_name_title": run_match({"title": "Patrick Mahomes throws 5 touchdowns in dominant win", "description": ""}),
-    "full_name_body": run_match({"title": "Game Highlights", "description": "Chiefs tight end Travis Kelce recorded 10 receptions for 120 yards."}),
-    "case_insensitivity": run_match({"title": "patrick mahomes and TRAVIS KELCE celebrate after victory", "description": ""}),
-    "token_boundary": run_match({"title": "Patrick Mahomesian passes and Kelceesque catches amaze fans", "description": ""}),
-    "suffix_full": run_match({"title": "Marvin Harrison Jr. made an incredible toe-tap catch", "description": ""}),
-    "suffix_stripped": run_match({"title": "Marvin Harrison made an incredible catch, while Kenneth Walker rushed for 100 yards", "description": ""}),
-    "literal_punctuation": run_match({"title": "A.J. Brown catches game-winner", "description": ""}),
-    "punctuation_mismatch": run_match({"title": "AJ Brown catches game-winner", "description": ""}),
-    "trailing_period_stripped": run_match({"title": "Veteran A.J. Green announces retirement", "description": "Ten-time Pro Bowler steps away."}),
-    "empty_text": run_match({"title": "", "description": ""}),
-    "whitespace_only": run_match({"title": "   ", "description": "  " + chr(9) + chr(10) + "  "}),
-    "missing_keys": run_match({}),
-    "unnamed_and_single_token_excluded": run_match({"title": "Lamar ran for 80 yards", "description": ""}),
-    "normalized_collisions_excluded": run_match({"title": "Josh Allen passed for 300 yards and D.J. Moore had 8 catches", "description": ""}),
-    "surname_only_rejected": run_match({"title": "Mahomes led the drive, but Kelce was stopped short", "description": ""}),
-    "multiple_names_stable_owned_order": run_match({"title": "Travis Kelce and Patrick Mahomes connect on game-winner", "description": ""}),
-    "reverse_owned_order": run_match({"title": "Patrick Mahomes and Travis Kelce connect on game-winner", "description": ""}, matcher=prep_rev),
-    "dst_bare_name_rejected": run_match({"title": "Dallas Cowboys trade backup quarterback to rivals", "description": "Front office news."}),
-    "dst_accepted_defense_context": run_match({"title": "Dallas Cowboys defense held opponents to under 200 yards", "description": ""}),
-    "dst_accepted_dst_context": run_match({"title": "Dallas Cowboys D/ST scored two defensive touchdowns", "description": ""}),
-    "dst_accepted_special_teams_context": run_match({"title": "Dallas Cowboys special teams forced a crucial fumble", "description": ""}),
-    "dst_name_contains_dst_accepted": run_match({"title": "Buffalo Bills D/ST ranks first in fantasy points", "description": ""}),
-    "dst_first_occurrence_no_context_later_has_context": run_match({"title": "Dallas Cowboys traded a draft pick, but later Dallas Cowboys defense held strong.", "description": ""}),
-    "dst_distant_context_rejected": run_match({"title": "Dallas Cowboys were excellent in yesterday's big divisional game and their defense was dominant.", "description": ""}),
-    "dst_single_token_accepted": run_match({"title": "Broncos defense forced five turnovers in blowout victory", "description": ""}),
-    "impact_injury_only": run_match({"title": "Patrick Mahomes suffered an ankle sprain", "description": "Ruled out for week."}),
-    "impact_breaking_only": run_match({"title": "Breaking: Patrick Mahomes signed a record contract extension", "description": "Major transaction."}),
-    "impact_precedence_injury_over_breaking": run_match({"title": "Breaking: Patrick Mahomes placed on IR after surgery", "description": "Traded player is out."}),
-    "impact_info_only": run_match({"title": "Patrick Mahomes attends charity press conference", "description": "Speaking to media."}),
-}
-
-print(json.dumps(results))
-`;
-  const resMatcher = pyRunner(preparedNewsMatcherScript);
   eq(
     resMatcher.full_name_title,
     [{ name: 'Patrick Mahomes', impact: 'info' }],
@@ -2244,15 +2244,13 @@ print(json.dumps({
   );
 
   // 11. Phase 3 Concurrency, Refresh Lifecycle, and Batched Storage
-  const tempDirPhase3 = mkdtempSync(join(tmpdir(), 'fantasy-phase3-clean-'));
+  const { dir: tempDirPhase3, cleanup: cleanupTempDirPhase3 } =
+    createTempFixture('fantasy-phase3-clean-');
   try {
     const phase3Runner = (script) => {
-      const output = execFileSync('python', ['-'], {
-        encoding: 'utf-8',
-        input: script,
-        env: { ...process.env, P3_DIR: tempDirPhase3 },
+      return runPythonJson(script, {
+        env: { P3_DIR: tempDirPhase3 },
       });
-      return JSON.parse(output.trim());
     };
 
     const phase3Script = `
@@ -3151,10 +3149,10 @@ print(json.dumps({
       'R16b: Revised publisher GUID updates headline and reconciles player association',
     );
   } finally {
-    rmSync(tempDirPhase3, { recursive: true, force: true });
+    cleanupTempDirPhase3();
   }
 } finally {
-  rmSync(tempDir, { recursive: true, force: true });
+  cleanupTempDir();
 }
 
 const success = finishSuite('In-Season Roster Management & Multi-League Engine');

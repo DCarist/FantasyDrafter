@@ -62,7 +62,7 @@ _SLEEPER_CACHE_LOCK = threading.Lock()
 _SLEEPER_GENERATION: int = 0
 _SLEEPER_CACHE_ID: int = 0
 _SLEEPER_PLAYERS_CACHE: dict[str, dict[str, Any]] | None = None
-_SLEEPER_ID_BY_NORM_NAME: dict[str, str] | None = None
+_SLEEPER_BY_FULL_NAME: dict[str, tuple[str, dict[str, Any]]] = {}
 _SLEEPER_IDS_BY_NAME_POS_TEAM: dict[tuple[str, str, str], list[str]] = {}
 
 # Owned index bounded preparation cache
@@ -418,7 +418,7 @@ def load_sleeper_players_cache() -> dict[str, dict[str, Any]]:
     """Loads Sleeper player cache mapping player_id to metadata."""
     global \
         _SLEEPER_PLAYERS_CACHE, \
-        _SLEEPER_ID_BY_NORM_NAME, \
+        _SLEEPER_BY_FULL_NAME, \
         _SLEEPER_IDS_BY_NAME_POS_TEAM, \
         _SLEEPER_GENERATION, \
         _SLEEPER_CACHE_ID
@@ -439,29 +439,33 @@ def load_sleeper_players_cache() -> dict[str, dict[str, Any]]:
         else:
             loaded_data = {}
 
-        norm_name_map: dict[str, str] = {}
+        sleeper_by_full_name: dict[str, tuple[str, dict[str, Any]]] = {}
         by_name_pos_team: dict[tuple[str, str, str], list[str]] = {}
         if isinstance(loaded_data, dict):
             for pid, pdata in loaded_data.items():
                 if isinstance(pdata, dict):
-                    fn = (
+                    # Purpose-correct first-match full_name-only Sleeper index for dossier
+                    fn_exact = pdata.get("full_name", "")
+                    norm_exact = normalize_name(fn_exact)
+                    if norm_exact not in sleeper_by_full_name:
+                        sleeper_by_full_name[norm_exact] = (str(pid), pdata)
+                    # Broader fallback name resolution for positional/team identity map
+                    fn_broad = (
                         pdata.get("full_name")
                         or pdata.get("name")
                         or f"{pdata.get('first_name', '')} {pdata.get('last_name', '')}".strip()
                     )
-                    if fn:
-                        norm = normalize_name(fn)
-                        if norm and norm not in norm_name_map:
-                            norm_name_map[norm] = str(pid)
+                    if fn_broad:
+                        norm_broad = normalize_name(fn_broad)
                         pos = str(pdata.get("position") or "").upper()
                         if pos in ("DEF", "D/ST"):
                             pos = "DST"
                         team = str(pdata.get("team") or "").upper()
-                        k = (norm, pos, team)
+                        k = (norm_broad, pos, team)
                         by_name_pos_team.setdefault(k, []).append(str(pid))
 
         _SLEEPER_PLAYERS_CACHE = loaded_data
-        _SLEEPER_ID_BY_NORM_NAME = norm_name_map
+        _SLEEPER_BY_FULL_NAME = sleeper_by_full_name
         _SLEEPER_IDS_BY_NAME_POS_TEAM = by_name_pos_team
         _SLEEPER_CACHE_ID = id(_SLEEPER_PLAYERS_CACHE)
         _SLEEPER_GENERATION += 1
@@ -7015,7 +7019,6 @@ def calculate_defensive_rankings(season: int = 2026, db_path: str = DB_PATH) -> 
 
 def get_player_details(
     player_name: str,
-    league_id: str | None = None,
     db_path: str = DB_PATH,
 ) -> dict[str, Any]:
     """Assembles comprehensive player details, game logs, next matchup scouting, depth chart, schedule, and cross-league portfolio."""
@@ -7025,21 +7028,19 @@ def get_player_details(
 
     # 1. Base player metadata
     ds = get_dataset_snapshot()
-    players_cache = ds.players
-    base_player = next(
-        (p for p in players_cache if normalize_name(p.get("name", "")) == norm_target),
-        None,
-    )
+    if norm_target:
+        base_player = ds.player_by_name.get(norm_target)
+    else:
+        # Preserve original direct-call edge scan for blank master names
+        base_player = next(
+            (p for p in ds.players if normalize_name(p.get("name", "")) == ""),
+            None,
+        )
 
-    sleeper_cache = load_sleeper_players_cache()
-    s_id, s_info = next(
-        (
-            (k, v)
-            for k, v in sleeper_cache.items()
-            if normalize_name(v.get("full_name", "")) == norm_target
-        ),
-        (None, {}),
-    )
+    load_sleeper_players_cache()
+    with _SLEEPER_CACHE_LOCK:
+        s_entry = _SLEEPER_BY_FULL_NAME.get(norm_target)
+    s_id, s_info = s_entry if s_entry else (None, {})
 
     p_name = str(
         base_player.get("name") if base_player else (s_info.get("full_name") or player_name)
@@ -7456,9 +7457,12 @@ def get_player_details(
     # 6. Player News (Exact canonical key match, or unique normalized name for legacy rows)
     player_leagues = owned_p.get("leagues", []) if owned_p else []
 
-    name_matches_cache = [
-        p for p in players_cache if normalize_name(p.get("name", "")) == norm_target
-    ]
+    if norm_target:
+        name_matches_cache_count = ds.player_name_counts.get(norm_target, 0)
+    else:
+        name_matches_cache_count = sum(
+            1 for p in ds.players if normalize_name(p.get("name", "")) == ""
+        )
     news_rows = []
     if canonical_key:
         # Keep the same ten feed stories available to the optional AI citation window.
@@ -7473,7 +7477,7 @@ def get_player_details(
                 (canonical_key,),
             ).fetchall()
         )
-    if len(name_matches) <= 1 and len(name_matches_cache) <= 1:
+    if len(name_matches) <= 1 and name_matches_cache_count <= 1:
         if canonical_key:
             news_rows.extend(
                 conn.execute(

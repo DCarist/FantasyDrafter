@@ -7,16 +7,17 @@ Run after merge-data.py; safe to re-run (overwrites schedules/blurbs each time).
 
 import json
 import os
-import re
 import sys
 from datetime import date
 
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
 
-def norm_name(name):
-    s = str(name).lower()
-    s = re.sub(r"[.'’,-]", "", s)
-    s = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b", "", s)
-    return re.sub(r"\s+", " ", s).strip()
+try:
+    from names_util import norm_name
+except ImportError:
+    from scripts.names_util import norm_name
 
 
 def main():

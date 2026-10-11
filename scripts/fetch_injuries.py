@@ -8,7 +8,6 @@ Usage:
 import argparse
 import json
 import os
-import re
 import sys
 from datetime import date
 
@@ -30,9 +29,10 @@ if SCRIPTS_DIR not in sys.path:
 
 try:
     from espn_client import fetch_espn_json
+    from names_util import norm_name
 except ImportError:
     from scripts.espn_client import fetch_espn_json
-
+    from scripts.names_util import norm_name
 ESPN_INJURIES_URL = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/injuries"
 
 STATUS_CODE_MAP = {
@@ -49,13 +49,6 @@ STATUS_CODE_MAP = {
     "probable": "P",
     "p": "P",
 }
-
-
-def norm_name(name):
-    s = str(name).lower()
-    s = re.sub(r"[.'’,-]", "", s)
-    s = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b", "", s)
-    return re.sub(r"\s+", " ", s).strip()
 
 
 def build_player_lookup(players):

@@ -75,6 +75,7 @@ Fantasy Drafter is a fast, responsive fantasy football draft board designed for 
 - **Separate manager watchlist**: Dossier stars and waiver notes use the manager API and canonical player-name keys, without changing draft watchlists or picks. Recognized legacy compact keys migrate only when attribution is unambiguous and no canonical note would be overwritten; unresolved entries are preserved.
 - **Latest waiver request wins**: Filter changes invalidate older requests immediately, including during search debounce. Only the current request can publish rows or persist its response; stale completions cannot restore focus after a view change. Current searches preserve focus and caret selection without reclaiming focus from another control.
 - **Shared modal ownership**: Selecting a dossier, opening a waiver note, or closing the player overlay supersedes older work. Delayed dossier, summary, watchlist, and note-save completions cannot replace or close a newer surface. Cache invalidation rejects late dossier results, including after league sync or ownership changes.
+- **Portfolio-wide dossiers**: GET `/api/manager/player/details?name=...` and POST `/api/manager/player/details` with `{"name":"..."}` return ownership, opponent rosters, and waiver availability across verified current-season leagues, regardless of the active league. Master metadata uses the first normalized-name match; Sleeper dossier metadata matches only `full_name`. Duplicate master identities suppress ambiguous legacy-news fallback, and dataset or Sleeper cache replacement refreshes the indexes.
 - **Completion-current sync refresh**: Successful roster sync refreshes the league selector/status metadata and only the view displayed when synchronization completes. Hidden snapshots remain available offline; each manager view re-reads its data on entry instead of treating cached rows as current. Failed sync retains the prior data and reports the error.
 - **Owned pending and optimistic transitions**: News refresh exposes pending feedback and disables duplicate actions before completing with a final notice. Manager watchlist stars render optimistically, then reconcile the server acknowledgement without changing the draft watchlist.
 - **Waiver preparation and selection**: Each request prepares league-local ownership, handcuff targets, and uncovered starter byes once. Positive limits use bounded top-k selection while preserving ranking, need-tag order, and player-pool order for ties. Empty explicit waiver snapshots still fall back to roster ownership, including taxi and IR.
@@ -95,6 +96,7 @@ Fantasy Drafter is a fast, responsive fantasy football draft board designed for 
   - `scripts/fetch_depth_charts.py`: 32-team ESPN depth charts extractor.
   - `scripts/fetch_injuries.py`: ESPN NFL injury report extractor.
   - `scripts/merge_data.py`: Data merger and normalization engine.
+  - `scripts/names_util.py`: Shared punctuation/suffix normalization for injury, depth-chart, merge, and extras ingestion. Manager identity rules and updater defense canonicalization remain separate.
   - `scripts/patch_extras.py`: Metadata, bye weeks, and stat projection patcher.
 
 ---
@@ -195,6 +197,8 @@ FantasyDrafter/
 Fantasy Drafter's automated suites cover draft order and scoring, browser state and rendering, platform synchronization, the in-season manager, data ingestion, and HTTP behavior. Tests should assert observable behavior using deterministic fixtures and isolated temporary databases; external APIs are mocked rather than called from the suite.
 
 Run every suite with `npm test`. Successful suites print one summary line; failures include assertion details. Set `TEST_VERBOSE=1` to print each passing assertion while debugging.
+
+JSON-producing Python fixtures use `runPythonJson` from `tests/test-helper.mjs`. It runs `python -` from the repository root, merges fixture environment variables, and reports stdout, stderr, exit status, and launch errors. Set `TEST_PYTHON_EXECUTABLE` or pass an explicit `executable` option to select an interpreter; `cwd` can override the working directory. `createTempFixture` supplies a unique temporary directory and idempotent cleanup owned by each suite's `finally` block. Compatible seed/history and feed/matcher scenarios share an interpreter; fixed-clock and cache-sensitive scenarios remain isolated. Asynchronous refresh tests use dispatch/response barriers rather than elapsed-time sleeps.
 
 ---
 

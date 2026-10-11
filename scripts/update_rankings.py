@@ -322,10 +322,6 @@ def fetch_source(url_or_path):
             return f.read()
 
 
-def fetch_url(url):
-    return fetch_source(url)
-
-
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT_JS = os.path.join(PROJECT_ROOT, "data", "players-data.js")
 DEFAULT_OUT_JSON = os.path.join(PROJECT_ROOT, "data", "players-data.json")

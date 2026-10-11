@@ -1083,8 +1083,7 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
 
             if path == "/api/manager/player/details":
                 name = params.get("name", [""])[0] or params.get("player_name", [""])[0]
-                league_id = params.get("league_id", [None])[0]
-                details = mgr.get_player_details(name, league_id=league_id)
+                details = mgr.get_player_details(name)
                 self.send_json({"ok": True, "details": details})
                 return
 
@@ -1570,8 +1569,7 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
 
             if path == "/api/manager/player/details":
                 name = body.get("name") or body.get("player_name") or ""
-                league_id = body.get("league_id") or body.get("leagueId")
-                details = mgr.get_player_details(name, league_id=league_id)
+                details = mgr.get_player_details(name)
                 self.send_json({"ok": True, "details": details})
                 return
 

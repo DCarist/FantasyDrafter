@@ -938,13 +938,22 @@ uiSandbox.inSeasonState.isNewsSyncing = false;
 
 // 16. Duplicate Click Guard
 let dispatchedPosts = 0;
+let resolveFirstPost;
+let signalFirstPostDispatched;
+const firstPostDispatched = new Promise((resolve) => {
+  signalFirstPostDispatched = resolve;
+});
+
 uiSandbox.fetch = async (url) => {
   if (url.includes('/api/manager/status')) {
     return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
   }
   if (url.includes('/api/manager/news/refresh')) {
     dispatchedPosts++;
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    signalFirstPostDispatched();
+    await new Promise((resolve) => {
+      resolveFirstPost = resolve;
+    });
     return {
       ok: true,
       json: async () => ({
@@ -962,12 +971,43 @@ uiSandbox.fetch = async (url) => {
   return { ok: true, json: async () => ({ ok: true, news: cachedArticles, meta: {} }) };
 };
 
-// Dispatch two concurrent manual refreshes
+// Dispatch first manual refresh and wait until POST dispatch barrier is reached
 const click1 = uiSandbox.refreshActiveManagerView();
+await firstPostDispatched;
+
+// Assert real pending surface while held in-flight
+eq(uiSandbox.inSeasonState.isNewsSyncing, true, 'isNewsSyncing is true while refresh is in-flight');
+uiSandbox.renderManagerView();
+const pendingHtmlDuringHold = managerView.innerHTML;
+assert(
+  pendingHtmlDuringHold.includes('news_syncing_banner'),
+  'Pending banner is rendered while refresh is in-flight',
+);
+assert(
+  pendingHtmlDuringHold.includes('🔄 Syncing All Rosters & News...'),
+  'Sync button indicates in-flight refresh',
+);
+const heldSyncButtons = [
+  ...pendingHtmlDuringHold.matchAll(/<button\b[^>]*class="[^"]*\bnews-sync-all-btn\b[^"]*"[^>]*>/g),
+].map((match) => match[0]);
+assert(
+  heldSyncButtons.length > 0 &&
+    heldSyncButtons.every((button) => /\sdisabled(?:\s|=|>)/.test(button)),
+  'Every rendered portfolio sync button is disabled while refresh is in-flight',
+);
+
+// Invoke duplicate click while first is held and await its guarded completion
 const click2 = uiSandbox.refreshActiveManagerView();
-await Promise.all([click1, click2]);
+await click2;
 eq(dispatchedPosts, 1, 'Duplicate click guard ensures only one POST is dispatched');
 
+// Release the held first refresh and await its completion
+resolveFirstPost();
+await click1;
+
+// Assert final state after release
+eq(uiSandbox.inSeasonState.isNewsSyncing, false, 'isNewsSyncing is false after sync completion');
+eq(dispatchedPosts, 1, 'Still exactly one POST dispatched after full completion');
 // 17. Outcome Banners: Full Success, Partial (League or Provider), Full Failure
 // 17a. Full Success Banner
 uiSandbox.renderManagerView();

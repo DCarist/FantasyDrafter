@@ -36,7 +36,6 @@ if (typeof window !== 'undefined' && !window.global) {
     serverIncompatibleNotice: null,
     isNewsSyncing: false,
     newsSyncPendingScope: null, // 'portfolio' | 'feeds'
-    isNewsRefreshing: false,
     waivers: [],
     waiverFilters: {
       leagueId: 'all',
@@ -53,7 +52,6 @@ if (typeof window !== 'undefined' && !window.global) {
     activePlayerModalTab: 'overview',
     isServerOnline: true,
     lastSyncTimestamp: null,
-    loading: false,
   };
   let detailsCacheGeneration = 0;
   let waiverRequestGen = 0;
@@ -345,9 +343,7 @@ if (typeof window !== 'undefined' && !window.global) {
   }
 
   async function fetchLeagues() {
-    inSeasonState.loading = true;
     const res = await apiRequest('/api/manager/leagues');
-    inSeasonState.loading = false;
     if (res?.ok && Array.isArray(res.leagues)) {
       inSeasonState.leagues = res.leagues;
       if (!inSeasonState.activeLeagueId && res.leagues.length > 0) {
@@ -379,10 +375,8 @@ if (typeof window !== 'undefined' && !window.global) {
 
   async function fetchTeamView(leagueId = inSeasonState.activeLeagueId, teamId = null) {
     if (!leagueId) return null;
-    inSeasonState.loading = true;
     const url = `/api/manager/roster?league_id=${encodeURIComponent(leagueId)}${teamId ? `&team_id=${encodeURIComponent(teamId)}` : ''}`;
     const res = await apiRequest(url);
-    inSeasonState.loading = false;
     // Guard against state mutation by old request if activeLeagueId changed while in-flight!
     if (inSeasonState.activeLeagueId !== leagueId) {
       return null;
@@ -431,7 +425,6 @@ if (typeof window !== 'undefined' && !window.global) {
     inSeasonState.newsPageSize = lim;
     if (lim > 0) inSeasonState.newsPage = Math.floor(off / lim);
 
-    inSeasonState.loading = true;
     const qParts = [`limit=${encodeURIComponent(lim)}`, `offset=${encodeURIComponent(off)}`];
     if (impact && impact !== 'all') {
       qParts.push(`impact=${encodeURIComponent(impact)}`);
@@ -442,7 +435,6 @@ if (typeof window !== 'undefined' && !window.global) {
 
     const endpoint = `/api/manager/news?${qParts.join('&')}`;
     const res = await apiRequest(endpoint);
-    inSeasonState.loading = false;
     if (res?.ok && Array.isArray(res.news)) {
       inSeasonState.news = res.news;
       if (res.meta && typeof res.meta === 'object') {
@@ -461,8 +453,6 @@ if (typeof window !== 'undefined' && !window.global) {
   async function refreshNews(syncRosters = false, force = false, options = {}) {
     inSeasonState.isNewsSyncing = true;
     inSeasonState.newsSyncPendingScope = syncRosters ? 'portfolio' : 'feeds';
-    inSeasonState.isNewsRefreshing = true;
-    inSeasonState.loading = true;
     if (typeof global.renderManagerView === 'function') {
       global.renderManagerView();
     }
@@ -756,8 +746,6 @@ if (typeof window !== 'undefined' && !window.global) {
     } finally {
       inSeasonState.isNewsSyncing = false;
       inSeasonState.newsSyncPendingScope = null;
-      inSeasonState.isNewsRefreshing = false;
-      inSeasonState.loading = false;
       if (typeof global.renderManagerView === 'function') {
         global.renderManagerView();
       }
@@ -766,27 +754,22 @@ if (typeof window !== 'undefined' && !window.global) {
 
   async function setLeagueTeam(leagueId, teamId) {
     if (!leagueId || !teamId) return { ok: false, error: 'League ID and Team ID required' };
-    inSeasonState.loading = true;
-    try {
-      const res = await apiRequest('/api/manager/leagues/team', 'POST', {
-        league_id: leagueId,
-        team_id: teamId,
-      });
-      if (res?.ok) {
-        // Invalidate dossier cache after selection refresh
-        invalidatePlayerDetailsCache();
-        await fetchLeagues();
-        if (inSeasonState.activeLeagueId === leagueId) {
-          await fetchTeamView(leagueId, teamId);
-        }
-        await fetchNews({ offset: 0 });
-        saveLocalCache();
-        return res;
+    const res = await apiRequest('/api/manager/leagues/team', 'POST', {
+      league_id: leagueId,
+      team_id: teamId,
+    });
+    if (res?.ok) {
+      // Invalidate dossier cache after selection refresh
+      invalidatePlayerDetailsCache();
+      await fetchLeagues();
+      if (inSeasonState.activeLeagueId === leagueId) {
+        await fetchTeamView(leagueId, teamId);
       }
-      return res || { ok: false, error: 'Failed to update team for league' };
-    } finally {
-      inSeasonState.loading = false;
+      await fetchNews({ offset: 0 });
+      saveLocalCache();
+      return res;
     }
+    return res || { ok: false, error: 'Failed to update team for league' };
   }
 
   const _activeSummaryPromises = new Set();
@@ -884,8 +867,6 @@ if (typeof window !== 'undefined' && !window.global) {
     const reqSignature = getWaiverFilterSignature(wf);
     const reqView = inSeasonState.currentView;
 
-    inSeasonState.loading = true;
-
     const params = new URLSearchParams();
     params.set('limit', '100');
     if (wf.leagueId && wf.leagueId !== 'all') {
@@ -923,8 +904,6 @@ if (typeof window !== 'undefined' && !window.global) {
     if (!isCurrent) {
       return inSeasonState.waivers;
     }
-
-    inSeasonState.loading = false;
 
     if (!fetchError && res?.ok && Array.isArray(res.waivers)) {
       inSeasonState.waivers = res.waivers;
@@ -1191,11 +1170,9 @@ if (typeof window !== 'undefined' && !window.global) {
 
   async function fetchPowerRankings(leagueId = inSeasonState.activeLeagueId) {
     if (!leagueId) return null;
-    inSeasonState.loading = true;
     const res = await apiRequest(
       `/api/manager/power-rankings?league_id=${encodeURIComponent(leagueId)}`,
     );
-    inSeasonState.loading = false;
     // Guard against state mutation by old request if activeLeagueId changed while in-flight!
     if (inSeasonState.activeLeagueId !== leagueId) {
       return null;
@@ -1212,10 +1189,8 @@ if (typeof window !== 'undefined' && !window.global) {
     if (!targetId) {
       return { ok: false, error: 'No league selected to sync' };
     }
-    inSeasonState.loading = true;
     try {
       const res = await apiRequest('/api/manager/sync', 'POST', { league_id: targetId });
-      inSeasonState.loading = false;
       if (res?.ok) {
         inSeasonState.lastSyncTimestamp = new Date().toISOString();
         // Invalidate dossier cache after roster refresh
@@ -1225,7 +1200,6 @@ if (typeof window !== 'undefined' && !window.global) {
       }
       return res || { ok: false, error: 'Sync request failed' };
     } catch (err) {
-      inSeasonState.loading = false;
       return { ok: false, error: err.message };
     }
   }
@@ -1397,12 +1371,10 @@ if (typeof window !== 'undefined' && !window.global) {
 
     if (batchPayload.length === 0) return { ok: true, count: 0 };
 
-    inSeasonState.loading = true;
     try {
       const res = await apiRequest('/api/manager/leagues/batch-add', 'POST', {
         leagues: batchPayload,
       });
-      inSeasonState.loading = false;
       if (res?.ok) {
         await fetchLeagues();
         if (!inSeasonState.activeLeagueId && inSeasonState.leagues.length > 0) {
@@ -1420,15 +1392,12 @@ if (typeof window !== 'undefined' && !window.global) {
       }
       return res;
     } catch (err) {
-      inSeasonState.loading = false;
       return { ok: false, error: err.message };
     }
   }
 
   async function seedDemoData() {
-    inSeasonState.loading = true;
     const res = await apiRequest('/api/manager/seed-demo', 'POST', {});
-    inSeasonState.loading = false;
     if (res?.ok) {
       await fetchLeagues();
       if (inSeasonState.leagues.length > 0) {
@@ -1577,7 +1546,7 @@ if (typeof window !== 'undefined' && !window.global) {
     }
   }
 
-  async function fetchPlayerDetails(playerName, leagueId = null) {
+  async function fetchPlayerDetails(playerName) {
     if (!playerName) return null;
     const normKey = normalizePlayerName(playerName);
     if (inSeasonState.playerDetailsCache[normKey]) {
@@ -1587,7 +1556,6 @@ if (typeof window !== 'undefined' && !window.global) {
     try {
       const res = await apiRequest('/api/manager/player/details', 'POST', {
         name: playerName,
-        league_id: leagueId || inSeasonState.activeLeagueId || null,
       });
       // If invalidated while in-flight, return null and do not cache
       if (reqCacheGen !== detailsCacheGeneration) {
