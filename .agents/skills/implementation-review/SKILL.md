@@ -23,7 +23,7 @@ Check the rules relevant to the task:
 - **Precedence and order:** ownership/fallback source selection, stable ties, emission order, first qualifying match, and direct-call edge limits.
 - **Identity:** canonical keys, normalized collisions, duplicate-name ambiguity, punctuation/suffix handling, and cross-platform boundaries.
 - **Async/cache lifecycle:** request/view/modal ownership, separate cache generations, stale success/failure, pending transitions, and invalidation during inflight work.
-- **API cutover:** all static/dynamic/HTTP/CLI consumers migrated; no ignored arguments, redundant wrappers, unused flexibility, or obsolete aliases.
+- **API cutover:** all static/dynamic/HTTP/CLI consumers migrated; no ignored arguments, redundant wrappers, unused flexibility, or obsolete aliases. For dead-state/alias removal, check remaining definitions, assignments, dynamic consumers, and affected tests across the entire relevant path, not only the plan's old line window. Remove obsolete internal-state assertions; retain or replace their meaningful consumer outcome coverage without restoring dead state solely to keep tests passing.
 - **Work and maintainability:** bounded selection really retains bounded candidates, expensive preparation is outside repeated loops, no redundant copying or broadened architecture solely for delegation.
 - **Stylesheet dependencies and cascade:** classify selectors by actual consumers, not contiguous file ranges. Navigation, shared badges/tokens, and direct draft modals may depend on apparently manager-only rules. Check specificity, source order, inheritance, and duplicated generic rules when a lazy stylesheet is appended; shared styles must remain correct both before and after loading.
 - **Scope:** no unrelated roadmap work, production-data writes, suppressed failures, or lost meaningful coverage.
@@ -41,8 +41,9 @@ A deterministic assertion must actually reach the boundary it claims to protect.
 - All relevant clocks are controlled: Python/JS time and SQL retention/cadence, not just a feed timestamp. If a fixture intentionally uses a fixed future date outside retention, document that bounded technique rather than claiming SQLite time was frozen.
 - Embedded JS/Python strings contain the intended whitespace/regex escapes.
 - Consumer outcomes are exact; source strings, wording, incidental defaults, and internal work counters are not permanent behavioral tests.
+- Each claimed regression has a fixture witness: identify the setup values that reach the boundary and a plausible incorrect implementation the assertion would reject. Verify target-control selection, same-prefix resource isolation, real transport/executable behavior, exact payload keys, and actual loader/persistence/invalidation paths where relevant. A copied index, diagnostic label, source-existence check, or unrelated disabled element is not proof of the consumer boundary.
 
-If a scenario is invalid, repair the fixture or its documented consumer expectation. Never change production behavior simply to satisfy a mistaken fixture. A reported failure is evidence; fix the cause before rerunning, rather than rerunning to confirm it.
+If a scenario is invalid, repair the fixture or its documented consumer expectation. Never change production behavior simply to satisfy a mistaken fixture. A reported failure is evidence; fix the cause before rerunning, rather than rerunning to confirm it. Distinguish a source-proven expected assertion mismatch from an executed test failure. Label checks not run, and include the concrete file/symbol, violated contract, consumer consequence, and correction when returning a finding.
 
 ## 3. Obtain runtime evidence
 
