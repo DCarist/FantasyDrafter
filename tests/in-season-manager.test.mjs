@@ -2065,8 +2065,18 @@ import json, sys, os, urllib.error
 from scripts import in_season_manager as mgr
 
 db = os.path.join(os.path.dirname(os.environ["TEST_DB"]), "portfolio_isolated.db")
-mgr.sync_nfl_schedules = lambda **kwargs: 0
-mgr.sync_nfl_weekly_stats = lambda **kwargs: {"ok": True}
+mgr.refresh_nfl_data = lambda **kwargs: {
+    "ok": True,
+    "season": 2026,
+    "requested_weeks": [],
+    "refreshed_weeks": [],
+    "empty_weeks": [],
+    "failed_weeks": [],
+    "cached": False,
+    "logs_synced": 0,
+    "error": None,
+    "schedules": {"ok": True, "refreshed": True},
+}
 
 # 1. Dossier news query: exact match vs unowned player
 cmc_dossier = mgr.get_player_details("Christian McCaffrey", db_path=db)
@@ -3539,6 +3549,378 @@ print(json.dumps({
 } finally {
   cleanupTempDir();
 }
+
+// Server Data Refresh API Integration: Full Success, Partial Failure, Updater Failure, Late Exception, and Single-Flight Joining
+const serverRefreshScript = `
+import io
+import json
+import os
+import sys
+import threading
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.abspath('.'))
+import server
+from scripts import in_season_manager as mgr
+
+server.safe_print = lambda *args, **kwargs: None
+server.log_event = lambda *args, **kwargs: None
+
+def invoke_refresh(method="POST"):
+    handler = server.SyncRelayHandler.__new__(server.SyncRelayHandler)
+    handler.path = "/api/data/refresh"
+    handler.command = method
+    handler.wfile = io.BytesIO()
+    statuses = []
+    headers = {}
+    handler.send_response = lambda code: statuses.append(code)
+    def capture_header(k, v):
+        headers[k.lower()] = v
+    handler.send_header = capture_header
+    handler.end_headers = lambda: None
+    handler.handle_data_refresh()
+    body = json.loads(handler.wfile.getvalue().decode("utf-8"))
+    return statuses[0], headers, body
+
+updater_success = SimpleNamespace(returncode=0, stdout="", stderr="")
+
+# 1. Full success with current week empty awaiting publication (HTTP 200)
+nfl_awaiting = {
+    "ok": True,
+    "season": 2026,
+    "requested_weeks": [1, 2, 3, 4, 5, 6],
+    "refreshed_weeks": [1, 2, 3, 4, 5],
+    "empty_weeks": [6],
+    "failed_weeks": [],
+    "cached": False,
+    "logs_synced": 5,
+    "error": None,
+    "schedules": {"refreshed": True},
+}
+inval_calls = [0]
+def mock_inval():
+    inval_calls[0] += 1
+
+with (
+    patch.object(server.subprocess, "run", return_value=updater_success),
+    patch.object(mgr, "invalidate_player_dataset", side_effect=mock_inval),
+    patch.object(mgr, "refresh_nfl_data", return_value=nfl_awaiting),
+):
+    st1, hd1, bd1 = invoke_refresh()
+
+# 2. Full success with all games completed (HTTP 200)
+nfl_full = {
+    "ok": True,
+    "season": 2026,
+    "requested_weeks": [1, 2],
+    "refreshed_weeks": [1, 2],
+    "empty_weeks": [],
+    "failed_weeks": [],
+    "cached": False,
+    "logs_synced": 2,
+    "error": None,
+    "schedules": {"refreshed": True},
+}
+with (
+    patch.object(server.subprocess, "run", return_value=updater_success),
+    patch.object(mgr, "invalidate_player_dataset"),
+    patch.object(mgr, "refresh_nfl_data", return_value=nfl_full),
+):
+    st2, hd2, bd2 = invoke_refresh()
+
+# 3. Partial NFL failure with incomplete / cached logs (HTTP 502)
+nfl_partial = {
+    "ok": False,
+    "season": 2026,
+    "requested_weeks": [1, 2, 3, 4, 5],
+    "refreshed_weeks": [1, 2, 3, 4],
+    "empty_weeks": [],
+    "failed_weeks": [5],
+    "cached": True,
+    "logs_synced": 4,
+    "error": "Provider 504 Gateway Timeout",
+    "schedules": {"refreshed": True},
+}
+with (
+    patch.object(server.subprocess, "run", return_value=updater_success),
+    patch.object(mgr, "invalidate_player_dataset"),
+    patch.object(mgr, "refresh_nfl_data", return_value=nfl_partial),
+):
+    st3, hd3, bd3 = invoke_refresh()
+
+# 4. Updater failure (HTTP 500) skips NFL coordinator call
+updater_fail = SimpleNamespace(returncode=1, stdout="", stderr="consensus source failed")
+nfl_calls = [0]
+def count_nfl(*args, **kwargs):
+    nfl_calls[0] += 1
+    return nfl_full
+
+with (
+    patch.object(server.subprocess, "run", return_value=updater_fail),
+    patch.object(mgr, "refresh_nfl_data", side_effect=count_nfl),
+):
+    st4, hd4, bd4 = invoke_refresh()
+
+# 5. Late exception after updater success retains rankings.ok: true (HTTP 502)
+with (
+    patch.object(server.subprocess, "run", return_value=updater_success),
+    patch.object(mgr, "invalidate_player_dataset"),
+    patch.object(mgr, "refresh_nfl_data", side_effect=RuntimeError("SQLite disk I/O error")),
+):
+    st5, hd5, bd5 = invoke_refresh()
+
+# 6. Single-flight concurrent joining shares identical status and body on success
+updater_calls = [0]
+nfl_run_calls = [0]
+child_enter = threading.Event()
+child_release = threading.Event()
+
+def slow_updater(*args, **kwargs):
+    updater_calls[0] += 1
+    child_enter.set()
+    child_release.wait(timeout=10)
+    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+def instrumented_nfl(*args, **kwargs):
+    nfl_run_calls[0] += 1
+    return nfl_full
+
+post_out = {}
+get_out = {}
+
+def run_post():
+    st, hd, bd = invoke_refresh("POST")
+    post_out["status"] = st
+    post_out["body"] = bd
+
+def run_get():
+    st, hd, bd = invoke_refresh("GET")
+    get_out["status"] = st
+    get_out["body"] = bd
+
+with (
+    patch.object(server.subprocess, "run", side_effect=slow_updater),
+    patch.object(mgr, "invalidate_player_dataset"),
+    patch.object(mgr, "refresh_nfl_data", side_effect=instrumented_nfl),
+):
+    t_post = threading.Thread(target=run_post)
+    t_get = threading.Thread(target=run_get)
+
+    t_post.start()
+    assert child_enter.wait(timeout=5)
+
+    op = server.current_data_refresh_op
+    assert op is not None
+    join_enter = threading.Event()
+    orig_wait = op.event.wait
+    def hook_wait(*w_args, **w_kwargs):
+        join_enter.set()
+        return orig_wait(*w_args, **w_kwargs)
+    op.event.wait = hook_wait
+
+    t_get.start()
+    assert join_enter.wait(timeout=5)
+
+    child_release.set()
+    t_post.join(timeout=5)
+    t_get.join(timeout=5)
+
+# 7. Single-flight concurrent joining shares identical status and body on partial outcome
+part_updater_calls = [0]
+part_nfl_calls = [0]
+part_child_enter = threading.Event()
+part_child_release = threading.Event()
+
+def part_slow_updater(*args, **kwargs):
+    part_updater_calls[0] += 1
+    part_child_enter.set()
+    part_child_release.wait(timeout=10)
+    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+def part_instrumented_nfl(*args, **kwargs):
+    part_nfl_calls[0] += 1
+    return nfl_partial
+
+part_post_out = {}
+part_get_out = {}
+
+def part_run_post():
+    st, hd, bd = invoke_refresh("POST")
+    part_post_out["status"] = st
+    part_post_out["body"] = bd
+
+def part_run_get():
+    st, hd, bd = invoke_refresh("GET")
+    part_get_out["status"] = st
+    part_get_out["body"] = bd
+
+with (
+    patch.object(server.subprocess, "run", side_effect=part_slow_updater),
+    patch.object(mgr, "invalidate_player_dataset"),
+    patch.object(mgr, "refresh_nfl_data", side_effect=part_instrumented_nfl),
+):
+    t_part_post = threading.Thread(target=part_run_post)
+    t_part_get = threading.Thread(target=part_run_get)
+
+    t_part_post.start()
+    assert part_child_enter.wait(timeout=5)
+
+    part_op = server.current_data_refresh_op
+    assert part_op is not None
+    part_join_enter = threading.Event()
+    part_orig_wait = part_op.event.wait
+    def hook_part_wait(*w_args, **w_kwargs):
+        part_join_enter.set()
+        return part_orig_wait(*w_args, **w_kwargs)
+    part_op.event.wait = hook_part_wait
+
+    t_part_get.start()
+    assert part_join_enter.wait(timeout=5)
+
+    part_child_release.set()
+    t_part_post.join(timeout=5)
+    t_part_get.join(timeout=5)
+
+print(json.dumps({
+    "case1": {"status": st1, "body": bd1, "inval_calls": inval_calls[0]},
+    "case2": {"status": st2, "body": bd2},
+    "case3": {"status": st3, "body": bd3},
+    "case4": {"status": st4, "body": bd4, "nfl_calls": nfl_calls[0]},
+    "case5": {"status": st5, "body": bd5},
+    "case6": {
+        "updater_calls": updater_calls[0],
+        "nfl_calls": nfl_run_calls[0],
+        "post_status": post_out.get("status"),
+        "get_status": get_out.get("status"),
+        "post_body": post_out.get("body"),
+        "get_body": get_out.get("body"),
+    },
+    "case7": {
+        "updater_calls": part_updater_calls[0],
+        "nfl_calls": part_nfl_calls[0],
+        "post_status": part_post_out.get("status"),
+        "get_status": part_get_out.get("status"),
+        "post_body": part_post_out.get("body"),
+        "get_body": part_get_out.get("body"),
+    }
+}))
+`;
+const resRefresh = runPythonJson(serverRefreshScript);
+
+// Assertions for Case 1: Full success with empty current week awaiting publication
+eq(resRefresh.case1.status, 200, 'Full success with awaiting publication returns HTTP 200');
+eq(resRefresh.case1.body.ok, true, 'Full success payload reports ok: true');
+eq(resRefresh.case1.body.rankings.ok, true, 'Full success payload reports rankings.ok: true');
+eq(resRefresh.case1.body.nfl.ok, true, 'Full success payload reports nfl.ok: true');
+eq(resRefresh.case1.body.nfl.empty_weeks, [6], 'NFL coordinator result carries empty_weeks [6]');
+assert(
+  resRefresh.case1.body.message.includes('Week 6 stats awaiting publication'),
+  'Server message explicitly preserves awaiting publication notice',
+);
+eq(
+  resRefresh.case1.inval_calls,
+  1,
+  'Player dataset invalidated exactly once after updater success',
+);
+
+// Assertions for Case 2: Full success without empty weeks
+eq(resRefresh.case2.status, 200, 'Full success without empty weeks returns HTTP 200');
+eq(resRefresh.case2.body.ok, true, 'Full success payload reports ok: true');
+eq(resRefresh.case2.body.rankings.ok, true, 'Full success payload reports rankings.ok: true');
+eq(resRefresh.case2.body.nfl.ok, true, 'Full success payload reports nfl.ok: true');
+
+// Assertions for Case 3: Partial NFL failure (HTTP 502)
+eq(resRefresh.case3.status, 502, 'Partial NFL failure returns HTTP 502');
+eq(resRefresh.case3.body.ok, false, 'Partial NFL failure payload reports ok: false');
+eq(resRefresh.case3.body.rankings.ok, true, 'Partial NFL failure retains rankings.ok: true');
+eq(resRefresh.case3.body.nfl.ok, false, 'Partial NFL failure reports nfl.ok: false');
+eq(resRefresh.case3.body.nfl.failed_weeks, [5], 'Partial NFL failure carries failed_weeks [5]');
+assert(
+  resRefresh.case3.body.message.includes('failed weeks: [5]'),
+  'Partial failure message explains failed weeks',
+);
+assert(
+  resRefresh.case3.body.message.includes('Please retry.'),
+  'Partial failure message includes actionable retry instruction',
+);
+
+// Assertions for Case 4: Updater failure (HTTP 500)
+eq(resRefresh.case4.status, 500, 'Updater failure returns HTTP 500');
+eq(resRefresh.case4.body.ok, false, 'Updater failure payload reports ok: false');
+eq(resRefresh.case4.body.rankings.ok, false, 'Updater failure reports rankings.ok: false');
+eq(resRefresh.case4.body.nfl, null, 'Updater failure leaves nfl null');
+eq(resRefresh.case4.nfl_calls, 0, 'NFL coordinator is not invoked when updater fails');
+assert(
+  resRefresh.case4.body.message.includes('Updater failed'),
+  'Updater failure surfaces error message',
+);
+
+// Assertions for Case 5: Late exception after updater success (HTTP 502)
+eq(resRefresh.case5.status, 502, 'Late NFL exception returns HTTP 502');
+eq(resRefresh.case5.body.ok, false, 'Late NFL exception payload reports ok: false');
+eq(resRefresh.case5.body.rankings.ok, true, 'Late NFL exception retains rankings.ok: true');
+eq(resRefresh.case5.body.nfl, null, 'Late NFL exception sets nfl: null');
+assert(
+  resRefresh.case5.body.message.includes('SQLite disk I/O error'),
+  'Late exception message includes underlying exception details',
+);
+assert(
+  resRefresh.case5.body.message.includes('Please retry.'),
+  'Late exception message includes actionable retry instruction',
+);
+
+// Assertions for Case 6: Concurrent single-flight joining on success
+eq(
+  resRefresh.case6.updater_calls,
+  1,
+  'Single child updater execution for concurrent owner and joiner on success',
+);
+eq(
+  resRefresh.case6.nfl_calls,
+  1,
+  'Single NFL coordinator execution for concurrent owner and joiner on success',
+);
+eq(resRefresh.case6.post_status, 200, 'Concurrent owner receives HTTP 200 on shared success');
+eq(resRefresh.case6.get_status, 200, 'Concurrent joiner receives HTTP 200 on shared success');
+eq(
+  resRefresh.case6.post_body,
+  resRefresh.case6.get_body,
+  'Concurrent owner and joiner receive identical full response body on shared success',
+);
+
+// Assertions for Case 7: Concurrent single-flight joining on partial outcome
+eq(
+  resRefresh.case7.updater_calls,
+  1,
+  'Single child updater execution for concurrent owner and joiner on partial outcome',
+);
+eq(
+  resRefresh.case7.nfl_calls,
+  1,
+  'Single NFL coordinator execution for concurrent owner and joiner on partial outcome',
+);
+eq(
+  resRefresh.case7.post_status,
+  502,
+  'Concurrent owner receives HTTP 502 on shared partial outcome',
+);
+eq(
+  resRefresh.case7.get_status,
+  502,
+  'Concurrent joiner receives HTTP 502 on shared partial outcome',
+);
+eq(
+  resRefresh.case7.post_body,
+  resRefresh.case7.get_body,
+  'Concurrent owner and joiner receive identical full response body on shared partial outcome',
+);
+eq(resRefresh.case7.post_body.ok, false, 'Shared partial response reports ok: false');
+eq(
+  resRefresh.case7.post_body.rankings.ok,
+  true,
+  'Shared partial response preserves rankings.ok: true',
+);
 
 const success = finishSuite('In-Season Roster Management & Multi-League Engine');
 if (!success) {

@@ -18,9 +18,9 @@ from unittest.mock import patch
 from scripts import espn_client as client
 from scripts import fetch_depth_charts as depth
 from scripts import fetch_injuries as injuries
+from scripts import in_season_manager as mgr
 from scripts import update_rankings as rankings
 import server
-
 url = 'https://example.invalid/fixture'
 payload = {'injuries': [{'team': 'MIN'}]}
 body = json.dumps(payload).encode('utf-8')
@@ -210,11 +210,19 @@ def refresh_response(result):
     handler.send_response = lambda code: statuses.append(code)
     handler.send_header = lambda *args: None
     handler.end_headers = lambda: None
-    with patch.object(server.subprocess, 'run', return_value=result) as updater, patch.object(server, 'safe_print'), patch.object(server, 'log_event'):
+    with (
+        patch.object(server.subprocess, 'run', return_value=result) as updater,
+        patch.object(server, 'safe_print'),
+        patch.object(server, 'log_event'),
+        patch.object(mgr, 'refresh_nfl_data', return_value={
+            'ok': True, 'season': 2026, 'requested_weeks': [1, 2], 'refreshed_weeks': [1, 2],
+            'empty_weeks': [], 'failed_weeks': [], 'cached': False, 'logs_synced': 2,
+            'error': None, 'schedules': {'refreshed': True}
+        }),
+    ):
         handler.do_POST()
         command = updater.call_args.args[0]
-    return statuses[0], json.loads(handler.wfile.getvalue()), command
-
+    return statuses[0], json.loads(handler.wfile.getvalue().decode('utf-8')), command
 refresh_ok, refresh_success_body, update_command = refresh_response(SimpleNamespace(returncode=0, stdout='', stderr=''))
 refresh_failed, refresh_failure_body, _ = refresh_response(SimpleNamespace(returncode=1, stdout='', stderr='fixture error'))
 
@@ -414,7 +422,19 @@ if (run.status === 0) {
   );
   eq(result.refresh_ok, 200, 'Refresh HTTP endpoint succeeds when updater succeeds');
   eq(result.refresh_success_body.ok, true, 'Refresh HTTP endpoint reports successful update');
+  eq(
+    result.refresh_success_body.rankings.ok,
+    true,
+    'Refresh HTTP endpoint reports rankings ok: true',
+  );
+  eq(
+    result.refresh_success_body.nfl.ok,
+    true,
+    'Refresh HTTP endpoint reports nfl coordinator ok: true',
+  );
   eq(result.refresh_failed, 500, 'Refresh HTTP endpoint fails when updater fails');
+  eq(result.refresh_failure_body.rankings.ok, false, 'Refresh failure reports rankings.ok: false');
+  eq(result.refresh_failure_body.nfl, null, 'Refresh failure leaves nfl null');
   assert(
     result.refresh_failure_body.message.includes('fixture error'),
     'Refresh failure explains the updater error',

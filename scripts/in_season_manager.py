@@ -833,12 +833,12 @@ ESPN_KNOWN_DST_STAT_IDS = {
 }
 
 
-def _fetch_nfl_state() -> dict[str, Any]:
+def _fetch_nfl_state(force_refresh: bool = False) -> dict[str, Any]:
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     now_ts = time.time()
     while True:
         with _PROJECTIONS_CACHE_LOCK:
-            if _NFL_STATE_CACHE:
+            if not force_refresh and _NFL_STATE_CACHE:
                 cached_gen = _NFL_STATE_CACHE.get("generation", 0)
                 cached_ts = _NFL_STATE_CACHE.get("timestamp", 0)
                 cached_status = _NFL_STATE_CACHE.get("status", "unavailable")
@@ -6749,7 +6749,7 @@ def sync_nfl_schedules(season: int = 2026, db_path: str = DB_PATH) -> dict[str, 
             url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?week={w}&year={season}"
             sb = ec.fetch_espn_json(url)
             events = sb.get("events", []) if sb else []
-            if not events and w <= 3:
+            if not events:
                 continue
             fetch_success = True
             playing_teams: set[str] = set()
@@ -6857,8 +6857,7 @@ def sync_nfl_schedules(season: int = 2026, db_path: str = DB_PATH) -> dict[str, 
             existing = conn.execute(
                 "SELECT count(*) as cnt FROM nfl_team_schedules WHERE season=?", (season,)
             ).fetchone()
-            if existing and existing["cnt"] >= 32 and not fetch_success:
-                return {"ok": True, "cached": True, "teams_synced": int(existing["cnt"])}
+            existing_cnt = int(existing["cnt"]) if existing else 0
 
             if fetch_success:
                 for t, weeks_map in team_schedules.items():
@@ -6875,47 +6874,120 @@ def sync_nfl_schedules(season: int = 2026, db_path: str = DB_PATH) -> dict[str, 
                     """,
                         (season, t, json.dumps(sched_list), now_iso),
                     )
-                return {"ok": True, "teams_synced": len(team_schedules)}
+                return {
+                    "ok": True,
+                    "cached": False,
+                    "fallback": False,
+                    "teams_synced": len(team_schedules),
+                }
+
+            if existing_cnt >= 32:
+                return {
+                    "ok": False,
+                    "cached": True,
+                    "fallback": False,
+                    "teams_synced": existing_cnt,
+                    "error": "Schedule scoreboard unavailable; cached schedules retained",
+                }
 
             # Baseline deterministic fallback if offline/empty
-            if not existing or existing["cnt"] == 0:
-                for t in NFL_ALL_TEAMS:
-                    sched_list = [
-                        {
-                            "week": w,
-                            "opponent": "BYE" if w == 7 else "TBD",
-                            "home_away": "home" if w % 2 == 1 else "away",
-                            "status": "Final" if w <= 2 else "Upcoming",
-                            "is_final": w <= 2,
-                            "result": "W 24-20" if w <= 2 else None,
-                            "venue": "NFL Stadium",
-                            "surface": "Grass",
-                            "network": "CBS",
-                            "spread": f"{t} -2.5" if w == 3 else None,
-                            "over_under": 45.5 if w == 3 else None,
-                        }
-                        for w in range(1, 19)
-                    ]
-                    conn.execute(
-                        """
-                        INSERT INTO nfl_team_schedules (season, team, schedule_json, updated_at)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(season, team) DO UPDATE SET
-                            schedule_json = excluded.schedule_json,
-                            updated_at = excluded.updated_at
-                    """,
-                        (season, t, json.dumps(sched_list), now_iso),
-                    )
-                return {"ok": True, "fallback": True, "teams_synced": len(NFL_ALL_TEAMS)}
-            return {"ok": True, "cached": True, "teams_synced": int(existing["cnt"])}
+            for t in NFL_ALL_TEAMS:
+                sched_list = [
+                    {
+                        "week": w,
+                        "opponent": "BYE" if w == 7 else "TBD",
+                        "home_away": "home" if w % 2 == 1 else "away",
+                        "status": "Final" if w <= 2 else "Upcoming",
+                        "is_final": w <= 2,
+                        "result": "W 24-20" if w <= 2 else None,
+                        "venue": "NFL Stadium",
+                        "surface": "Grass",
+                        "network": "CBS",
+                        "spread": f"{t} -2.5" if w == 3 else None,
+                        "over_under": 45.5 if w == 3 else None,
+                    }
+                    for w in range(1, 19)
+                ]
+                conn.execute(
+                    """
+                    INSERT INTO nfl_team_schedules (season, team, schedule_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(season, team) DO UPDATE SET
+                        schedule_json = excluded.schedule_json,
+                        updated_at = excluded.updated_at
+                """,
+                    (season, t, json.dumps(sched_list), now_iso),
+                )
+            return {
+                "ok": False,
+                "cached": False,
+                "fallback": True,
+                "teams_synced": len(NFL_ALL_TEAMS),
+                "error": "Schedule scoreboard unavailable; seeded fallback schedules",
+            }
     finally:
         conn.close()
+
+
+def _is_finite_number(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    if not isinstance(val, (int, float, str)):
+        return False
+    try:
+        f = float(val)
+        return math.isfinite(f)
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def _is_valid_pos_rank(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, bool):
+        return False
+    try:
+        f = float(val)
+        if not math.isfinite(f) or not f.is_integer():
+            return False
+        return int(f) >= 1
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+_CONSUMED_NUMERIC_STAT_FIELDS = (
+    "gp",
+    "pts_ppr",
+    "pts_half_ppr",
+    "pts_std",
+    "off_snp",
+    "tm_off_snp",
+    "pass_yd",
+    "pass_td",
+    "pass_att",
+    "pass_cmp",
+    "rush_yd",
+    "rush_td",
+    "rush_att",
+    "rec_tgt",
+    "rec",
+    "rec_yd",
+    "rec_td",
+    "rec_air_yd",
+    "rec_yar",
+)
+_CONSUMED_RANK_FIELDS = (
+    "pos_rank_ppr",
+    "pos_rank_half_ppr",
+    "pos_rank_std",
+)
 
 
 def sync_nfl_weekly_stats(
     season: int = 2026,
     weeks: list[int] | None = None,
     db_path: str = DB_PATH,
+    current_week: int | None = None,
 ) -> dict[str, Any]:
     """Fetches weekly player stats from Sleeper API and persists to player_game_logs in SQLite."""
     init_db(db_path)
@@ -6923,160 +6995,265 @@ def sync_nfl_weekly_stats(
     conn = get_db_connection(db_path)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-    if weeks is None:
-        weeks = [1, 2]
+    try:
+        if weeks is None:
+            state_info = _fetch_nfl_state()
+            is_valid_state = (
+                isinstance(state_info, dict)
+                and state_info.get("status") == "ready"
+                and str(state_info.get("season") or "") == str(season)
+            )
+            raw_cur_w = state_info.get("week") if is_valid_state else 0
+            if raw_cur_w is None:
+                raw_cur_w = 0
+            try:
+                resolved_cur_w = int(raw_cur_w)
+            except (ValueError, TypeError):
+                resolved_cur_w = 0
 
-    # Map (team, week) -> matchup info
-    sched_rows = conn.execute(
-        "SELECT team, schedule_json FROM nfl_team_schedules WHERE season=?", (season,)
-    ).fetchall()
-    team_week_matchup: dict[tuple[str, int], dict[str, Any]] = {}
-    for r in sched_rows:
-        t = str(r["team"])
-        try:
-            s_list = json.loads(r["schedule_json"])
-            for g in s_list:
-                w_val = g.get("week")
-                if w_val:
-                    team_week_matchup[(t, int(w_val))] = g
-        except Exception:
-            pass
+            if not is_valid_state or not (1 <= resolved_cur_w <= 18):
+                cached_cnt = conn.execute(
+                    "SELECT count(*) as cnt FROM player_game_logs WHERE season=?", (season,)
+                ).fetchone()["cnt"]
+                return {
+                    "ok": False,
+                    "season": season,
+                    "requested_weeks": [],
+                    "refreshed_weeks": [],
+                    "empty_weeks": [],
+                    "failed_weeks": [],
+                    "cached": cached_cnt > 0,
+                    "logs_synced": 0,
+                    "error": f"Automatic week resolution unavailable: NFL state {state_info.get('reason') if isinstance(state_info, dict) else 'INVALID'}",
+                }
+            weeks = list(range(1, resolved_cur_w + 1))
+            if current_week is None:
+                current_week = resolved_cur_w
+        else:
+            # Validate explicit weeks: non-empty list of ints between 1 and 18, deduplicated stably
+            if not isinstance(weeks, list) or len(weeks) == 0:
+                cached_cnt = conn.execute(
+                    "SELECT count(*) as cnt FROM player_game_logs WHERE season=?", (season,)
+                ).fetchone()["cnt"]
+                return {
+                    "ok": False,
+                    "season": season,
+                    "requested_weeks": [],
+                    "refreshed_weeks": [],
+                    "empty_weeks": [],
+                    "failed_weeks": [],
+                    "cached": cached_cnt > 0,
+                    "logs_synced": 0,
+                    "error": "Requested weeks must be a non-empty list of integers",
+                }
+            for w_item in weeks:
+                if (
+                    not isinstance(w_item, int)
+                    or isinstance(w_item, bool)
+                    or not (1 <= w_item <= 18)
+                ):
+                    cached_cnt = conn.execute(
+                        "SELECT count(*) as cnt FROM player_game_logs WHERE season=?", (season,)
+                    ).fetchone()["cnt"]
+                    return {
+                        "ok": False,
+                        "season": season,
+                        "requested_weeks": weeks,
+                        "refreshed_weeks": [],
+                        "empty_weeks": [],
+                        "failed_weeks": [],
+                        "cached": cached_cnt > 0,
+                        "logs_synced": 0,
+                        "error": f"Invalid requested week {w_item}: weeks must be integers between 1 and 18",
+                    }
+            weeks = list(dict.fromkeys(weeks))
+            if current_week is None:
+                st = _fetch_nfl_state()
+                if (
+                    isinstance(st, dict)
+                    and st.get("status") == "ready"
+                    and str(st.get("season") or "") == str(season)
+                ):
+                    try:
+                        current_week = int(st.get("week") or 0)
+                    except (ValueError, TypeError):
+                        current_week = None
 
-    inserted_total = 0
-    fetch_err = None
+        # Map (team, week) -> matchup info
+        sched_rows = conn.execute(
+            "SELECT team, schedule_json FROM nfl_team_schedules WHERE season=?", (season,)
+        ).fetchall()
+        team_week_matchup: dict[tuple[str, int], dict[str, Any]] = {}
+        for r in sched_rows:
+            t = str(r["team"])
+            try:
+                s_list = json.loads(r["schedule_json"])
+                for g in s_list:
+                    w_val = g.get("week")
+                    if w_val:
+                        team_week_matchup[(t, int(w_val))] = g
+            except Exception:
+                pass
 
-    for w in weeks:
-        url = f"https://api.sleeper.app/v1/stats/nfl/regular/{season}/{w}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        stats_data = {}
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                stats_data = json.loads(resp.read().decode("utf-8"))
-        except Exception as e:
-            fetch_err = str(e)
-            continue
+        refreshed_weeks: list[int] = []
+        empty_weeks: list[int] = []
+        failed_weeks: list[int] = []
+        inserted_total = 0
+        last_fetch_err: str | None = None
+        retained_last_good = False
 
-        if not stats_data:
-            continue
+        for w in weeks:
+            w_had_prior_rows = (
+                conn.execute(
+                    "SELECT count(*) as cnt FROM player_game_logs WHERE season=? AND week=?",
+                    (season, w),
+                ).fetchone()["cnt"]
+                > 0
+            )
 
-        with conn:
+            url = f"https://api.sleeper.app/v1/stats/nfl/regular/{season}/{w}"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            stats_data = None
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    stats_data = json.loads(resp.read().decode("utf-8"))
+            except Exception as e:
+                failed_weeks.append(w)
+                last_fetch_err = str(e)
+                if w_had_prior_rows:
+                    retained_last_good = True
+                continue
+
+            if not isinstance(stats_data, dict):
+                failed_weeks.append(w)
+                last_fetch_err = f"Malformed payload for week {w}: expected dictionary"
+                if w_had_prior_rows:
+                    retained_last_good = True
+                continue
+
+            if len(stats_data) == 0:
+                empty_weeks.append(w)
+                if w_had_prior_rows:
+                    retained_last_good = True
+                continue
+
+            # Prevalidate each record for all consumed numeric and rank fields
+            is_malformed = False
+            for _pid, s in stats_data.items():
+                if not isinstance(s, dict):
+                    is_malformed = True
+                    break
+                for num_f in _CONSUMED_NUMERIC_STAT_FIELDS:
+                    v = s.get(num_f)
+                    if v is not None and not _is_finite_number(v):
+                        is_malformed = True
+                        break
+                if is_malformed:
+                    break
+                for rk_f in _CONSUMED_RANK_FIELDS:
+                    rk_val = s.get(rk_f)
+                    if not _is_valid_pos_rank(rk_val):
+                        is_malformed = True
+                        break
+                if is_malformed:
+                    break
+
+            if is_malformed:
+                failed_weeks.append(w)
+                last_fetch_err = f"Malformed numeric or rank records in week {w}"
+                if w_had_prior_rows:
+                    retained_last_good = True
+                continue
+
+            # Parse eligible entries & track explicit nonparticipants
+            eligible_rows = []
+            explicit_nonparticipant_pids = set()
+
             for pid, s in stats_data.items():
-                pinfo = sleeper_players.get(str(pid))
+                pid_str = str(pid)
+                pinfo = sleeper_players.get(pid_str)
                 if not pinfo:
                     continue
+
                 pname = pinfo.get("full_name")
-                pos = pinfo.get("position")
+                pos = str(pinfo.get("position") or "").upper()
+                if pos in ("DEF", "D/ST"):
+                    pos = "DST"
                 team = pinfo.get("team")
                 if not pname or not pos:
                     continue
 
-                matchup = team_week_matchup.get((team or "", w), {})
-                opp = matchup.get("opponent", "")
-                home_away = matchup.get("home_away", "")
-                game_result = matchup.get("result", "")
+                raw_gp = s.get("gp")
+                if raw_gp is not None and _is_finite_number(raw_gp):
+                    gp_val = float(raw_gp)
+                    if gp_val > 0.0:
+                        matchup = team_week_matchup.get((team or "", w), {})
+                        opp = matchup.get("opponent") or ""
+                        home_away = matchup.get("home_away") or ""
+                        game_result = matchup.get("result", "")
 
-                pts_ppr = float(s.get("pts_ppr") or 0.0)
-                pts_half = float(s.get("pts_half_ppr") or 0.0)
-                pts_std = float(s.get("pts_std") or 0.0)
+                        pts_ppr = float(s.get("pts_ppr") or 0.0)
+                        pts_half = float(s.get("pts_half_ppr") or 0.0)
+                        pts_std = float(s.get("pts_std") or 0.0)
 
-                off_snp = float(s.get("off_snp") or 0.0)
-                tm_off_snp = float(s.get("tm_off_snp") or 0.0)
-                snap_pct = round((off_snp / tm_off_snp * 100.0), 1) if tm_off_snp > 0.0 else 0.0
+                        off_snp = float(s.get("off_snp") or 0.0)
+                        tm_off_snp = float(s.get("tm_off_snp") or 0.0)
+                        snap_pct = (
+                            round((off_snp / tm_off_snp * 100.0), 1) if tm_off_snp > 0.0 else 0.0
+                        )
 
-                pos_rank = (
-                    s.get("pos_rank_ppr") or s.get("pos_rank_half_ppr") or s.get("pos_rank_std")
-                )
-                pos_rank_int = int(pos_rank) if pos_rank is not None else None
+                        pos_rank = (
+                            s.get("pos_rank_ppr")
+                            or s.get("pos_rank_half_ppr")
+                            or s.get("pos_rank_std")
+                        )
+                        pos_rank_int: int | None = None
+                        if pos_rank is not None:
+                            try:
+                                pr_f = float(pos_rank)
+                                if math.isfinite(pr_f) and pr_f.is_integer() and int(pr_f) >= 1:
+                                    pos_rank_int = int(pr_f)
+                            except (ValueError, TypeError, OverflowError):
+                                pos_rank_int = None
 
-                conn.execute(
-                    """
-                    INSERT INTO player_game_logs (
-                        season, week, player_id, player_name, pos, team, opp,
-                        home_away, game_result, stats_json, fantasy_pts_ppr,
-                        fantasy_pts_half, fantasy_pts_std, off_snp, tm_off_snp,
-                        snap_pct, pos_rank, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(season, week, player_id) DO UPDATE SET
-                        player_name = excluded.player_name,
-                        pos = excluded.pos,
-                        team = excluded.team,
-                        opp = excluded.opp,
-                        home_away = excluded.home_away,
-                        game_result = excluded.game_result,
-                        stats_json = excluded.stats_json,
-                        fantasy_pts_ppr = excluded.fantasy_pts_ppr,
-                        fantasy_pts_half = excluded.fantasy_pts_half,
-                        fantasy_pts_std = excluded.fantasy_pts_std,
-                        off_snp = excluded.off_snp,
-                        tm_off_snp = excluded.tm_off_snp,
-                        snap_pct = excluded.snap_pct,
-                        pos_rank = excluded.pos_rank,
-                        updated_at = excluded.updated_at
-                """,
-                    (
-                        season,
-                        w,
-                        str(pid),
-                        pname,
-                        pos,
-                        team or "",
-                        opp,
-                        home_away,
-                        game_result or "",
-                        json.dumps(s),
-                        pts_ppr,
-                        pts_half,
-                        pts_std,
-                        off_snp,
-                        tm_off_snp,
-                        snap_pct,
-                        pos_rank_int,
-                        now_iso,
-                    ),
-                )
-                inserted_total += 1
+                        eligible_rows.append(
+                            (
+                                season,
+                                w,
+                                pid_str,
+                                pname,
+                                pos,
+                                team or "",
+                                opp,
+                                home_away,
+                                game_result or "",
+                                json.dumps(s),
+                                pts_ppr,
+                                pts_half,
+                                pts_std,
+                                off_snp,
+                                tm_off_snp,
+                                snap_pct,
+                                pos_rank_int,
+                                now_iso,
+                            )
+                        )
+                    elif gp_val <= 0.0:
+                        explicit_nonparticipant_pids.add(pid_str)
+                else:
+                    # Absence of gp (or raw_gp is None): partial metadata, NOT explicit nonparticipation
+                    pass
 
-    # If offline and empty, insert fallback demo logs
-    if inserted_total == 0:
-        existing = conn.execute(
-            "SELECT count(*) as cnt FROM player_game_logs WHERE season=?", (season,)
-        ).fetchone()
-        if existing and existing["cnt"] > 0:
-            calculate_defensive_rankings(season=season, db_path=db_path)
-            conn.close()
-            return {"ok": True, "cached": True, "logs_count": int(existing["cnt"])}
+            # Atomic transaction per week
+            with conn:
+                existing_rows = conn.execute(
+                    "SELECT player_id, stats_json FROM player_game_logs WHERE season=? AND week=?",
+                    (season, w),
+                ).fetchall()
+                existing_map = {str(r["player_id"]): r for r in existing_rows}
+                eligible_pids = {r[2] for r in eligible_rows}
 
-        # Seed baseline logs for top demo players
-        demo_log_candidates = [
-            ("Baker Mayfield", "QB", "TB", "4892", 216.0, 1.0, 57.0, 57.0, 18.5, 12),
-            ("Bryce Young", "QB", "CAR", "9228", 361.0, 3.0, 61.0, 68.0, 32.4, 3),
-            ("CeeDee Lamb", "WR", "DAL", "6786", 0.0, 1.0, 47.0, 58.0, 25.4, 6),
-            ("Rome Odunze", "WR", "CHI", "11632", 0.0, 1.0, 45.0, 55.0, 16.2, 18),
-            ("Kyren Williams", "RB", "LAR", "8150", 0.0, 2.0, 50.0, 60.0, 22.1, 4),
-        ]
-        with conn:
-            for w in [1, 2]:
-                for name, pos, tm, pid, pyd, ptd, snp, tmsnp, pts, prank in demo_log_candidates:
-                    mock_s = {
-                        "pass_yd": pyd if pos == "QB" else 0.0,
-                        "pass_td": ptd if pos == "QB" else 0.0,
-                        "pass_att": 35.0 if pos == "QB" else 0.0,
-                        "pass_cmp": 24.0 if pos == "QB" else 0.0,
-                        "rush_yd": 50.0 if pos == "RB" else 15.0,
-                        "rush_td": 1.0 if pos == "RB" else 0.0,
-                        "rush_att": 15.0 if pos == "RB" else 2.0,
-                        "rec_tgt": 9.0 if pos == "WR" else 3.0,
-                        "rec": 6.0 if pos == "WR" else 2.0,
-                        "rec_yd": 85.0 if pos == "WR" else 20.0,
-                        "rec_td": 1.0 if pos == "WR" else 0.0,
-                        "rec_air_yd": 65.0 if pos == "WR" else 5.0,
-                        "rec_yar": 20.0 if pos == "WR" else 15.0,
-                        "pts_ppr": pts,
-                        "pts_half_ppr": pts - 3.0,
-                        "pts_std": pts - 6.0,
-                        "off_snp": snp,
-                        "tm_off_snp": tmsnp,
-                    }
+                for erow in eligible_rows:
                     conn.execute(
                         """
                         INSERT INTO player_game_logs (
@@ -7087,36 +7264,181 @@ def sync_nfl_weekly_stats(
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(season, week, player_id) DO UPDATE SET
                             player_name = excluded.player_name,
+                            pos = excluded.pos,
+                            team = excluded.team,
+                            opp = excluded.opp,
+                            home_away = excluded.home_away,
+                            game_result = excluded.game_result,
                             stats_json = excluded.stats_json,
                             fantasy_pts_ppr = excluded.fantasy_pts_ppr,
+                            fantasy_pts_half = excluded.fantasy_pts_half,
+                            fantasy_pts_std = excluded.fantasy_pts_std,
+                            off_snp = excluded.off_snp,
+                            tm_off_snp = excluded.tm_off_snp,
+                            snap_pct = excluded.snap_pct,
+                            pos_rank = excluded.pos_rank,
                             updated_at = excluded.updated_at
                     """,
-                        (
-                            season,
-                            w,
-                            pid,
-                            name,
-                            pos,
-                            tm,
-                            "DET" if w == 1 else "MIN",
-                            "home" if w == 1 else "away",
-                            "W 27-24",
-                            json.dumps(mock_s),
-                            pts,
-                            pts - 3.0,
-                            pts - 6.0,
-                            snp,
-                            tmsnp,
-                            round((snp / tmsnp) * 100.0, 1),
-                            prank,
-                            now_iso,
-                        ),
+                        erow,
                     )
-                    inserted_total += 1
 
-    calculate_defensive_rankings(season=season, db_path=db_path)
-    conn.close()
-    return {"ok": True, "logs_synced": inserted_total, "fetch_err": fetch_err}
+                is_current_week = current_week is not None and w == current_week
+                for ex_pid, ex_row in existing_map.items():
+                    if ex_pid in eligible_pids:
+                        continue
+                    pinfo = sleeper_players.get(ex_pid)
+                    if not pinfo:
+                        # Unknown mapped identity must preserve cached unknown rows
+                        continue
+                    pname = pinfo.get("full_name")
+                    pos = str(pinfo.get("position") or "").upper()
+                    if not pname or not pos:
+                        # Unknown identity with pinfo missing full_name/position should preserve existing row too
+                        continue
+
+                    try:
+                        ex_s = json.loads(ex_row["stats_json"] or "{}")
+                        has_prior_gp = float(ex_s.get("gp") or 0.0) > 0.0
+                    except Exception:
+                        has_prior_gp = False
+
+                    if is_current_week:
+                        if ex_pid in explicit_nonparticipant_pids:
+                            # Explicit gp=0 in feed -> authoritative downgrade / phantom removal
+                            conn.execute(
+                                "DELETE FROM player_game_logs WHERE season=? AND week=? AND player_id=?",
+                                (season, w, ex_pid),
+                            )
+                        elif not has_prior_gp:
+                            # Stored row lacked confirmed gp (e.g. old synthetic demo row)
+                            conn.execute(
+                                "DELETE FROM player_game_logs WHERE season=? AND week=? AND player_id=?",
+                                (season, w, ex_pid),
+                            )
+                        else:
+                            # Prior confirmed gp row: absent or missing-gp in partial current week MUST NOT erase
+                            pass
+                    else:
+                        # Historical authoritative absent removal
+                        conn.execute(
+                            "DELETE FROM player_game_logs WHERE season=? AND week=? AND player_id=?",
+                            (season, w, ex_pid),
+                        )
+
+            refreshed_weeks.append(w)
+            inserted_total += len(eligible_rows)
+
+        if refreshed_weeks:
+            calculate_defensive_rankings(season=season, db_path=db_path)
+
+        empty_prior_weeks = [w for w in empty_weeks if current_week is None or w < current_week]
+        ok = (
+            len(failed_weeks) == 0
+            and len(empty_prior_weeks) == 0
+            and (len(refreshed_weeks) > 0 or (len(weeks) == 1 and current_week in empty_weeks))
+        )
+        err_msg = None
+        if failed_weeks:
+            err_msg = f"Weekly stats fetch failed for weeks: {failed_weeks}"
+            if last_fetch_err:
+                err_msg += f" ({last_fetch_err})"
+        elif empty_prior_weeks:
+            err_msg = f"Incomplete data: empty stats for prior weeks: {empty_prior_weeks}"
+
+        return {
+            "ok": ok,
+            "season": season,
+            "requested_weeks": weeks,
+            "refreshed_weeks": refreshed_weeks,
+            "empty_weeks": empty_weeks,
+            "failed_weeks": failed_weeks,
+            "cached": retained_last_good,
+            "logs_synced": inserted_total,
+            "error": err_msg,
+        }
+    finally:
+        conn.close()
+
+
+def refresh_nfl_data(
+    season: int = 2026,
+    db_path: str = DB_PATH,
+) -> dict[str, Any]:
+    """Coordinates full NFL refresh: resolves current regular season weeks, syncs schedules and weekly stats."""
+    init_db(db_path)
+    state_res = _fetch_nfl_state(force_refresh=True)
+
+    is_valid = (
+        isinstance(state_res, dict)
+        and state_res.get("status") == "ready"
+        and str(state_res.get("season") or "") == str(season)
+    )
+    raw_w = state_res.get("week") if is_valid else 0
+    if raw_w is None:
+        raw_w = 0
+    try:
+        cur_week = int(raw_w)
+    except (ValueError, TypeError):
+        cur_week = 0
+
+    if not is_valid or not (1 <= cur_week <= 18):
+        conn = get_db_connection(db_path)
+        try:
+            cached_cnt = conn.execute(
+                "SELECT count(*) as cnt FROM player_game_logs WHERE season=?", (season,)
+            ).fetchone()["cnt"]
+        finally:
+            conn.close()
+        return {
+            "ok": False,
+            "season": season,
+            "requested_weeks": [],
+            "refreshed_weeks": [],
+            "empty_weeks": [],
+            "failed_weeks": [],
+            "cached": cached_cnt > 0,
+            "logs_synced": 0,
+            "error": f"NFL state unavailable or mismatched for season {season}: {state_res.get('reason') if isinstance(state_res, dict) else 'INVALID_STATE'}",
+            "schedules": {"ok": False, "error": "STATE_RESOLUTION_FAILED"},
+        }
+
+    resolved_weeks = list(range(1, cur_week + 1))
+    schedules_res = sync_nfl_schedules(season=season, db_path=db_path)
+    weekly_res = sync_nfl_weekly_stats(
+        season=season,
+        weeks=resolved_weeks,
+        db_path=db_path,
+        current_week=cur_week,
+    )
+
+    schedules_ok = bool(schedules_res.get("ok")) and not schedules_res.get("fallback")
+    schedules_err = schedules_res.get("error")
+    weekly_ok = bool(weekly_res.get("ok"))
+    weekly_err = weekly_res.get("error")
+
+    overall_ok = schedules_ok and weekly_ok
+
+    err_parts = []
+    if not schedules_ok and schedules_err:
+        err_parts.append(schedules_err)
+    elif not schedules_ok:
+        err_parts.append("Schedule synchronization failed")
+    if weekly_err:
+        err_parts.append(weekly_err)
+    err_msg = "; ".join(err_parts) if err_parts else None
+
+    return {
+        "ok": overall_ok,
+        "season": season,
+        "requested_weeks": weekly_res.get("requested_weeks", resolved_weeks),
+        "refreshed_weeks": weekly_res.get("refreshed_weeks", []),
+        "empty_weeks": weekly_res.get("empty_weeks", []),
+        "failed_weeks": weekly_res.get("failed_weeks", []),
+        "cached": bool(weekly_res.get("cached")),
+        "logs_synced": weekly_res["logs_synced"],
+        "error": err_msg,
+        "schedules": schedules_res,
+    }
 
 
 def calculate_defensive_rankings(season: int = 2026, db_path: str = DB_PATH) -> dict[str, Any]:
@@ -7130,7 +7452,7 @@ def calculate_defensive_rankings(season: int = 2026, db_path: str = DB_PATH) -> 
             """
             SELECT opp as defense_team, pos, sum(fantasy_pts_ppr) as total_pts, count(distinct week) as games
             FROM player_game_logs
-            WHERE season=? AND opp != '' AND opp != 'BYE' AND pos IN ('QB', 'RB', 'WR', 'TE')
+            WHERE season=? AND opp != '' AND opp != 'BYE' AND opp != 'TBD' AND pos IN ('QB', 'RB', 'WR', 'TE')
             GROUP BY opp, pos
         """,
             (season,),
@@ -7139,6 +7461,8 @@ def calculate_defensive_rankings(season: int = 2026, db_path: str = DB_PATH) -> 
         def_stats: dict[str, dict[str, float]] = {}
         for r in rows:
             dteam = str(r["defense_team"])
+            if dteam not in NFL_ALL_TEAMS:
+                continue
             pos = str(r["pos"])
             total = float(r["total_pts"])
             games = max(1, int(r["games"]))
@@ -7181,7 +7505,18 @@ def get_player_details(
     init_db(db_path)
     norm_target = normalize_name(player_name)
     conn = get_db_connection(db_path)
+    try:
+        return _assemble_player_details(conn, player_name, norm_target, db_path)
+    finally:
+        conn.close()
 
+
+def _assemble_player_details(
+    conn: sqlite3.Connection,
+    player_name: str,
+    norm_target: str,
+    db_path: str = DB_PATH,
+) -> dict[str, Any]:
     # 1. Base player metadata
     ds = get_dataset_snapshot()
     if norm_target:
@@ -7254,8 +7589,7 @@ def get_player_details(
             "SELECT count(*) as cnt FROM player_game_logs WHERE season=2026"
         ).fetchone()
         if not count_check or count_check["cnt"] == 0:
-            sync_nfl_schedules(season=2026, db_path=db_path)
-            sync_nfl_weekly_stats(season=2026, db_path=db_path)
+            refresh_nfl_data(season=2026, db_path=db_path)
             log_rows = conn.execute(
                 """
                 SELECT week, opp, home_away, game_result, stats_json, fantasy_pts_ppr,
@@ -7724,8 +8058,6 @@ def get_player_details(
         "news": f"https://news.google.com/search?q={q_name}+fantasy",
     }
 
-    conn.close()
-
     return {
         "player": {
             "name": p_name,
@@ -7777,6 +8109,7 @@ def get_player_details(
 
 if __name__ == "__main__":
     import argparse
+    import sys
 
     parser = argparse.ArgumentParser(description="In-Season Manager CLI")
     parser.add_argument("--seed", action="store_true", help="Seed demo leagues and news")
@@ -7792,10 +8125,10 @@ if __name__ == "__main__":
         res = seed_demo_data()
         print("Seed result:", json.dumps(res, indent=2))
     elif args.sync_nfl:
-        s_res = sync_nfl_schedules()
-        w_res = sync_nfl_weekly_stats()
-        print("Schedules synced:", s_res)
-        print("Weekly stats synced:", w_res)
+        res = refresh_nfl_data()
+        print("NFL refresh result:", json.dumps(res, indent=2))
+        if not res.get("ok"):
+            sys.exit(1)
     elif args.player_details:
         p_res = get_player_details(args.player_details)
         print(json.dumps(p_res, indent=2))

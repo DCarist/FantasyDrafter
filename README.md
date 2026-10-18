@@ -81,7 +81,7 @@ Fantasy Drafter is a fast, responsive fantasy football draft board designed for 
 - **Owned pending and optimistic transitions**: News refresh exposes pending feedback and disables duplicate actions before completing with a final notice. Manager watchlist stars render optimistically, then reconcile the server acknowledgement without changing the draft watchlist.
 - **Waiver preparation and selection**: Each request prepares league-local ownership, handcuff targets, and uncovered starter byes once. Waivers sort by injury-adjusted rating before source rank; needs-only searches prioritize need matches. Positive limits use bounded top-k selection with stable player-pool ties. Unavailable players retain stash value but do not receive immediate replacement, upgrade, or handcuff tags. Empty explicit waiver snapshots still fall back to roster ownership, including taxi and IR.
 - **Prepared news matching**: Each refresh prepares owned-player name patterns once and reuses them across both news providers. Ambiguous normalized names remain excluded; full-name boundaries, suffix variants, defense context, and injury-before-breaking classification are preserved. Repeated provider GUIDs remain idempotent, and revised stories remove stale player associations.
-- **Dataset refresh lifecycle**: Concurrent GET/POST rankings refresh requests share one updater operation and its result. Successful completion invalidates the manager's dataset generation before responding; later requests may start another refresh. In-flight older loads cannot republish stale metadata.
+- **Dataset and NFL refresh lifecycle**: Concurrent GET/POST data refresh requests share one rankings updater and NFL synchronization operation. Successful rankings completion invalidates the manager's dataset generation even if NFL synchronization is incomplete. In-flight older loads cannot republish stale metadata. NFL refresh backfills regular-season Weeks 1 through the current week, including available Thursday games; only confirmed appearances count as games played. Failed or unpublished weekly feeds retain last-good logs, never fabricated games.
 - **Portfolio database preparation**: Owned-player reads batch each league's latest snapshot in one read transaction. Unchanged raw rows reuse bounded preparation; ownership, snapshot, dataset, and Sleeper identity changes invalidate it, and external database writes are detected without relying on timestamps alone. League status counts use a direct count; full league summaries and dossier depth/portfolio reads are batched.
 - **News name filtering**: Existing databases migrate normalized display names in place. Name and impact predicates run before SQL limits, with timestamp/ID ordering preserved across large target sets. Portfolio news still uses canonical player identities.
 - **Projection cache concurrency**: Transport runs outside the cache mutex. Same-source requests share in-flight results; successful snapshots retain a 30-minute TTL and transient unavailable results are reused for 60 seconds. Clearing the cache rejects older publications; one league's season mismatch does not poison another league's transport data.
@@ -91,7 +91,7 @@ Fantasy Drafter is a fast, responsive fantasy football draft board designed for 
 
 ### ⚙️ League Formats & Dynamic Data Pipeline
 - **League Type Setting**: Tailor composite draft scores and ranking blends specifically for **Dynasty** vs. **Redraft** formats in League Setup.
-- **In-App On-Demand Refresh**: One-click **🔄 Refresh Data Now** button in League Setup communicating directly with the Python server to update consensus rankings, depth charts, and injury reports without leaving the browser.
+- **In-App On-Demand Refresh**: One-click **🔄 Refresh Data Now** in League Setup updates consensus rankings, depth charts, injury reports, NFL schedules, and player game logs. Full success reloads the app; partial NFL failure leaves a warning and retry control while retaining successfully updated data. League roster Sync remains separate.
 - **Automated Data Fetchers in `scripts/`**:
   - `scripts/update_rankings.py`: Multi-source consensus rankings aggregator.
   - `scripts/fetch_depth_charts.py`: 32-team ESPN depth charts extractor.
@@ -245,12 +245,12 @@ npm run check:ty         # Ty type check
 
 ## 🔄 Updating Rankings Data
 
-To fetch the latest consensus rankings, 32-team depth charts, and injury reports before your draft:
-- **In-App:** Open **League Setup** and click **🔄 Refresh Data Now**.
-- **Via npm:** `npm run update`
-- **Via Python:** `python scripts/update_rankings.py`
+To fetch the latest consensus rankings, 32-team depth charts, injury reports, and available regular-season NFL game logs:
+- **In-App:** Open **League Setup** and click **🔄 Refresh Data Now**. This also refreshes NFL schedules and the SQLite game-log store, including the partially completed current week. Missing current-week stats are reported as awaiting publication; failed feeds retain cached logs and expose a retry warning.
+- **NFL schedules/logs only:** `python scripts/in_season_manager.py --sync-nfl` (requires matching current regular-season provider state; exits nonzero on incomplete refresh).
+- **Rankings/depth/injuries only:** `npm run update` or `python scripts/update_rankings.py`.
 
-This updates `players-data.js` and `players-data.json` with fresh player values, depth charts, and injury reports while preserving custom adjustments.
+The rankings updater writes `players-data.js` and `players-data.json` while preserving custom adjustments; it does not refresh SQLite game logs. Populated dossiers read locally stored logs, so use the in-app refresh or NFL command for fresh statistics. A bye or missed game does not count toward games played. Back up the SQLite database before an initial catch-up refresh.
 
 ---
 

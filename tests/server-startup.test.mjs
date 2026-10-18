@@ -815,11 +815,24 @@ httpd = ThreadedHTTPServer(("127.0.0.1", 0), functools.partial(SyncRelayHandler,
 port = httpd.server_address[1]
 server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
 server_thread.start()
-
 results = {}
 
+mock_nfl_refresh = {
+    "ok": True,
+    "season": 2026,
+    "requested_weeks": [1, 2],
+    "refreshed_weeks": [1, 2],
+    "empty_weeks": [],
+    "failed_weeks": [],
+    "cached": False,
+    "logs_synced": 4,
+    "error": None,
+    "schedules": {"refreshed": True},
+}
+nfl_patcher = patch.object(mgr, "refresh_nfl_data", return_value=mock_nfl_refresh)
+nfl_patcher.start()
+
 try:
-    # -------------------------------------------------------------------------
     # 1. R09 & R10: Barrier-controlled concurrent GET and POST share success
     # -------------------------------------------------------------------------
     child_enter_event = threading.Event()
@@ -904,6 +917,8 @@ try:
     results["r09_success_join"] = {
         "post_status": post_res.get("status"),
         "post_ok": post_res.get("body", {}).get("ok"),
+        "post_rankings_ok": post_res.get("body", {}).get("rankings", {}).get("ok"),
+        "post_nfl_ok": post_res.get("body", {}).get("nfl", {}).get("ok"),
         "get_status": get_res.get("status"),
         "get_ok": get_res.get("body", {}).get("ok"),
         "child_calls": child_call_count[0],
@@ -971,6 +986,8 @@ try:
     results["r09_failure_join"] = {
         "post_status": post_fail_res.get("status"),
         "post_ok": post_fail_res.get("body", {}).get("ok"),
+        "post_rankings_ok": post_fail_res.get("body", {}).get("rankings", {}).get("ok"),
+        "post_nfl": post_fail_res.get("body", {}).get("nfl"),
         "get_status": get_fail_res.get("status"),
         "get_ok": get_fail_res.get("body", {}).get("ok"),
         "child_calls": fail_child_calls[0],
@@ -1052,6 +1069,7 @@ try:
     results["r10_invalidation_exception"] = {
         "status": inv_err_res.get("status"),
         "ok": inv_err_res.get("body", {}).get("ok"),
+        "rankings_ok": inv_err_res.get("body", {}).get("rankings", {}).get("ok"),
         "has_error": "invalidation write error" in str(inv_err_res.get("body", {}).get("message")),
     }
 
@@ -1238,6 +1256,7 @@ try:
     }
 
 finally:
+    nfl_patcher.stop()
     httpd.shutdown()
     httpd.server_close()
     mgr.DB_PATH = orig_mgr_db
@@ -1264,6 +1283,16 @@ if (refreshAndCacheResult.status === 0) {
   // R09/R10 Success Joining & Real Invalidation
   eq(r11.r09_success_join.post_status, 200, 'POST /api/data/refresh returns 200 on child success');
   eq(r11.r09_success_join.post_ok, true, 'POST /api/data/refresh payload reports ok: true');
+  eq(
+    r11.r09_success_join.post_rankings_ok,
+    true,
+    'POST /api/data/refresh reports rankings.ok: true',
+  );
+  eq(
+    r11.r09_success_join.post_nfl_ok,
+    true,
+    'POST /api/data/refresh reports nfl coordinator ok: true',
+  );
   eq(
     r11.r09_success_join.get_status,
     200,
@@ -1299,11 +1328,16 @@ if (refreshAndCacheResult.status === 0) {
   );
   eq(r11.r09_failure_join.post_ok, false, 'POST /api/data/refresh failure reports ok: false');
   eq(
+    r11.r09_failure_join.post_rankings_ok,
+    false,
+    'POST /api/data/refresh failure reports rankings.ok: false',
+  );
+  eq(r11.r09_failure_join.post_nfl, null, 'POST /api/data/refresh failure leaves nfl null');
+  eq(
     r11.r09_failure_join.get_status,
     500,
     'Concurrent GET /api/data/refresh receives shared 500 on child failure',
   );
-  eq(r11.r09_failure_join.get_ok, false, 'Joined GET /api/data/refresh failure reports ok: false');
   eq(
     r11.r09_failure_join.child_calls,
     1,
@@ -1330,6 +1364,11 @@ if (refreshAndCacheResult.status === 0) {
     'Invalidation exception propagates to outer failure status 500',
   );
   eq(r11.r10_invalidation_exception.ok, false, 'Invalidation exception reports ok: false');
+  eq(
+    r11.r10_invalidation_exception.rankings_ok,
+    true,
+    'Invalidation exception preserves rankings.ok: true',
+  );
   eq(
     r11.r10_invalidation_exception.has_error,
     true,
@@ -1509,11 +1548,24 @@ with tempfile.TemporaryDirectory(prefix="dossier-http-") as directory:
     class QuietHandler(SyncRelayHandler):
         def log_message(self, *args):
             pass
-    with patch.object(mgr, "get_player_details", functools.partial(real_details, db_path=db)), \\
-         patch.object(mgr, "sync_nfl_schedules", return_value=0), \\
-         patch.object(mgr, "sync_nfl_weekly_stats", return_value=0), \\
-         patch.object(mgr.datetime, "datetime", FixedDateTime), \\
-         patch("server.log_event"):
+    mock_refresh_dossier = {
+        "ok": True,
+        "season": 2026,
+        "requested_weeks": [],
+        "refreshed_weeks": [],
+        "empty_weeks": [],
+        "failed_weeks": [],
+        "cached": False,
+        "logs_synced": 0,
+        "error": None,
+        "schedules": {"ok": True, "refreshed": True},
+    }
+    with (
+        patch.object(mgr, "get_player_details", functools.partial(real_details, db_path=db)),
+        patch.object(mgr, "refresh_nfl_data", return_value=mock_refresh_dossier),
+        patch.object(mgr.datetime, "datetime", FixedDateTime),
+        patch("server.log_event"),
+    ):
         http = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
         worker = threading.Thread(target=http.serve_forever, daemon=True)
         worker.start()

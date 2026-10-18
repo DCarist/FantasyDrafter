@@ -4627,7 +4627,7 @@
     if (statusEl) {
       statusEl.style.color = 'var(--accent)';
       statusEl.textContent =
-        '⏳ Fetching latest consensus rankings, 32-team depth charts, and NFL injury reports (~10-15s)...';
+        '⏳ Fetching consensus rankings, depth charts, injury reports, NFL schedules, and game logs...';
     }
 
     // Auto-commit any open league setup inputs so changes aren't lost across refresh
@@ -4698,7 +4698,7 @@
         data = await res.json();
       } else {
         const text = await res.text();
-        throw new Error(text || `Server returned status ${res.status}`);
+        data = { message: text || `Server returned status ${res.status}` };
       }
       if (res.ok && data.ok) {
         if (statusEl) {
@@ -4717,16 +4717,26 @@
         setTimeout(() => {
           window.location.reload();
         }, 1200);
-      } else {
-        throw new Error(data.message || `Server returned status ${res.status}`);
+        return;
+      }
+
+      const serverMsg = data.message || `Server returned status ${res.status}`;
+      if (statusEl) {
+        statusEl.style.color = 'var(--warn)';
+        if (data.rankings?.ok) {
+          statusEl.textContent = `⚠️ ${serverMsg}`;
+        } else {
+          statusEl.textContent = `⚠️ Live server refresh failed (${serverMsg}). Alternatively run "python scripts/update_rankings.py" in terminal.`;
+        }
+      }
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '🔄 Retry Refresh';
       }
     } catch (err) {
       if (statusEl) {
         statusEl.style.color = 'var(--warn)';
-        statusEl.textContent =
-          '⚠️ Live server refresh failed (' +
-          err.message +
-          '). Alternatively run "python scripts/update_rankings.py" in terminal.';
+        statusEl.textContent = `⚠️ Live server refresh failed (${err.message}).`;
       }
       if (btn) {
         btn.disabled = false;

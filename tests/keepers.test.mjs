@@ -775,20 +775,40 @@ const mockSessionStorage = {
 mockGlobal.window = mockGlobal;
 mockGlobal.sessionStorage = mockSessionStorage;
 context.sessionStorage = mockSessionStorage;
-mockGlobal.location = { reload: () => {} };
+let reloadCount = 0;
+const scheduledTimeouts = [];
+mockGlobal.location = {
+  reload: () => {
+    reloadCount += 1;
+  },
+};
 context.location = mockGlobal.location;
+mockGlobal.setTimeout = (fn, delay) => {
+  scheduledTimeouts.push({ fn, delay });
+  return scheduledTimeouts.length;
+};
+context.setTimeout = mockGlobal.setTimeout;
+
+const mockStatusEl = { style: {}, textContent: '' };
+mockElements.refresh_data_status = mockStatusEl;
 
 let fetchCalledWith = null;
-const mockFetch = async (url) => {
+let mockFetch = async (url) => {
   fetchCalledWith = url;
   return {
     ok: true,
     headers: { get: () => 'application/json' },
-    json: async () => ({ ok: true, message: 'Rankings updated' }),
+    json: async () => ({
+      ok: true,
+      message:
+        'Player consensus rankings, depth charts, injury reports, and NFL game logs updated successfully! (Week 6 stats awaiting publication)',
+      rankings: { ok: true },
+      nfl: { ok: true, empty_weeks: [6] },
+    }),
   };
 };
-mockGlobal.fetch = mockFetch;
-context.fetch = mockFetch;
+mockGlobal.fetch = (url, opts) => mockFetch(url, opts);
+context.fetch = mockGlobal.fetch;
 
 const mockRefreshBtn = { disabled: false, textContent: 'Refresh' };
 savedCalled = false;
@@ -808,8 +828,76 @@ eq(
 assert(savedCalled, 'global.save() was called prior to server fetch');
 assert(
   Boolean(mockSessionStorage.getItem('pendingDataRefreshToast')),
-  'pendingDataRefreshToast flag set in sessionStorage',
+  'pendingDataRefreshToast flag set in sessionStorage on full success',
 );
+assert(
+  mockStatusEl.textContent.includes('Week 6 stats awaiting publication'),
+  'Success status retains awaiting publication notice',
+);
+eq(scheduledTimeouts.length, 1, 'Full success schedules exactly one reload timer');
+
+// Flush the scheduled reload callback and verify invocation
+scheduledTimeouts.shift().fn();
+eq(reloadCount, 1, 'Flushed success timer invokes location.reload() exactly once');
+
+// 4b. UI: Partial NFL failure (HTTP 502) shows actionable message without scheduling reload or rankings-only terminal advice
+mockFetch = async () => ({
+  ok: false,
+  status: 502,
+  headers: { get: () => 'application/json' },
+  json: async () => ({
+    ok: false,
+    message:
+      'Rankings updated successfully, but NFL game logs are incomplete or cached (failed weeks: [5]). Please retry.',
+    rankings: { ok: true },
+    nfl: { ok: false, failed_weeks: [5] },
+  }),
+});
+mockSessionStorage.removeItem('pendingDataRefreshToast');
+await mockGlobal.triggerDataRefresh(mockRefreshBtn);
+
+eq(scheduledTimeouts.length, 0, 'Partial failure does not schedule any reload timer');
+eq(reloadCount, 1, 'Partial failure does not trigger reload');
+eq(
+  mockSessionStorage.getItem('pendingDataRefreshToast'),
+  undefined,
+  'Partial failure does not set success toast',
+);
+eq(mockRefreshBtn.disabled, false, 'Partial failure re-enables refresh button');
+assert(
+  mockStatusEl.textContent.includes(
+    'Rankings updated successfully, but NFL game logs are incomplete or cached',
+  ),
+  'Partial failure surfaces exact server message',
+);
+assert(
+  !mockStatusEl.textContent.includes('python scripts/update_rankings.py'),
+  'Partial failure with rankings success does not falsely prescribe rankings-only updater command',
+);
+
+// 4c. UI: Updater failure (HTTP 500) offers terminal fallback advice
+mockFetch = async () => ({
+  ok: false,
+  status: 500,
+  headers: { get: () => 'application/json' },
+  json: async () => ({
+    ok: false,
+    message: 'Updater failed: consensus source timeout',
+    rankings: { ok: false },
+    nfl: null,
+  }),
+});
+await mockGlobal.triggerDataRefresh(mockRefreshBtn);
+eq(scheduledTimeouts.length, 0, 'Updater failure does not schedule any reload timer');
+eq(reloadCount, 1, 'Updater failure does not trigger reload');
+eq(mockRefreshBtn.disabled, false, 'Updater failure re-enables refresh button');
+assert(
+  mockStatusEl.textContent.includes('python scripts/update_rankings.py'),
+  'Updater failure advises running terminal updater command',
+);
+
+// Restore pending toast for section 5 banner test
+mockSessionStorage.setItem('pendingDataRefreshToast', JSON.stringify({ timestamp: Date.now() }));
 
 // 5. UI: renderBanner renders confirmation and clears toast flag
 mockElements.databanner = { innerHTML: '' };

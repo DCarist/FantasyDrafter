@@ -37,12 +37,70 @@ sys.path.insert(0, os.path.abspath('.'))
 from scripts import in_season_manager as mgr
 from scripts import espn_client as ec
 
-# Exercise the deterministic offline data path rather than depending on live 2026 feeds.
+# Controlled mock transport for deterministic offline fixture
+class MockResponse:
+    def __init__(self, data):
+        self._data = data.encode("utf-8") if isinstance(data, str) else data
+    def read(self):
+        return self._data
+    def decode(self, enc="utf-8"):
+        return self._data.decode(enc)
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        pass
+
+fixture_stats = {
+    "4892": {
+        "pass_yd": 216.0, "pass_td": 1.0, "pass_att": 35.0, "pass_cmp": 24.0,
+        "rush_yd": 15.0, "rush_td": 0.0, "rush_att": 2.0, "rec_tgt": 0.0, "rec": 0.0,
+        "rec_yd": 0.0, "rec_td": 0.0, "rec_air_yd": 0.0, "rec_yar": 0.0,
+        "pts_ppr": 18.5, "pts_half_ppr": 15.5, "pts_std": 12.5,
+        "off_snp": 57.0, "tm_off_snp": 57.0, "gp": 1, "pos_rank_ppr": 12
+    },
+    "9228": {
+        "pass_yd": 361.0, "pass_td": 3.0, "pass_att": 35.0, "pass_cmp": 24.0,
+        "rush_yd": 15.0, "rush_td": 0.0, "rush_att": 2.0, "rec_tgt": 0.0, "rec": 0.0,
+        "rec_yd": 0.0, "rec_td": 0.0, "rec_air_yd": 0.0, "rec_yar": 0.0,
+        "pts_ppr": 32.4, "pts_half_ppr": 29.4, "pts_std": 26.4,
+        "off_snp": 61.0, "tm_off_snp": 68.0, "gp": 1, "pos_rank_ppr": 3
+    },
+    "6786": {
+        "pass_yd": 0.0, "pass_td": 0.0, "pass_att": 0.0, "pass_cmp": 0.0,
+        "rush_yd": 15.0, "rush_td": 0.0, "rush_att": 2.0, "rec_tgt": 9.0, "rec": 6.0,
+        "rec_yd": 85.0, "rec_td": 1.0, "rec_air_yd": 65.0, "rec_yar": 20.0,
+        "pts_ppr": 25.4, "pts_half_ppr": 22.4, "pts_std": 19.4,
+        "off_snp": 47.0, "tm_off_snp": 58.0, "gp": 1, "pos_rank_ppr": 6
+    },
+    "11632": {
+        "pass_yd": 0.0, "pass_td": 0.0, "pass_att": 0.0, "pass_cmp": 0.0,
+        "rush_yd": 15.0, "rush_td": 0.0, "rush_att": 2.0, "rec_tgt": 9.0, "rec": 6.0,
+        "rec_yd": 85.0, "rec_td": 1.0, "rec_air_yd": 65.0, "rec_yar": 20.0,
+        "pts_ppr": 16.2, "pts_half_ppr": 13.2, "pts_std": 10.2,
+        "off_snp": 45.0, "tm_off_snp": 55.0, "gp": 1, "pos_rank_ppr": 18
+    },
+    "8150": {
+        "pass_yd": 0.0, "pass_td": 0.0, "pass_att": 0.0, "pass_cmp": 0.0,
+        "rush_yd": 50.0, "rush_td": 1.0, "rush_att": 15.0, "rec_tgt": 3.0, "rec": 2.0,
+        "rec_yd": 20.0, "rec_td": 0.0, "rec_air_yd": 5.0, "rec_yar": 15.0,
+        "pts_ppr": 22.1, "pts_half_ppr": 19.1, "pts_std": 16.1,
+        "off_snp": 50.0, "tm_off_snp": 60.0, "gp": 1, "pos_rank_ppr": 4
+    },
+}
+
+def mock_urlopen(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/stats/nfl/regular/2026/1" in url or "/stats/nfl/regular/2026/2" in url:
+        return MockResponse(json.dumps(fixture_stats))
+    if "/state/nfl" in url:
+        return MockResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 2}))
+    raise OSError(f"Unhandled mock url: {url}")
+
 def offline_feed(*args, **kwargs):
     raise OSError("offline test fixture")
-ec.fetch_espn_json = offline_feed
-mgr.urllib.request.urlopen = offline_feed
 
+ec.fetch_espn_json = offline_feed
+mgr.urllib.request.urlopen = mock_urlopen
 mgr.init_db(os.environ["TEST_DB"])
 mgr.seed_demo_data(db_path=os.environ["TEST_DB"])
 
@@ -2503,6 +2561,688 @@ print(json.dumps({
   assert(
     r24Res.r25_serialization_clean,
     'R25: JSON serialization completes with clean lists/dicts and zero leaked companion sets',
+  );
+
+  // ----------------------------------------------------------------------------
+  // 26. NFL Game Log Refresh, Participation Ingestion, Reconciliation, and Failure Modes
+  // ----------------------------------------------------------------------------
+  const r26Script = `
+import json, sys, os
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+from scripts import espn_client as ec
+
+class MockResponse:
+    def __init__(self, data):
+        self._data = data.encode("utf-8") if isinstance(data, str) else data
+    def read(self):
+        return self._data
+    def decode(self, enc="utf-8"):
+        return self._data.decode(enc)
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        pass
+
+test_sleeper_players = {
+    "4984": {"full_name": "Josh Allen", "position": "QB", "team": "BUF"},
+    "10222": {"full_name": "Jaxon Smith-Njigba", "position": "WR", "team": "SEA"},
+    "4892": {"full_name": "Baker Mayfield", "position": "QB", "team": "TB"},
+    "6786": {"full_name": "CeeDee Lamb", "position": "WR", "team": "DAL"},
+    "kicker_1": {"full_name": "Justin Tucker", "position": "K", "team": "BAL"},
+    "dst_1": {"full_name": "Baltimore Ravens", "position": "DEF", "team": "BAL"},
+}
+mgr._SLEEPER_PLAYERS_CACHE = test_sleeper_players
+mgr._SLEEPER_BY_FULL_NAME = {
+    mgr.normalize_name(v["full_name"]): (k, v) for k, v in test_sleeper_players.items()
+}
+
+results = {}
+
+# --- Scenario 1: Backfill existing Weeks 1-2 to Weeks 1-6 without empty-table prerequisite ---
+db1 = os.path.join(os.environ["TEST_DB"] + "_sc1.db")
+mgr.init_db(db1)
+
+with mgr.get_db_connection(db1) as conn:
+    for w in [1, 2]:
+        conn.execute(
+            """INSERT INTO player_game_logs (season, week, player_id, player_name, pos, team, opp, home_away, game_result, stats_json, fantasy_pts_ppr, off_snp, tm_off_snp, snap_pct, updated_at)
+               VALUES (2026, ?, '4984', 'Josh Allen', 'QB', 'BUF', 'MIA', 'home', 'W 31-10', '{"gp": 1, "pts_ppr": 25.0}', 25.0, 60.0, 60.0, 100.0, '2026-09-01T00:00:00Z')""",
+            (w,)
+        )
+
+sc1_stats = {
+    w: {
+        "4984": {"gp": 1, "pts_ppr": 20.0 + w, "pts_half_ppr": 18.0 + w, "pts_std": 16.0 + w, "off_snp": 60.0, "tm_off_snp": 60.0, "pass_att": 30.0, "pass_yd": 250.0}
+    }
+    for w in range(1, 7)
+}
+
+def urlopen_sc1(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/state/nfl" in url:
+        return MockResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 6}))
+    for w in range(1, 7):
+        if f"/stats/nfl/regular/2026/{w}" in url:
+            return MockResponse(json.dumps(sc1_stats[w]))
+    raise OSError(f"Unexpected URL {url}")
+
+def scoreboard_sc1(url, *args, **kwargs):
+    return {
+        "events": [
+            {
+                "competitions": [
+                    {
+                        "competitors": [
+                            {"homeAway": "home", "team": {"abbreviation": "BUF"}, "score": "31", "winner": True},
+                            {"homeAway": "away", "team": {"abbreviation": "MIA"}, "score": "10", "winner": False},
+                        ],
+                        "status": {"type": {"completed": True, "detail": "Final"}},
+                    }
+                ]
+            }
+        ]
+    }
+
+mgr.urllib.request.urlopen = urlopen_sc1
+ec.fetch_espn_json = scoreboard_sc1
+
+with mgr.get_db_connection(db1) as conn:
+    for t in mgr.NFL_ALL_TEAMS:
+        s_list = [{"week": w, "opponent": "MIA" if t == "BUF" else "TBD", "home_away": "home", "status": "Final", "is_final": True, "result": "W 24-20"} for w in range(1, 19)]
+        conn.execute("INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, ?, ?, '2026-09-01T00:00:00Z')", (t, json.dumps(s_list)))
+
+refresh_res_1 = mgr.refresh_nfl_data(season=2026, db_path=db1)
+dossier_1 = mgr.get_player_details("Josh Allen", db_path=db1)
+
+results["sc1"] = {
+    "refresh_ok": refresh_res_1.get("ok"),
+    "cached": refresh_res_1.get("cached"),
+    "requested_weeks": refresh_res_1.get("requested_weeks"),
+    "refreshed_weeks": refresh_res_1.get("refreshed_weeks"),
+    "empty_weeks": refresh_res_1.get("empty_weeks"),
+    "failed_weeks": refresh_res_1.get("failed_weeks"),
+    "logs_synced": refresh_res_1.get("logs_synced"),
+    "dossier_weeks": [g["week"] for g in dossier_1.get("game_logs", [])],
+    "games_played": dossier_1.get("season_summary", {}).get("games_played"),
+}
+
+# --- Scenario 2: Thursday player vs Sunday player in Week 6 (partial current week) ---
+db2 = os.path.join(os.environ["TEST_DB"] + "_sc2.db")
+mgr.init_db(db2)
+with mgr.get_db_connection(db2) as conn:
+    for t in mgr.NFL_ALL_TEAMS:
+        s_list = [{"week": w, "opponent": "TBD", "home_away": "home", "status": "Final", "is_final": True, "result": "W 24-20"} for w in range(1, 19)]
+        conn.execute("INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, ?, ?, '2026-09-01T00:00:00Z')", (t, json.dumps(s_list)))
+
+sc2_stats = {}
+for w in range(1, 6):
+    sc2_stats[w] = {
+        "10222": {"gp": 1, "pts_ppr": 15.0, "rec": 5.0, "rec_yd": 50.0, "off_snp": 45.0, "tm_off_snp": 60.0},
+        "4984": {"gp": 1, "pts_ppr": 22.0, "pass_yd": 200.0, "off_snp": 60.0, "tm_off_snp": 60.0},
+    }
+sc2_stats[6] = {
+    "10222": {"gp": 1, "pts_ppr": 25.4, "rec": 8.0, "rec_yd": 114.0, "off_snp": 55.0, "tm_off_snp": 65.0},
+}
+
+def urlopen_sc2(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/state/nfl" in url:
+        return MockResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 6}))
+    for w in range(1, 7):
+        if f"/stats/nfl/regular/2026/{w}" in url:
+            return MockResponse(json.dumps(sc2_stats[w]))
+    raise OSError(f"Unexpected URL {url}")
+
+mgr.urllib.request.urlopen = urlopen_sc2
+mgr.refresh_nfl_data(season=2026, db_path=db2)
+
+jsn_dossier = mgr.get_player_details("Jaxon Smith-Njigba", db_path=db2)
+allen_dossier = mgr.get_player_details("Josh Allen", db_path=db2)
+
+sc2_stats[6] = {
+    "4984": {"gp": 1, "pts_ppr": 28.0, "pass_yd": 310.0, "off_snp": 62.0, "tm_off_snp": 62.0},
+}
+mgr.refresh_nfl_data(season=2026, db_path=db2)
+jsn_dossier_repeat = mgr.get_player_details("Jaxon Smith-Njigba", db_path=db2)
+allen_dossier_repeat = mgr.get_player_details("Josh Allen", db_path=db2)
+
+results["sc2"] = {
+    "jsn_initial_weeks": [g["week"] for g in jsn_dossier.get("game_logs", [])],
+    "allen_initial_weeks": [g["week"] for g in allen_dossier.get("game_logs", [])],
+    "jsn_games_played": jsn_dossier.get("season_summary", {}).get("games_played"),
+    "allen_games_played": allen_dossier.get("season_summary", {}).get("games_played"),
+    "jsn_repeat_weeks": [g["week"] for g in jsn_dossier_repeat.get("game_logs", [])],
+    "allen_repeat_weeks": [g["week"] for g in allen_dossier_repeat.get("game_logs", [])],
+}
+
+# --- Scenario 3: Bye and nonparticipation ---
+db3 = os.path.join(os.environ["TEST_DB"] + "_sc3.db")
+mgr.init_db(db3)
+with mgr.get_db_connection(db3) as conn:
+    for t in mgr.NFL_ALL_TEAMS:
+        s_list = [{"week": w, "opponent": "TBD", "home_away": "home", "status": "Final", "is_final": True, "result": "W 24-20"} for w in range(1, 19)]
+        conn.execute("INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, ?, ?, '2026-09-01T00:00:00Z')", (t, json.dumps(s_list)))
+
+sc3_stats = {
+    1: {"4984": {"gp": 1, "pts_ppr": 20.0, "off_snp": 50.0, "tm_off_snp": 50.0}},
+    2: {"4984": {"gp": 1, "pts_ppr": 21.0, "off_snp": 50.0, "tm_off_snp": 50.0}},
+    3: {"4984": {"gp": 0, "pts_ppr": 0.0, "off_snp": 0.0, "tm_off_snp": 50.0}},
+    4: {"4984": {"gp": 1, "pts_ppr": 22.0, "off_snp": 50.0, "tm_off_snp": 50.0}},
+    5: {"4984": {"gp": 1, "pts_ppr": 23.0, "off_snp": 50.0, "tm_off_snp": 50.0}},
+}
+def urlopen_sc3(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/state/nfl" in url:
+        return MockResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 5}))
+    for w in range(1, 6):
+        if f"/stats/nfl/regular/2026/{w}" in url:
+            return MockResponse(json.dumps(sc3_stats[w]))
+    raise OSError(f"Unexpected URL {url}")
+
+mgr.urllib.request.urlopen = urlopen_sc3
+mgr.refresh_nfl_data(season=2026, db_path=db3)
+dossier_3 = mgr.get_player_details("Josh Allen", db_path=db3)
+results["sc3"] = {
+    "weeks": [g["week"] for g in dossier_3.get("game_logs", [])],
+    "games_played": dossier_3.get("season_summary", {}).get("games_played"),
+}
+
+# --- Scenario 4: Confirmed appearance with negative points, kicker, and DST ---
+db4 = os.path.join(os.environ["TEST_DB"] + "_sc4.db")
+mgr.init_db(db4)
+with mgr.get_db_connection(db4) as conn:
+    for t in mgr.NFL_ALL_TEAMS:
+        s_list = [{"week": 1, "opponent": "TBD", "home_away": "home", "status": "Final", "is_final": True, "result": "W 24-20"}]
+        conn.execute("INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, ?, ?, '2026-09-01T00:00:00Z')", (t, json.dumps(s_list)))
+
+sc4_stats = {
+    "4984": {"gp": 1, "pts_ppr": -2.5, "pts_half_ppr": -2.5, "pts_std": -2.5, "off_snp": 55.0, "tm_off_snp": 55.0},
+    "kicker_1": {"gp": 1, "pts_ppr": 8.0, "pts_half_ppr": 8.0, "pts_std": 8.0, "off_snp": 0.0, "tm_off_snp": 0.0},
+    "dst_1": {"gp": 1, "pts_ppr": 12.0, "pts_half_ppr": 12.0, "pts_std": 12.0, "off_snp": 0.0, "tm_off_snp": 0.0},
+}
+def urlopen_sc4(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/state/nfl" in url:
+        return MockResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 1}))
+    if "/stats/nfl/regular/2026/1" in url:
+        return MockResponse(json.dumps(sc4_stats))
+    raise OSError(f"Unexpected URL {url}")
+
+mgr.urllib.request.urlopen = urlopen_sc4
+mgr.refresh_nfl_data(season=2026, db_path=db4)
+neg_dossier = mgr.get_player_details("Josh Allen", db_path=db4)
+with mgr.get_db_connection(db4) as conn:
+    k_row = conn.execute("SELECT fantasy_pts_ppr, off_snp, snap_pct FROM player_game_logs WHERE player_id='kicker_1'").fetchone()
+    dst_row = conn.execute("SELECT fantasy_pts_ppr, off_snp, snap_pct FROM player_game_logs WHERE player_id='dst_1'").fetchone()
+
+results["sc4"] = {
+    "neg_pts_total": neg_dossier.get("season_summary", {}).get("pts_ppr_total"),
+    "neg_log_pts": neg_dossier.get("game_logs", [{}])[0].get("fantasy_pts_ppr"),
+    "k_row_pts": k_row["fantasy_pts_ppr"] if k_row else None,
+    "k_row_snap_pct": k_row["snap_pct"] if k_row else None,
+    "dst_row_pts": dst_row["fantasy_pts_ppr"] if dst_row else None,
+    "dst_row_snap_pct": dst_row["snap_pct"] if dst_row else None,
+}
+
+# --- Scenario 5: Schedule not final does not suppress stats ---
+db5 = os.path.join(os.environ["TEST_DB"] + "_sc5.db")
+mgr.init_db(db5)
+with mgr.get_db_connection(db5) as conn:
+    for t in mgr.NFL_ALL_TEAMS:
+        s_list = [{"week": 1, "opponent": "TBD", "home_away": "home", "status": "In Progress", "is_final": False, "result": None}]
+        conn.execute("INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, ?, ?, '2026-09-01T00:00:00Z')", (t, json.dumps(s_list)))
+
+def urlopen_sc5(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/state/nfl" in url:
+        return MockResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 1}))
+    if "/stats/nfl/regular/2026/1" in url:
+        return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": 28.5, "off_snp": 60.0, "tm_off_snp": 60.0}}))
+    raise OSError(f"Unexpected URL {url}")
+
+mgr.urllib.request.urlopen = urlopen_sc5
+mgr.refresh_nfl_data(season=2026, db_path=db5)
+dossier_5 = mgr.get_player_details("Josh Allen", db_path=db5)
+results["sc5"] = {
+    "logs_len": len(dossier_5.get("game_logs", [])),
+    "pts": dossier_5.get("game_logs", [{}])[0].get("fantasy_pts_ppr"),
+}
+
+# --- Scenario 6: Authoritative reconciliation: phantom removal & score correction ---
+db6 = os.path.join(os.environ["TEST_DB"] + "_sc6.db")
+mgr.init_db(db6)
+with mgr.get_db_connection(db6) as conn:
+    for t in mgr.NFL_ALL_TEAMS:
+        s_list = [{"week": 1, "opponent": "TBD", "home_away": "home", "status": "Final", "is_final": True, "result": "W 24-20"}]
+        conn.execute("INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, ?, ?, '2026-09-01T00:00:00Z')", (t, json.dumps(s_list)))
+    conn.execute(
+        """INSERT INTO player_game_logs (season, week, player_id, player_name, pos, team, opp, home_away, game_result, stats_json, fantasy_pts_ppr, off_snp, tm_off_snp, snap_pct, updated_at)
+           VALUES (2026, 1, '4892', 'Baker Mayfield', 'QB', 'TB', 'TBD', 'home', 'W 20-10', ?, 0.0, 0.0, 0.0, 0.0, '2026-09-01T00:00:00Z')""",
+        (json.dumps({"pts_ppr": 0.0}),),
+    )
+    conn.execute(
+        """INSERT INTO player_game_logs (season, week, player_id, player_name, pos, team, opp, home_away, game_result, stats_json, fantasy_pts_ppr, off_snp, tm_off_snp, snap_pct, updated_at)
+           VALUES (2026, 1, '4984', 'Josh Allen', 'QB', 'BUF', 'TBD', 'home', 'W 20-10', ?, 10.0, 50.0, 50.0, 100.0, '2026-09-01T00:00:00Z')""",
+        (json.dumps({"gp": 1, "pts_ppr": 10.0}),),
+    )
+
+def urlopen_sc6(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/state/nfl" in url:
+        return MockResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 2}))
+    if "/stats/nfl/regular/2026/1" in url:
+        return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": 17.5, "off_snp": 55.0, "tm_off_snp": 55.0}}))
+    if "/stats/nfl/regular/2026/2" in url:
+        return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": 24.0, "off_snp": 55.0, "tm_off_snp": 55.0}}))
+    raise OSError(f"Unexpected URL {url}")
+
+mgr.urllib.request.urlopen = urlopen_sc6
+mgr.refresh_nfl_data(season=2026, db_path=db6)
+with mgr.get_db_connection(db6) as conn:
+    baker_rows = conn.execute("SELECT COUNT(*) FROM player_game_logs WHERE player_id='4892' AND week=1").fetchone()[0]
+    allen_rows = conn.execute("SELECT fantasy_pts_ppr FROM player_game_logs WHERE player_id='4984' AND week=1").fetchall()
+
+results["sc6"] = {
+    "baker_rows_after_reconciliation": baker_rows,
+    "allen_week1_pts": allen_rows[0]["fantasy_pts_ppr"] if allen_rows else None,
+    "allen_week1_count": len(allen_rows),
+}
+
+# --- Scenario 7: Partial failure and empty week handling ---
+db7 = os.path.join(os.environ["TEST_DB"] + "_sc7.db")
+mgr.init_db(db7)
+with mgr.get_db_connection(db7) as conn:
+    for t in mgr.NFL_ALL_TEAMS:
+        s_list = [{"week": w, "opponent": "TBD", "home_away": "home", "status": "Final", "is_final": True, "result": "W 24-20"} for w in range(1, 19)]
+        conn.execute("INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, ?, ?, '2026-09-01T00:00:00Z')", (t, json.dumps(s_list)))
+    conn.execute(
+        """INSERT INTO player_game_logs (season, week, player_id, player_name, pos, team, opp, home_away, game_result, stats_json, fantasy_pts_ppr, off_snp, tm_off_snp, snap_pct, updated_at)
+           VALUES (2026, 5, '4984', 'Josh Allen', 'QB', 'BUF', 'TBD', 'home', 'W 20-10', ?, 19.0, 50.0, 50.0, 100.0, '2026-09-01T00:00:00Z')""",
+        (json.dumps({"gp": 1, "pts_ppr": 19.0}),),
+    )
+
+def urlopen_sc7(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/state/nfl" in url:
+        return MockResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 6}))
+    for w in [1, 2, 3, 4]:
+        if f"/stats/nfl/regular/2026/{w}" in url:
+            return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": 20.0, "off_snp": 50.0, "tm_off_snp": 50.0}}))
+    if "/stats/nfl/regular/2026/5" in url:
+        raise OSError("Week 5 Sleeper transport timeout 504")
+    if "/stats/nfl/regular/2026/6" in url:
+        return MockResponse(json.dumps({}))
+    raise OSError(f"Unexpected URL {url}")
+
+mgr.urllib.request.urlopen = urlopen_sc7
+res7 = mgr.refresh_nfl_data(season=2026, db_path=db7)
+with mgr.get_db_connection(db7) as conn:
+    w5_retained = conn.execute("SELECT COUNT(*) FROM player_game_logs WHERE season=2026 AND week=5").fetchone()[0]
+
+results["sc7"] = {
+    "ok": res7.get("ok"),
+    "failed_weeks": res7.get("failed_weeks"),
+    "empty_weeks": res7.get("empty_weeks"),
+    "refreshed_weeks": res7.get("refreshed_weeks"),
+    "cached": res7.get("cached"),
+    "w5_retained": w5_retained,
+}
+
+# --- Scenario 8: Offline empty DB creates NO synthetic logs ---
+db8 = os.path.join(os.environ["TEST_DB"] + "_sc8.db")
+mgr.init_db(db8)
+def urlopen_offline(*args, **kwargs):
+    raise OSError("Provider network offline")
+mgr.urllib.request.urlopen = urlopen_offline
+ec.fetch_espn_json = urlopen_offline
+
+res8 = mgr.refresh_nfl_data(season=2026, db_path=db8)
+with mgr.get_db_connection(db8) as conn:
+    total_logs8 = conn.execute("SELECT COUNT(*) FROM player_game_logs").fetchone()[0]
+dossier_8 = mgr.get_player_details("Baker Mayfield", db_path=db8)
+
+results["sc8"] = {
+    "ok": res8.get("ok"),
+    "total_logs": total_logs8,
+    "dossier_logs_len": len(dossier_8.get("game_logs", [])),
+}
+
+# --- Scenario 9: Mismatched season & validation ---
+db9 = os.path.join(os.environ["TEST_DB"] + "_sc9.db")
+mgr.init_db(db9)
+def urlopen_mismatched(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/state/nfl" in url:
+        return MockResponse(json.dumps({"season": "2025", "season_type": "regular", "week": 10}))
+    raise OSError("offline")
+mgr.urllib.request.urlopen = urlopen_mismatched
+res9_mismatch = mgr.refresh_nfl_data(season=2026, db_path=db9)
+res9_invalid_week = mgr.sync_nfl_weekly_stats(season=2026, weeks=[19], db_path=db9)
+res9_explicit = mgr.sync_nfl_weekly_stats(season=2026, weeks=[2, 3], db_path=db9)
+
+results["sc9"] = {
+    "mismatch_ok": res9_mismatch.get("ok"),
+    "mismatch_requested_weeks": res9_mismatch.get("requested_weeks"),
+    "invalid_week_ok": res9_invalid_week.get("ok"),
+    "invalid_week_err": res9_invalid_week.get("error"),
+    "explicit_failed_weeks": res9_explicit.get("failed_weeks"),
+    "explicit_requested_weeks": res9_explicit.get("requested_weeks"),
+}
+
+# --- Scenario 10: Unknown unmapped player preserved ---
+db10 = os.path.join(os.environ["TEST_DB"] + "_sc10.db")
+mgr.init_db(db10)
+with mgr.get_db_connection(db10) as conn:
+    conn.execute(
+        """INSERT INTO player_game_logs (season, week, player_id, player_name, pos, team, opp, home_away, game_result, stats_json, fantasy_pts_ppr, off_snp, tm_off_snp, snap_pct, updated_at)
+           VALUES (2026, 1, 'custom_unmapped_999', 'Unknown Custom Player', 'WR', 'FA', 'TBD', 'home', 'W 20-10', ?, 11.0, 30.0, 30.0, 100.0, '2026-09-01T00:00:00Z')""",
+        (json.dumps({"gp": 1, "pts_ppr": 11.0}),),
+    )
+
+def urlopen_sc10(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/state/nfl" in url:
+        return MockResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 1}))
+    if "/stats/nfl/regular/2026/1" in url:
+        return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": 20.0, "off_snp": 50.0, "tm_off_snp": 50.0}}))
+    raise OSError("offline")
+
+mgr.urllib.request.urlopen = urlopen_sc10
+mgr.sync_nfl_weekly_stats(season=2026, weeks=[1], db_path=db10, current_week=1)
+with mgr.get_db_connection(db10) as conn:
+    custom_preserved = conn.execute("SELECT COUNT(*) FROM player_game_logs WHERE player_id='custom_unmapped_999'").fetchone()[0]
+
+results["sc10"] = {
+    "custom_preserved": custom_preserved,
+}
+
+# --- Scenario 11: Schedule fallback surfaces as not full success ---
+db11 = os.path.join(os.environ["TEST_DB"] + "_sc11.db")
+mgr.init_db(db11)
+ec.fetch_espn_json = lambda *args, **kwargs: None
+def urlopen_sc11(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/state/nfl" in url:
+        return MockResponse(json.dumps({"season": "2026", "season_type": "regular", "week": 1}))
+    if "/stats/nfl/regular/2026/1" in url:
+        return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": 20.0, "off_snp": 50.0, "tm_off_snp": 50.0}}))
+    raise OSError("offline")
+mgr.urllib.request.urlopen = urlopen_sc11
+res11 = mgr.refresh_nfl_data(season=2026, db_path=db11)
+results["sc11"] = {
+    "refresh_ok": res11.get("ok"),
+    "schedules_ok": res11.get("schedules", {}).get("ok"),
+    "schedules_fallback": res11.get("schedules", {}).get("fallback"),
+}
+
+# --- Scenario 12: force_refresh=True does not invalidate projection generation ---
+gen_before = mgr._PROJECTION_GENERATION
+mgr._fetch_nfl_state(force_refresh=True)
+gen_after = mgr._PROJECTION_GENERATION
+results["sc12"] = {
+    "gen_preserved": gen_before == gen_after,
+}
+
+# --- Scenario 13: Numeric NaN/inf and malformed rank prevalidation ---
+db13 = os.path.join(os.environ["TEST_DB"] + "_sc13.db")
+mgr.init_db(db13)
+def urlopen_sc13(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/stats/nfl/regular/2026/1" in url:
+        return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": "nan", "off_snp": 50.0, "tm_off_snp": 50.0}}))
+    if "/stats/nfl/regular/2026/2" in url:
+        return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": 20.0, "off_snp": 50.0, "tm_off_snp": 50.0}}))
+    if "/stats/nfl/regular/2026/3" in url:
+        return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": 20.0, "pos_rank_ppr": "bad_rank", "off_snp": 50.0, "tm_off_snp": 50.0}}))
+    raise OSError("offline")
+
+mgr.urllib.request.urlopen = urlopen_sc13
+res13 = mgr.sync_nfl_weekly_stats(season=2026, weeks=[1, 2, 3], db_path=db13)
+with mgr.get_db_connection(db13) as conn:
+    w1_count = conn.execute("SELECT COUNT(*) FROM player_game_logs WHERE week=1").fetchone()[0]
+    w2_count = conn.execute("SELECT COUNT(*) FROM player_game_logs WHERE week=2").fetchone()[0]
+    w3_count = conn.execute("SELECT COUNT(*) FROM player_game_logs WHERE week=3").fetchone()[0]
+
+results["sc13"] = {
+    "failed_weeks": res13.get("failed_weeks"),
+    "refreshed_weeks": res13.get("refreshed_weeks"),
+    "w1_count": w1_count,
+    "w2_count": w2_count,
+    "w3_count": w3_count,
+}
+
+# --- Scenario 14: Dossier fields malformed (pass_yd = "inf") ---
+db14 = os.path.join(os.environ["TEST_DB"] + "_sc14.db")
+mgr.init_db(db14)
+def urlopen_sc14(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/stats/nfl/regular/2026/1" in url:
+        return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": 20.0, "pass_yd": "inf", "off_snp": 50.0, "tm_off_snp": 50.0}}))
+    raise OSError("offline")
+
+mgr.urllib.request.urlopen = urlopen_sc14
+res14 = mgr.sync_nfl_weekly_stats(season=2026, weeks=[1], db_path=db14)
+with mgr.get_db_connection(db14) as conn:
+    w14_count = conn.execute("SELECT COUNT(*) FROM player_game_logs WHERE week=1").fetchone()[0]
+
+results["sc14"] = {
+    "failed_weeks": res14.get("failed_weeks"),
+    "w14_count": w14_count,
+}
+
+# --- Scenario 15: Current-week missing gp entry does NOT erase confirmed gp; explicit gp=0 DOES ---
+db15 = os.path.join(os.environ["TEST_DB"] + "_sc15.db")
+mgr.init_db(db15)
+with mgr.get_db_connection(db15) as conn:
+    conn.execute(
+        """INSERT INTO player_game_logs (season, week, player_id, player_name, pos, team, opp, home_away, game_result, stats_json, fantasy_pts_ppr, off_snp, tm_off_snp, snap_pct, updated_at)
+           VALUES (2026, 6, '10222', 'Jaxon Smith-Njigba', 'WR', 'SEA', 'TBD', 'home', 'W 20-10', ?, 25.4, 55.0, 65.0, 84.6, '2026-09-01T00:00:00Z')""",
+        (json.dumps({"gp": 1, "pts_ppr": 25.4}),)
+    )
+
+def urlopen_sc15a(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/stats/nfl/regular/2026/6" in url:
+        return MockResponse(json.dumps({"10222": {"pts_ppr": 0.0, "off_snp": 0.0, "tm_off_snp": 0.0}}))
+    raise OSError("offline")
+
+mgr.urllib.request.urlopen = urlopen_sc15a
+mgr.sync_nfl_weekly_stats(season=2026, weeks=[6], db_path=db15, current_week=6)
+with mgr.get_db_connection(db15) as conn:
+    jsn_count_after_missing_gp = conn.execute("SELECT COUNT(*) FROM player_game_logs WHERE player_id='10222' AND week=6").fetchone()[0]
+
+def urlopen_sc15b(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/stats/nfl/regular/2026/6" in url:
+        return MockResponse(json.dumps({"10222": {"gp": 0, "pts_ppr": 0.0, "off_snp": 0.0, "tm_off_snp": 0.0}}))
+    raise OSError("offline")
+
+mgr.urllib.request.urlopen = urlopen_sc15b
+mgr.sync_nfl_weekly_stats(season=2026, weeks=[6], db_path=db15, current_week=6)
+with mgr.get_db_connection(db15) as conn:
+    jsn_count_after_explicit_zero_gp = conn.execute("SELECT COUNT(*) FROM player_game_logs WHERE player_id='10222' AND week=6").fetchone()[0]
+
+results["sc15"] = {
+    "preserved_on_missing_gp": jsn_count_after_missing_gp,
+    "deleted_on_explicit_zero_gp": jsn_count_after_explicit_zero_gp,
+}
+
+# --- Scenario 16: Mapped player with incomplete pinfo preserves existing row ---
+db16 = os.path.join(os.environ["TEST_DB"] + "_sc16.db")
+mgr.init_db(db16)
+test_sleeper_players["partial_pinfo_99"] = {"team": "MIA"}
+with mgr.get_db_connection(db16) as conn:
+    conn.execute(
+        """INSERT INTO player_game_logs (season, week, player_id, player_name, pos, team, opp, home_away, game_result, stats_json, fantasy_pts_ppr, off_snp, tm_off_snp, snap_pct, updated_at)
+           VALUES (2026, 1, 'partial_pinfo_99', 'Partial Player', 'WR', 'MIA', 'TBD', 'home', 'W 20-10', ?, 10.0, 30.0, 30.0, 100.0, '2026-09-01T00:00:00Z')""",
+        (json.dumps({"gp": 1, "pts_ppr": 10.0}),)
+    )
+
+def urlopen_sc16(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/stats/nfl/regular/2026/1" in url:
+        return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": 20.0, "off_snp": 50.0, "tm_off_snp": 50.0}}))
+    raise OSError("offline")
+
+mgr.urllib.request.urlopen = urlopen_sc16
+mgr.sync_nfl_weekly_stats(season=2026, weeks=[1], db_path=db16, current_week=2)
+with mgr.get_db_connection(db16) as conn:
+    partial_preserved = conn.execute("SELECT COUNT(*) FROM player_game_logs WHERE player_id='partial_pinfo_99'").fetchone()[0]
+
+results["sc16"] = {
+    "partial_preserved": partial_preserved,
+}
+
+# --- Scenario 17: Stable deduplication of explicit weeks ---
+db17 = os.path.join(os.environ["TEST_DB"] + "_sc17.db")
+mgr.init_db(db17)
+fetch_call_urls = []
+def urlopen_sc17(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    fetch_call_urls.append(url)
+    return MockResponse(json.dumps({"4984": {"gp": 1, "pts_ppr": 20.0, "off_snp": 50.0, "tm_off_snp": 50.0}}))
+
+mgr.urllib.request.urlopen = urlopen_sc17
+res17 = mgr.sync_nfl_weekly_stats(season=2026, weeks=[3, 1, 3, 1, 2], db_path=db17)
+results["sc17"] = {
+    "requested_weeks": res17.get("requested_weeks"),
+    "fetch_calls": [u.split("/")[-1] for u in fetch_call_urls],
+}
+print(json.dumps(results))
+`;
+
+  const r26Res = pyRunner(r26Script);
+
+  // Scenario 1 assertions
+  eq(r26Res.sc1.refresh_ok, true, 'R26.1: Refresh ok is true for backfilled season');
+  eq(r26Res.sc1.cached, false, 'R26.1: Cached is false on full clean success');
+  eq(r26Res.sc1.requested_weeks, [1, 2, 3, 4, 5, 6], 'R26.1: Requested weeks 1..6');
+  eq(r26Res.sc1.refreshed_weeks, [1, 2, 3, 4, 5, 6], 'R26.1: Refreshed weeks 1..6');
+  eq(r26Res.sc1.empty_weeks, [], 'R26.1: Empty weeks is empty');
+  eq(r26Res.sc1.failed_weeks, [], 'R26.1: Failed weeks is empty');
+  eq(
+    r26Res.sc1.dossier_weeks,
+    [1, 2, 3, 4, 5, 6],
+    'R26.1: Reopened dossier includes all 6 games without 2-game limit',
+  );
+  eq(r26Res.sc1.games_played, 6, 'R26.1: Season summary games played is 6');
+
+  // Scenario 2 assertions
+  eq(r26Res.sc2.jsn_initial_weeks, [1, 2, 3, 4, 5, 6], 'R26.2: Thursday player JSN has 6 games');
+  eq(
+    r26Res.sc2.allen_initial_weeks,
+    [1, 2, 3, 4, 5],
+    'R26.2: Sunday player Josh Allen has 5 games',
+  );
+  eq(r26Res.sc2.jsn_games_played, 6, 'R26.2: JSN season summary shows 6 games played');
+  eq(r26Res.sc2.allen_games_played, 5, 'R26.2: Allen season summary shows 5 games played');
+  eq(
+    r26Res.sc2.jsn_repeat_weeks,
+    [1, 2, 3, 4, 5, 6],
+    'R26.2: Absent entries in partial current week do not erase prior confirmed gp rows',
+  );
+  eq(
+    r26Res.sc2.allen_repeat_weeks,
+    [1, 2, 3, 4, 5, 6],
+    'R26.2: Sunday player imported upon arrival',
+  );
+
+  // Scenario 3 assertions
+  eq(r26Res.sc3.weeks, [1, 2, 4, 5], 'R26.3: Bye/inactive week excluded from game logs');
+  eq(
+    r26Res.sc3.games_played,
+    4,
+    'R26.3: Games played reflects actual participation rows, not calendar week',
+  );
+
+  // Scenario 4 assertions
+  eq(r26Res.sc4.neg_log_pts, -2.5, 'R26.4: Negative fantasy points game log preserved');
+  eq(r26Res.sc4.neg_pts_total, -2.5, 'R26.4: Negative points counted in season summary');
+  eq(r26Res.sc4.k_row_pts, 8.0, 'R26.4: Kicker appearance imported');
+  eq(r26Res.sc4.k_row_snap_pct, 0.0, 'R26.4: Kicker snap pct is 0');
+  eq(r26Res.sc4.dst_row_pts, 12.0, 'R26.4: DST appearance imported');
+  eq(r26Res.sc4.dst_row_snap_pct, 0.0, 'R26.4: DST snap pct is 0');
+
+  // Scenario 5 assertions
+  eq(r26Res.sc5.logs_len, 1, 'R26.5: Unfinished schedule does not suppress player stats');
+  eq(r26Res.sc5.pts, 28.5, 'R26.5: Stats imported accurately');
+
+  // Scenario 6 assertions
+  eq(
+    r26Res.sc6.baker_rows_after_reconciliation,
+    0,
+    'R26.6: Phantom Baker Mayfield row pruned during authoritative sync',
+  );
+  eq(r26Res.sc6.allen_week1_pts, 17.5, 'R26.6: Corrected score updated in-place');
+  eq(r26Res.sc6.allen_week1_count, 1, 'R26.6: No duplicate rows created');
+
+  // Scenario 7 assertions
+  eq(r26Res.sc7.ok, false, 'R26.7: Partial failure returns ok false');
+  eq(r26Res.sc7.failed_weeks, [5], 'R26.7: Failed weeks identified');
+  eq(r26Res.sc7.empty_weeks, [6], 'R26.7: Empty current week awaiting publication identified');
+  eq(r26Res.sc7.refreshed_weeks, [1, 2, 3, 4], 'R26.7: Prior successful weeks refreshed');
+  eq(r26Res.sc7.cached, true, 'R26.7: Cached is true when last-good data exists');
+  eq(r26Res.sc7.w5_retained, 1, 'R26.7: Last-good row retained for failed week');
+
+  // Scenario 8 assertions
+  eq(r26Res.sc8.ok, false, 'R26.8: Offline provider returns ok false');
+  eq(r26Res.sc8.total_logs, 0, 'R26.8: Zero fake logs created on offline empty database');
+  eq(r26Res.sc8.dossier_logs_len, 0, 'R26.8: Dossier returns empty game logs');
+
+  // Scenario 9 assertions
+  eq(r26Res.sc9.mismatch_ok, false, 'R26.9: Mismatched season returns ok false');
+  eq(r26Res.sc9.mismatch_requested_weeks, [], 'R26.9: Mismatched season does not guess [1, 2]');
+  eq(r26Res.sc9.invalid_week_ok, false, 'R26.9: Week 19 rejected by validation');
+  assert(r26Res.sc9.invalid_week_err.includes('19'), 'R26.9: Error mentions invalid week 19');
+  eq(r26Res.sc9.explicit_requested_weeks, [2, 3], 'R26.9: Explicit weeks subset supported');
+
+  // Scenario 10 assertions
+  eq(r26Res.sc10.custom_preserved, 1, 'R26.10: Unmapped player preserved during sync');
+
+  // Scenario 11 assertions
+  eq(r26Res.sc11.schedules_ok, false, 'R26.11: Schedule fallback marks schedules ok false');
+  eq(r26Res.sc11.refresh_ok, false, 'R26.11: Schedule fallback surfaces as not full success');
+
+  // Scenario 12 assertions
+  eq(r26Res.sc12.gen_preserved, true, 'R26.12: Force refresh does not bump projection generation');
+
+  // Scenario 13 assertions: prevalidation rejects NaN, inf, and invalid rank before mutation
+  eq(r26Res.sc13.failed_weeks, [1, 3], 'R26.13: Weeks with NaN or malformed rank marked failed');
+  eq(r26Res.sc13.refreshed_weeks, [2], 'R26.13: Valid week 2 continues and succeeds');
+  eq(r26Res.sc13.w1_count, 0, 'R26.13: Week 1 unmutated on malformed NaN record');
+  eq(r26Res.sc13.w2_count, 1, 'R26.13: Week 2 inserted on valid record');
+  eq(r26Res.sc13.w3_count, 0, 'R26.13: Week 3 unmutated on invalid pos_rank');
+
+  // Scenario 14 assertions: dossier consumed fields prevalidated
+  eq(r26Res.sc14.failed_weeks, [1], 'R26.14: Malformed pass_yd marked failed');
+  eq(r26Res.sc14.w14_count, 0, 'R26.14: Unmutated database on malformed dossier field');
+
+  // Scenario 15 assertions: missing gp in current week does not erase confirmed gp; explicit gp=0 does
+  eq(
+    r26Res.sc15.preserved_on_missing_gp,
+    1,
+    'R26.15: Partial metadata without gp key preserves confirmed appearance',
+  );
+  eq(
+    r26Res.sc15.deleted_on_explicit_zero_gp,
+    0,
+    'R26.15: Explicit gp=0 downgrades and removes appearance',
+  );
+
+  // Scenario 16 assertions: mapped player with partial pinfo preserves existing row
+  eq(
+    r26Res.sc16.partial_preserved,
+    1,
+    'R26.16: Player with incomplete pinfo preserves existing row',
+  );
+
+  // Scenario 17 assertions: stable deduplication of explicit weeks
+  eq(r26Res.sc17.requested_weeks, [3, 1, 2], 'R26.17: Explicit weeks deduplicated stably');
+  eq(
+    r26Res.sc17.fetch_calls,
+    ['3', '1', '2'],
+    'R26.17: Exact 3 fetch calls made without repeated fetch',
   );
 } finally {
   cleanupTempDir();

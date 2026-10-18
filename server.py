@@ -892,7 +892,10 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
             payload = {
                 "ok": False,
                 "message": "Unexpected error during data refresh",
+                "rankings": {"ok": False},
+                "nfl": None,
             }
+            updater_succeeded = False
             try:
                 safe_print("\n🔄 On-demand data refresh triggered from application UI...")
                 update_script = os.path.join(DIRECTORY, "scripts", "update_rankings.py")
@@ -905,30 +908,99 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                     errors="replace",
                 )
                 if res.returncode == 0:
-                    safe_print("✅ On-demand data refresh completed successfully!\n")
-                    log_event("✅ On-demand data refresh completed successfully")
-
-                    # R10: Invalidate the manager dataset exactly once only after child success before publishing shared result
+                    updater_succeeded = True
+                    safe_print("✅ On-demand rankings updater completed successfully!\n")
+                    log_event("✅ On-demand rankings updater completed successfully")
+                    # Invalidate the manager dataset exactly once only after child success before publishing shared result
                     import scripts.in_season_manager as mgr
 
                     mgr.invalidate_player_dataset()
 
-                    payload = {
-                        "ok": True,
-                        "message": "Player consensus rankings, depth charts, and injury reports updated successfully!",
-                    }
-                    status = 200
+                    try:
+                        nfl_res = mgr.refresh_nfl_data(season=2026)
+                        if isinstance(nfl_res, dict) and nfl_res.get("ok"):
+                            empty_weeks = nfl_res.get("empty_weeks") or []
+                            if empty_weeks:
+                                empty_str = ", ".join(str(w) for w in empty_weeks)
+                                message = (
+                                    f"Player consensus rankings, depth charts, injury reports, and NFL game logs "
+                                    f"updated successfully! (Week {empty_str} stats awaiting publication)"
+                                )
+                            else:
+                                message = (
+                                    "Player consensus rankings, depth charts, injury reports, and NFL game logs "
+                                    "updated successfully!"
+                                )
+                            safe_print(f"✅ On-demand data refresh completed: {message}\n")
+                            log_event("✅ On-demand data refresh completed successfully")
+                            payload = {
+                                "ok": True,
+                                "message": message,
+                                "rankings": {"ok": True},
+                                "nfl": nfl_res,
+                            }
+                            status = 200
+                        else:
+                            details = []
+                            if isinstance(nfl_res, dict):
+                                if nfl_res.get("failed_weeks"):
+                                    details.append(f"failed weeks: {nfl_res['failed_weeks']}")
+                                if nfl_res.get("error"):
+                                    details.append(str(nfl_res["error"]))
+                            detail_str = f" ({'; '.join(details)})" if details else ""
+                            message = (
+                                f"Rankings updated successfully, but NFL game logs are incomplete or cached{detail_str}. "
+                                "Please retry."
+                            )
+                            safe_print(f"⚠️  Data refresh partial: {message}\n")
+                            log_event("⚠️ On-demand data refresh partial NFL sync")
+                            payload = {
+                                "ok": False,
+                                "message": message,
+                                "rankings": {"ok": True},
+                                "nfl": nfl_res if isinstance(nfl_res, dict) else None,
+                            }
+                            status = 502
+                    except Exception as nfl_e:
+                        safe_print(f"⚠️  Data refresh NFL exception ({nfl_e})\n")
+                        log_event(f"⚠️ Data refresh NFL exception: {nfl_e}")
+                        payload = {
+                            "ok": False,
+                            "message": f"Rankings updated successfully, but NFL data refresh encountered an error ({nfl_e}). Please retry.",
+                            "rankings": {"ok": True},
+                            "nfl": None,
+                        }
+                        status = 502
                 else:
                     err_msg = (
                         res.stderr or res.stdout or f"Updater exited with code {res.returncode}"
                     )
                     safe_print(f"⚠️  Data refresh failed ({err_msg})\n")
-                    payload = {"ok": False, "message": f"Updater failed: {err_msg[:200]}"}
+                    payload = {
+                        "ok": False,
+                        "message": f"Updater failed: {err_msg[:200]}",
+                        "rankings": {"ok": False},
+                        "nfl": None,
+                    }
                     status = 500
             except Exception as e:
                 safe_print(f"⚠️  Data refresh exception ({e})\n")
-                payload = {"ok": False, "message": str(e)}
-                status = 500
+                if updater_succeeded:
+                    payload = {
+                        "ok": False,
+                        "message": f"Rankings updated successfully, but data refresh encountered an error ({e}). Please retry.",
+                        "rankings": {"ok": True},
+                        "nfl": None,
+                    }
+                    status = 500
+                else:
+                    payload = {
+                        "ok": False,
+                        "message": str(e),
+                        "rankings": {"ok": False},
+                        "nfl": None,
+                    }
+                    status = 500
             finally:
                 body = json.dumps(payload).encode("utf-8")
                 op.status = status
