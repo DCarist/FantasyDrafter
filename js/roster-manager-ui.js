@@ -49,12 +49,53 @@ if (typeof window !== 'undefined' && !window.global) {
   }
 
   function getInjuryBadge(injury) {
-    if (!injury?.status) return '';
-    const st = String(injury.status).toUpperCase();
+    if (!injury) return '';
+    const normFn =
+      global.normalizeInjuryStatus ||
+      (typeof normalizeInjuryStatus === 'function' ? normalizeInjuryStatus : null);
+    const st = normFn ? normFn(injury) : null;
+    if (!st) return '';
+
     let cls = 'injury-badge-q';
-    if (st === 'OUT' || st === 'IR' || st === 'PUP') cls = 'injury-badge-out';
-    else if (st === 'DOUBTFUL') cls = 'injury-badge-d';
-    return `<span class="injury-badge ${cls}" title="${esc(injury.detail || st)}">${esc(st)}</span>`;
+    if (st === 'OUT' || st === 'IR' || st === 'PUP' || st === 'SUSPENDED') {
+      cls = 'injury-badge-out';
+    } else if (st === 'DOUBTFUL') {
+      cls = 'injury-badge-d';
+    }
+
+    let tooltip = st;
+    if (typeof injury === 'object') {
+      const parts = [];
+      const typeStr = typeof injury.type === 'string' ? injury.type.trim() : '';
+      const detailStr = typeof injury.detail === 'string' ? injury.detail.trim() : '';
+      if (typeStr && detailStr) {
+        if (typeStr.toLowerCase() === detailStr.toLowerCase()) {
+          parts.push(typeStr);
+        } else {
+          parts.push(`${typeStr} (${detailStr})`);
+        }
+      } else if (typeStr) {
+        parts.push(typeStr);
+      } else if (detailStr) {
+        parts.push(detailStr);
+      }
+
+      const retDate =
+        typeof injury.returnDate === 'string'
+          ? injury.returnDate.trim()
+          : typeof injury.return_date === 'string'
+            ? injury.return_date.trim()
+            : '';
+      if (retDate) {
+        parts.push(`Est. Return: ${retDate}`);
+      }
+
+      if (parts.length > 0) {
+        tooltip = parts.join(' - ');
+      }
+    }
+
+    return `<span class="injury-badge ${cls}" title="${esc(tooltip)}">${esc(st)}</span>`;
   }
 
   function renderSubHeader() {
@@ -312,6 +353,17 @@ if (typeof window !== 'undefined' && !window.global) {
       const injuryHtml = getInjuryBadge(p.injury);
       const score = p.score != null ? Math.round(p.score) : '—';
       const rank = p.rank != null ? `#${p.rank}` : '';
+      const adj = p.injury_adjustment;
+      let scoreTitleAttr = '';
+      if (adj && (adj.redraftPenalty > 0 || adj.dynastyPenalty > 0)) {
+        const league = (global.inSeasonState?.leagues || []).find(
+          (l) => l.id === global.inSeasonState?.activeLeagueId,
+        );
+        const isDyn = Boolean(league?.is_dynasty);
+        const penaltyPct = Math.round((isDyn ? adj.dynastyPenalty : adj.redraftPenalty) * 100);
+        const attenuation = isDyn ? ' (dynasty attenuated)' : '';
+        scoreTitleAttr = ` title="Rating discount: ${esc(adj.status)} (~${adj.estimatedWeeks}wks, -${penaltyPct}%${attenuation})"`;
+      }
 
       const finalSlot = slotName || p.slot || p.lineupSlot || pos || 'FLEX';
       const slotClass = String(finalSlot)
@@ -329,7 +381,7 @@ if (typeof window !== 'undefined' && !window.global) {
           <td class="team-col">${esc(team)}</td>
           <td class="bye-col">${esc(bye)}</td>
           <td class="rank-col num">${esc(rank)}</td>
-          <td class="score-col num"><b>${esc(score)}</b></td>
+          <td class="score-col num"${scoreTitleAttr}><b>${esc(score)}</b></td>
           <td class="action-col">
             <button type="button" class="small" onclick="global.openPlayerModal('${escJs(name)}')">📋 Dossier</button>
           </td>
@@ -378,6 +430,17 @@ if (typeof window !== 'undefined' && !window.global) {
           const score = p.score != null ? Math.round(p.score) : '—';
           const rankStr = p.rank != null ? `#${p.rank}` : '';
           const isStarter = Boolean(p.is_starter);
+          const adj = p.injury_adjustment;
+          let roomScoreTitleAttr = '';
+          if (adj && (adj.redraftPenalty > 0 || adj.dynastyPenalty > 0)) {
+            const league = (global.inSeasonState?.leagues || []).find(
+              (l) => l.id === global.inSeasonState?.activeLeagueId,
+            );
+            const isDyn = Boolean(league?.is_dynasty);
+            const penaltyPct = Math.round((isDyn ? adj.dynastyPenalty : adj.redraftPenalty) * 100);
+            const attenuation = isDyn ? ' (dynasty attenuated)' : '';
+            roomScoreTitleAttr = ` title="Rating discount: ${esc(adj.status)} (~${adj.estimatedWeeks}wks, -${penaltyPct}%${attenuation})"`;
+          }
           playersHtml += `
             <div class="room-player-item ${isStarter ? 'room-starter' : 'room-bench'}">
               <span class="depth-num">#${p.room_depth || 1}</span>
@@ -386,7 +449,7 @@ if (typeof window !== 'undefined' && !window.global) {
                   <b>${esc(p.name)}</b> ${injuryHtml}
                 </div>
                 <div class="meta" style="font-size:11px">
-                  ${esc(p.team || 'FA')} ${p.bye != null ? `· Bye ${p.bye}` : ''} ${rankStr ? `· ${rankStr}` : ''} · Score <b>${score}</b>
+                  ${esc(p.team || 'FA')} ${p.bye != null ? `· Bye ${p.bye}` : ''} ${rankStr ? `· ${rankStr}` : ''} · Score <b${roomScoreTitleAttr}>${score}</b>
                 </div>
               </div>
               <span class="room-role-badge ${isStarter ? 'role-starter' : 'role-bench'}">${isStarter ? 'STARTER' : 'BENCH'}</span>
@@ -1151,6 +1214,17 @@ if (typeof window !== 'undefined' && !window.global) {
         const pos = item.pos || p.pos || '';
         const team = item.team || p.team || '';
         const score = item.score != null ? Math.round(item.score) : '—';
+        const adj = item.injury_adjustment || p.injury_adjustment;
+        let waiverScoreTitleAttr = '';
+        if (adj && (adj.redraftPenalty > 0 || adj.dynastyPenalty > 0)) {
+          const fmtKey = String(
+            item.format_key || global.inSeasonState?.waiverFormat || '',
+          ).toLowerCase();
+          const isDyn = fmtKey.startsWith('dyn') || fmtKey === 'sf' || fmtKey === '1qb';
+          const penaltyPct = Math.round((isDyn ? adj.dynastyPenalty : adj.redraftPenalty) * 100);
+          const attenuation = isDyn ? ' (dynasty attenuated)' : '';
+          waiverScoreTitleAttr = ` title="Rating discount: ${esc(adj.status)} (~${adj.estimatedWeeks}wks, -${penaltyPct}%${attenuation})"`;
+        }
         const rank = item.rank != null ? `#${item.rank}` : '';
         const normName = global.inSeasonManager.normalizePlayerName(name);
         const isPriority = item.is_priority;
@@ -1204,7 +1278,7 @@ if (typeof window !== 'undefined' && !window.global) {
               ${item.bye != null ? `<div class="meta" style="font-size:10.5px">W${item.bye}</div>` : ''}
             </td>
             <td class="num">${esc(rank)}</td>
-            <td class="num"><b style="font-size:14px">${esc(score)}</b></td>
+            <td class="num"${waiverScoreTitleAttr}><b style="font-size:14px">${esc(score)}</b></td>
             <td class="avail-col">${availHtml || '<span class="meta">All Rostered</span>'}</td>
             <td style="text-align:right">
               <button type="button" class="small" onclick="global.openWaiverNoteModal('${escJs(name)}')">📝 Note</button>
@@ -1877,7 +1951,7 @@ if (typeof window !== 'undefined' && !window.global) {
     let listHtml = '';
     for (const pl of players) {
       const isMe = pl.rank === depth.my_rank && pl.name === d.player.name;
-      const injHtml = pl.injury ? getInjuryBadge({ status: pl.injury }) : '';
+      const injHtml = pl.injury ? getInjuryBadge(pl.injury) : '';
       listHtml += `
         <div class="depth-player-card ${isMe ? 'is-target-player' : ''}">
           <span class="depth-badge ${pl.rank === 1 ? 'rank-1' : ''}">#${pl.rank}</span>
@@ -2287,11 +2361,7 @@ if (typeof window !== 'undefined' && !window.global) {
 
     let headerInj = '';
     if (p.injury) {
-      const injText =
-        typeof p.injury === 'object' ? p.injury.status || p.injury.code : String(p.injury);
-      if (injText) {
-        headerInj = `<span class="injury-badge injury-badge-${injText.toLowerCase()}">${esc(injText)}</span>`;
-      }
+      headerInj = getInjuryBadge(p.injury);
     }
 
     const rankBadges = [];

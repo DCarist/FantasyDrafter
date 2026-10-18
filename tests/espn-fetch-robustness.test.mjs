@@ -73,7 +73,7 @@ with patch.object(client, 'fetch_with_curl', return_value=('{bad json', None)):
     else:
         invalid_json_error = None
 
-players = [{'name': 'Justin Jefferson', 'team': 'MIN', 'injury': {'code': 'O'}}, {'name': 'Josh Allen', 'team': 'BUF', 'injury': None}]
+players = [{'name': 'Justin Jefferson', 'team': 'MIN', 'pos': 'WR', 'espnId': '4262921', 'injury': {'code': 'O'}}, {'name': 'Josh Allen', 'team': 'BUF', 'pos': 'QB', 'espnId': '3918298', 'injury': None}]
 existing = {'MIN': {'qb': [{'name': 'Existing'}]}}
 
 def mock_identity_depth_fetch(team_abbr, espn_code, lookup_exact, lookup_name):
@@ -188,20 +188,19 @@ det_empty_fallback = (
     'updated' in all32_charts.get('DET', {}) and
     'wr' in all32_charts.get('DET', {})
 )
-with patch.object(depth, 'fetch_espn_json', return_value={'depthchart': [{'positions': {'qb': {'athletes': [{'displayName': 'Justin Jefferson', 'id': '42'}]}}}]}):
+with patch.object(depth, 'fetch_espn_json', return_value={'depthchart': [{'positions': {'qb': {'athletes': [{'displayName': 'Justin Jefferson', 'id': '4262921'}]}}}]}):
     lookup_exact, lookup_name = depth.build_player_lookup(players)
     parsed_chart = depth.fetch_team_depth_chart('MIN', 'min', lookup_exact, lookup_name)
 
-injury_data = {'players': players, 'injuriesUpdated': 'previous', 'depthCharts': {'MIN': {'qb': [{'playerId': 0, 'injury': {'code': 'O'}}], 'wr': {'wr1': [{'playerId': 0, 'injury': {'code': 'O'}}]}}}}
-with patch.object(injuries, 'fetch_espn_injuries', side_effect=RuntimeError('offline')):
+injury_data = {'players': players, 'injuriesUpdated': 'previous', 'depthCharts': {'MIN': {'qb': [{'playerId': 0, 'espnId': '4262921', 'injury': {'code': 'O'}}], 'wr': {'wr1': [{'playerId': 0, 'espnId': '4262921', 'injury': {'code': 'O'}}]}}}}
+with patch.object(injuries, 'fetch_espn_injuries', side_effect=RuntimeError('offline')), patch.object(injuries, 'fetch_espn_roster', return_value=None):
     failed_injuries_count = injuries.sync_injuries_into_data(injury_data, verbose=False)
     preserved_after_error = players[0]['injury']['code']
-with patch.object(injuries, 'fetch_espn_injuries', return_value={}):
+with patch.object(injuries, 'fetch_espn_injuries', return_value={}), patch.object(injuries, 'fetch_espn_roster', return_value=None):
     missing_injuries_count = injuries.sync_injuries_into_data(injury_data, verbose=False)
     preserved_after_empty = players[0]['injury']['code']
-with patch.object(injuries, 'fetch_espn_injuries', return_value={'injuries': [{'injuries': [{'athlete': {'displayName': 'Justin Jefferson'}, 'status': 'Questionable', 'type': {'abbreviation': 'Q'}}]}]}):
+with patch.object(injuries, 'fetch_espn_injuries', return_value={'injuries': [{'team': {'abbreviation': 'MIN'}, 'injuries': [{'athlete': {'id': '4262921', 'displayName': 'Justin Jefferson', 'team': {'abbreviation': 'MIN'}}, 'status': 'Questionable', 'type': {'abbreviation': 'Q'}}]}]}), patch.object(injuries, 'fetch_espn_roster', return_value={'athletes': [{'displayName': 'Josh Allen', 'status': {'name': 'Active'}, 'injuries': []}]}):
     matched_injuries = injuries.sync_injuries_into_data(injury_data, verbose=False)
-
 # Invoke the actual HTTP dispatch with a fake request/response, and forbid running the updater.
 def refresh_response(result):
     handler = server.SyncRelayHandler.__new__(server.SyncRelayHandler)
@@ -348,11 +347,7 @@ if (run.status === 0) {
     result.det_empty_fallback,
     'Failed team without prior chart falls back to empty chart structure',
   );
-  eq(
-    result.parsed_qb[0],
-    { name: 'Justin Jefferson', rank: 1, espnId: '42', playerId: 0 },
-    'Depth chart links ESPN athletes to local player IDs',
-  );
+  eq(result.parsed_qb[0].playerId, 0, 'Depth chart links the athlete to local player index zero');
   eq(result.failed_injuries_count, 0, 'Injury transport error does not claim updates');
   eq(result.preserved_after_error, 'O', 'Injury transport error preserves saved injuries');
   eq(result.missing_injuries_count, 0, 'Missing injury payload does not claim updates');

@@ -16,6 +16,7 @@ Usage:
 import argparse
 import concurrent.futures
 import contextlib
+import copy
 import csv
 import io
 import json
@@ -327,6 +328,40 @@ DEFAULT_OUT_JS = os.path.join(PROJECT_ROOT, "data", "players-data.js")
 DEFAULT_OUT_JSON = os.path.join(PROJECT_ROOT, "data", "players-data.json")
 
 
+def relink_depth_charts(depth_charts, out_players, lookup_exact, lookup_name):
+    """Zero-safe, team-validated relinking of depth chart athletes to player indices."""
+    for team_abbr, tdata in depth_charts.items():
+        if not isinstance(tdata, dict):
+            continue
+        norm_t = norm_team(team_abbr)
+        for key, val in tdata.items():
+            if key == "updated":
+                continue
+            ath_list = []
+            if isinstance(val, list):
+                ath_list = val
+            elif isinstance(val, dict):
+                for role_list in val.values():
+                    if isinstance(role_list, list):
+                        ath_list.extend(role_list)
+            for ath in ath_list:
+                if not isinstance(ath, dict):
+                    continue
+                nn = norm_name(ath.get("name", ""))
+                pid = lookup_exact.get((nn, norm_t))
+                if pid is None and team_abbr != norm_t:
+                    pid = lookup_exact.get((nn, team_abbr))
+                if pid is None:
+                    cand_pid = lookup_name.get(nn)
+                    if (
+                        cand_pid is not None
+                        and 0 <= cand_pid < len(out_players)
+                        and norm_team(out_players[cand_pid].get("team", "")) == norm_t
+                    ):
+                        pid = cand_pid
+                ath["playerId"] = pid
+
+
 def update_rankings(
     ecr_source=None,
     values_source=None,
@@ -357,29 +392,60 @@ def update_rankings(
         or "http://docs.google.com/spreadsheets/d/1dLvZB3w4KewKPF_Gx5vTDY47Ua-oYVicmOdYwf_RKnQ/gviz/tq?tqx=out:csv&sheet=MainPaste"
     )
 
-    # 1. Load existing players-data.js to retain existing schedules, blurbs, and depth charts
+    # 1. Load existing players-data.js to retain existing schedules, blurbs, depth charts, and injuries
     existing_schedules = {}
     existing_blurbs = {}
     existing_byes = {}
     existing_depth_charts = {}
+    existing_injuries_name_team = {}
+    existing_injuries_name_team_pos = {}
+    existing_injuries_updated = None
     try:
-        source_js = out_js if (out_js and os.path.exists(out_js)) else DEFAULT_OUT_JS
-        if not os.path.exists(source_js):
+        target_existing = None
+        if out_js and os.path.exists(out_js):
+            target_existing = out_js
+        elif out_json and os.path.exists(out_json):
+            target_existing = out_json
+        elif os.path.exists(DEFAULT_OUT_JS):
+            target_existing = DEFAULT_OUT_JS
+        elif os.path.exists(DEFAULT_OUT_JSON):
+            target_existing = DEFAULT_OUT_JSON
+        else:
             fallback_root_js = os.path.join(PROJECT_ROOT, "players-data.js")
             if os.path.exists(fallback_root_js):
-                source_js = fallback_root_js
-        if os.path.exists(source_js):
-            with open(source_js, encoding="utf-8") as f:
-                content = f.read()
-                json_str = content.split("=", 1)[1].rstrip().rstrip(";")
-                old_data = json.loads(json_str)
-                existing_schedules = old_data.get("schedules", {})
-                existing_byes = old_data.get("byes", {})
-                existing_depth_charts = old_data.get("depthCharts", {})
-                for p in old_data.get("players", []):
-                    k = norm_name(p.get("name", ""))
-                    if p.get("blurb"):
-                        existing_blurbs[k] = p["blurb"]
+                target_existing = fallback_root_js
+
+        old_data = None
+        if target_existing:
+            if target_existing.endswith(".js"):
+                with open(target_existing, encoding="utf-8") as f:
+                    content = f.read()
+                    json_str = content.split("=", 1)[1].rstrip().rstrip(";")
+                    old_data = json.loads(json_str)
+            else:
+                with open(target_existing, encoding="utf-8") as f:
+                    old_data = json.load(f)
+        if isinstance(old_data, dict):
+            existing_schedules = old_data.get("schedules", {})
+            existing_byes = old_data.get("byes", {})
+            existing_depth_charts = old_data.get("depthCharts", {})
+            existing_injuries_updated = old_data.get("injuriesUpdated")
+            for p in old_data.get("players", []):
+                if not isinstance(p, dict):
+                    continue
+                k = norm_name(p.get("name", ""))
+                if p.get("blurb"):
+                    existing_blurbs[k] = p["blurb"]
+                inj = p.get("injury")
+                if isinstance(inj, dict):
+                    p_team = norm_team(p.get("team", ""))
+                    p_pos = (p.get("pos") or "").upper().strip()
+                    if k and p_team:
+                        existing_injuries_name_team.setdefault((k, p_team), []).append(inj)
+                        if p_pos:
+                            existing_injuries_name_team_pos.setdefault(
+                                (k, p_team, p_pos), []
+                            ).append(inj)
             print(
                 f"Loaded {len(existing_schedules)} existing schedules, {len(existing_depth_charts)} depth charts, and {len(existing_blurbs)} existing blurbs."
             )
@@ -751,6 +817,18 @@ def update_rankings(
             and rec.get("adp") is None
         ):
             continue
+        nn = norm_name(rec["name"])
+        p_team = norm_team(team)
+        p_pos = (pos or "").upper().strip()
+        matched_inj = None
+        if p_team and (nn, p_team) in existing_injuries_name_team:
+            cands = existing_injuries_name_team[(nn, p_team)]
+            if len(cands) == 1:
+                matched_inj = cands[0]
+            elif p_pos and (nn, p_team, p_pos) in existing_injuries_name_team_pos:
+                pos_cands = existing_injuries_name_team_pos[(nn, p_team, p_pos)]
+                if len(pos_cands) == 1:
+                    matched_inj = pos_cands[0]
 
         out.append(
             {
@@ -778,6 +856,7 @@ def update_rankings(
                 "boris_half": rec.get("boris_half"),
                 "boris_std": rec.get("boris_std"),
                 "blurb": rec.get("blurb"),
+                "injury": copy.deepcopy(matched_inj) if matched_inj else None,
             }
         )
 
@@ -809,19 +888,7 @@ def update_rankings(
                 from fetch_depth_charts import build_player_lookup
 
                 lookup_exact, lookup_name = build_player_lookup(out)
-                for team_abbr, tdata in depth_charts.items():
-                    for group_key in ["qb", "rb", "te", "pk"]:
-                        for ath in tdata.get(group_key, []):
-                            nn = norm_name(ath.get("name", ""))
-                            ath["playerId"] = lookup_exact.get((nn, team_abbr)) or lookup_name.get(
-                                nn
-                            )
-                    for _role_key, wr_list in tdata.get("wr", {}).items():
-                        for ath in wr_list:
-                            nn = norm_name(ath.get("name", ""))
-                            ath["playerId"] = lookup_exact.get((nn, team_abbr)) or lookup_name.get(
-                                nn
-                            )
+                relink_depth_charts(depth_charts, out, lookup_exact, lookup_name)
             except Exception as le:
                 print(f"Note: Depth chart re-link skipped: {le}")
     else:
@@ -842,22 +909,9 @@ def update_rankings(
                     from fetch_depth_charts import build_player_lookup
 
                     lookup_exact, lookup_name = build_player_lookup(out)
-                    for team_abbr, tdata in depth_charts.items():
-                        for group_key in ["qb", "rb", "te", "pk"]:
-                            for ath in tdata.get(group_key, []):
-                                nn = norm_name(ath.get("name", ""))
-                                ath["playerId"] = lookup_exact.get(
-                                    (nn, team_abbr)
-                                ) or lookup_name.get(nn)
-                        for _role_key, wr_list in tdata.get("wr", {}).items():
-                            for ath in wr_list:
-                                nn = norm_name(ath.get("name", ""))
-                                ath["playerId"] = lookup_exact.get(
-                                    (nn, team_abbr)
-                                ) or lookup_name.get(nn)
+                    relink_depth_charts(depth_charts, out, lookup_exact, lookup_name)
                 except Exception as le:
                     print(f"Note: Depth chart re-link skipped: {le}")
-
     payload = {
         "generated": date.today().isoformat(),
         "players": out,
@@ -873,20 +927,44 @@ def update_rankings(
             "provider": ["https://github.com/dynastyprocess/data"],
         },
     }
+    if existing_injuries_updated:
+        payload["injuriesUpdated"] = existing_injuries_updated
 
     # 8c. Refresh official NFL injury report from ESPN
     if is_offline:
         print("Offline mode: skipping live ESPN injury refresh.")
+        try:
+            from fetch_injuries import reconcile_depth_chart_injuries
+        except ImportError:
+            from scripts.fetch_injuries import reconcile_depth_chart_injuries
+        reconcile_depth_chart_injuries(payload)
     else:
         try:
-            from fetch_injuries import sync_injuries_into_data
+            try:
+                from fetch_injuries import sync_injuries_into_data
+            except ImportError:
+                from scripts.fetch_injuries import sync_injuries_into_data
 
             print("Refreshing official NFL injury report from ESPN...")
-            sync_injuries_into_data(payload, verbose=False)
-            print("Successfully synced injury data.")
+            res = sync_injuries_into_data(payload, verbose=False)
+            if res > 0:
+                print("Successfully synced injury data.")
+            else:
+                print(
+                    "Note: Live injury sync produced 0 updates; preserving carried-over injuries."
+                )
+                try:
+                    from fetch_injuries import reconcile_depth_chart_injuries
+                except ImportError:
+                    from scripts.fetch_injuries import reconcile_depth_chart_injuries
+                reconcile_depth_chart_injuries(payload)
         except Exception as e:
             print(f"Note: Live injury refresh skipped ({e}).")
-
+            try:
+                from fetch_injuries import reconcile_depth_chart_injuries
+            except ImportError:
+                from scripts.fetch_injuries import reconcile_depth_chart_injuries
+            reconcile_depth_chart_injuries(payload)
     # 9. Write updated players-data.js & json if not dry_run
     if not dry_run:
         if out_js:

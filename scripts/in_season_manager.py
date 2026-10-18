@@ -28,6 +28,24 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any
 
+try:
+    from scripts.injury_util import (
+        STATUS_CODE_MAP,
+        UNAVAILABLE_STATUSES,
+        injury_adjustment,
+        is_healthy_status,
+        is_unavailable_status,
+        normalize_injury_status,
+    )
+except ImportError:
+    from injury_util import (
+        STATUS_CODE_MAP,
+        UNAVAILABLE_STATUSES,
+        injury_adjustment,
+        is_healthy_status,
+        is_unavailable_status,
+        normalize_injury_status,
+    )
 logger = logging.getLogger("in_season_manager")
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -504,6 +522,110 @@ def get_player_by_name(name: str) -> dict[str, Any] | None:
     if not mapping:
         return None
     return mapping.get(normalize_name(name))
+
+
+SOURCE_RANK_COLUMNS: frozenset[str] = frozenset(
+    {
+        "dynSF",
+        "dyn1QB",
+        "dyn_sf",
+        "dyn_1qb",
+        "redraft",
+        "red_sf_ppr",
+        "red_sf_half",
+        "red_sf_std",
+        "red_1qb_ppr",
+        "red_1qb_half",
+        "red_1qb_std",
+        "espn_ppr",
+        "espn_std",
+        "boris_ppr",
+        "boris_half",
+        "boris_std",
+        "adp",
+    }
+)
+
+
+def merge_roster_and_master_player(
+    roster_player: Any,
+    master_player: dict[str, Any] | None = None,
+    as_of: datetime.date | None = None,
+) -> dict[str, Any]:
+    """Consistently merges roster and master player information.
+
+    Precedence rules:
+    - Master source rank metric columns take precedence over stale roster ranks.
+    - Preserves master position/team/metadata when input is a string or sparse name.
+    - Fresh same-day master (with recognized injury or healthy) is authoritative.
+    - Explicit recognized roster status (including healthy) supersedes stale master.
+    - Preserves explicit healthy intent so downstream resolver does not resurrect stale master injuries.
+    - Incidental null roster injury never erases known master injury.
+    - Fallback to available master when roster injury is unknown or absent.
+    """
+    if isinstance(roster_player, dict):
+        p_name = roster_player.get("name", "")
+        r_dict = dict(roster_player)
+    else:
+        p_name = str(roster_player or "")
+        r_dict = {"name": p_name}
+
+    base = (
+        master_player
+        if master_player is not None
+        else (get_player_by_name(p_name) if p_name else None)
+    )
+
+    if base:
+        merged = dict(base)
+        for k, v in r_dict.items():
+            if k == "injury":
+                continue
+            if k in SOURCE_RANK_COLUMNS and k in base and base[k] is not None:
+                continue
+            if v is not None and v != "":
+                merged[k] = v
+    else:
+        merged = dict(r_dict)
+        if not merged.get("pos"):
+            merged["pos"] = "FLEX"
+        if not merged.get("team"):
+            merged["team"] = "FA"
+
+    r_inj = r_dict.get("injury")
+    m_inj = base.get("injury") if base else None
+
+    as_of_date = as_of or datetime.datetime.now(datetime.timezone.utc).date()
+    today_str = as_of_date.strftime("%Y-%m-%d")
+
+    # Only recognized injury or explicitly healthy counts as authoritative fresh master
+    has_fresh_master = False
+    if m_inj is not None:
+        has_recognized = is_healthy_status(m_inj) or (normalize_injury_status(m_inj) is not None)
+        if has_recognized:
+            if isinstance(m_inj, dict) and "asOf" in m_inj:
+                has_fresh_master = str(m_inj["asOf"]).startswith(today_str)
+            else:
+                ds = get_dataset_snapshot()
+                has_fresh_master = bool(
+                    ds.injuries_updated and str(ds.injuries_updated).startswith(today_str)
+                )
+
+    if has_fresh_master:
+        merged["injury"] = dict(m_inj) if isinstance(m_inj, dict) else m_inj
+    else:
+        if r_inj is not None:
+            if is_healthy_status(r_inj):
+                # Preserve recognized healthy record/string so downstream resolver does not resurrect stale master
+                merged["injury"] = dict(r_inj) if isinstance(r_inj, dict) else r_inj
+            elif normalize_injury_status(r_inj) is not None:
+                merged["injury"] = dict(r_inj) if isinstance(r_inj, dict) else r_inj
+            else:
+                merged["injury"] = dict(m_inj) if isinstance(m_inj, dict) else m_inj
+        else:
+            merged["injury"] = dict(m_inj) if isinstance(m_inj, dict) else m_inj
+
+    return merged
 
 
 def clear_projection_cache() -> None:
@@ -1407,7 +1529,7 @@ def resolve_player_injury_status(
     """Resolves injury status and source confidence ('feed', 'dated', 'roster_unconfirmed').
 
     Returns (normalized_status, confidence).
-    Normalized status is in ('OUT', 'IR', 'QUESTIONABLE', 'DOUBTFUL', None).
+    Normalized status is canonical ('OUT', 'IR', 'QUESTIONABLE', 'DOUBTFUL', 'PUP', 'SUSPENDED', 'PROBABLE', None).
     """
     # 1. Prefer current feed injury status
     if proj_row and isinstance(proj_row, dict):
@@ -1415,38 +1537,59 @@ def resolve_player_injury_status(
         feed_status = (
             p_info.get("injury_status") if isinstance(p_info, dict) else proj_row.get("status")
         )
-        if feed_status and isinstance(feed_status, str):
-            clean = feed_status.strip().upper()
-            if clean in ("OUT", "IR", "QUESTIONABLE", "DOUBTFUL"):
-                return (clean, "feed")
-            elif clean in ("ACTIVE", "HEALTHY", "CLEAR"):
+        if feed_status is None and isinstance(p_info, dict):
+            feed_status = p_info.get("injury")
+        if feed_status is None:
+            feed_status = proj_row.get("injury")
+
+        if feed_status is not None:
+            if is_healthy_status(feed_status):
                 return (None, "feed")
+            norm_feed = normalize_injury_status(feed_status)
+            if norm_feed:
+                return (norm_feed, "feed")
 
     # 2. Dated players-data.json if current-day
     ds = get_dataset_snapshot()
     today_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    if ds.injuries_updated and str(ds.injuries_updated).startswith(today_str) and ds.player_by_name:
-        norm = normalize_name(player.get("name", ""))
-        p_master = ds.player_by_name.get(norm)
-        if p_master and isinstance(p_master.get("injury"), dict):
-            m_status = p_master["injury"].get("status")
-            if m_status and isinstance(m_status, str):
-                clean = m_status.strip().upper()
-                if clean in ("OUT", "IR", "QUESTIONABLE", "DOUBTFUL"):
-                    return (clean, "dated")
-                elif clean in ("ACTIVE", "HEALTHY", "CLEAR"):
-                    return (None, "dated")
+    norm = normalize_name(player.get("name", ""))
+    p_master = ds.player_by_name.get(norm) if (ds.player_by_name and norm) else None
+
+    stale_master_status = None
+    if p_master and p_master.get("injury") is not None:
+        m_inj = p_master["injury"]
+        is_m_healthy = is_healthy_status(m_inj)
+        norm_m = normalize_injury_status(m_inj)
+
+        has_as_of = isinstance(m_inj, dict) and "asOf" in m_inj
+        if has_as_of:
+            is_same_day = str(m_inj["asOf"]).startswith(today_str)
+        else:
+            is_same_day = bool(
+                ds.injuries_updated and str(ds.injuries_updated).startswith(today_str)
+            )
+
+        if is_same_day:
+            if is_m_healthy:
+                return (None, "dated")
+            if norm_m:
+                return (norm_m, "dated")
+        else:
+            if norm_m:
+                stale_master_status = norm_m
 
     # 3. Roster injury as an unconfirmed warning
     inj = player.get("injury")
-    if isinstance(inj, dict):
-        r_status = inj.get("status")
-        if r_status and isinstance(r_status, str):
-            clean = r_status.strip().upper()
-            if clean in ("OUT", "IR", "QUESTIONABLE", "DOUBTFUL"):
-                return (clean, "roster_unconfirmed")
-            elif clean in ("ACTIVE", "HEALTHY", "CLEAR"):
-                return (None, "roster_unconfirmed")
+    if inj is not None:
+        if is_healthy_status(inj):
+            return (None, "roster_unconfirmed")
+        norm_r = normalize_injury_status(inj)
+        if norm_r:
+            return (norm_r, "roster_unconfirmed")
+
+    # Stale injury warnings remain warnings, never become automatically healed
+    if stale_master_status:
+        return (stale_master_status, "roster_unconfirmed")
 
     return (None, "none")
 
@@ -3764,9 +3907,10 @@ def save_watchlist_note(player_name: str, note: str, db_path: str = DB_PATH) -> 
 def calculate_player_rank_and_score(
     player: dict[str, Any],
     format_key: str = "dyn_sf",
+    *,
+    as_of: datetime.date | None = None,
 ) -> tuple[float, float]:
     """Resolves format-aware rank and normalized 0-100 score for a player.
-
     Supported formats:
     - 'dyn_sf': Dynasty Superflex
     - 'dyn_1qb': Dynasty 1QB
@@ -3852,7 +3996,13 @@ def calculate_player_rank_and_score(
     if rank_cand is not None:
         try:
             r = float(rank_cand)
-            score = max(0.0, min(100.0, round(100.0 - (r - 1.0) * (100.0 / 300.0), 1)))
+            base_score = max(0.0, min(100.0, 100.0 - (r - 1.0) * (100.0 / 300.0)))
+            is_dynasty = fmt.startswith("dyn") or fmt in ("sf", "1qb")
+            inj = player.get("injury")
+            adj = injury_adjustment(inj, as_of=as_of)
+            penalty = adj["dynastyPenalty"] if is_dynasty else adj["redraftPenalty"]
+            adjusted_score = base_score * (1.0 - penalty)
+            score = max(0.0, min(100.0, round(adjusted_score, 1)))
             return (round(r, 1), score)
         except (ValueError, TypeError):
             pass
@@ -3877,6 +4027,7 @@ def get_waiver_matrix(
     and attaches deep-links for Sleeper and ESPN.
     """
     init_db(db_path)
+    as_of_val = datetime.datetime.now(datetime.timezone.utc).date()
     all_leagues = get_leagues(db_path)
     if not all_leagues:
         return []
@@ -3973,16 +4124,11 @@ def get_waiver_matrix(
             # A. Injured starters by position
             injured_starters_by_pos: dict[str, list[dict[str, Any]]] = {}
             for s in my_starters:
-                if isinstance(s, dict):
-                    spos = str(s.get("pos", "")).upper()
-                    inj = s.get("injury")
-                    if isinstance(inj, dict) and inj.get("status") in (
-                        "OUT",
-                        "IR",
-                        "DOUBTFUL",
-                    ):
-                        injured_starters_by_pos.setdefault(spos, []).append(s)
-
+                s_merged = merge_roster_and_master_player(s, as_of=as_of_val)
+                spos = str(s_merged.get("pos", "")).upper()
+                st_norm = normalize_injury_status(s_merged.get("injury"))
+                if st_norm in UNAVAILABLE_STATUSES or st_norm == "DOUBTFUL":
+                    injured_starters_by_pos.setdefault(spos, []).append(s_merged)
             # B. Owned RBs by NFL team (for direct handcuff matching)
             raw_rbs_by_team: dict[str, list[tuple[str, str]]] = {}
             for p in my_starters + my_bench:
@@ -4031,34 +4177,36 @@ def get_waiver_matrix(
                         except (ValueError, TypeError):
                             pass
 
-            # D. Lowest rank bench player by position (for upgrade matching)
+            # D. Lowest adjusted score bench player by position (for upgrade matching)
             bench_lowest_by_pos: dict[str, dict[str, Any]] = {}
             for b in my_bench:
-                if isinstance(b, dict):
-                    bpos = str(b.get("pos", "")).upper()
-                    bname = b.get("name", "")
-                    b_matched = get_player_by_name(bname) or b
-                    brank, bscore = calculate_player_rank_and_score(
-                        b_matched, format_key=format_key
-                    )
-                    b_enriched = dict(b)
-                    b_enriched["rank"] = brank
-                    b_enriched["score"] = bscore
-                    if brank < 600 and (
-                        bpos not in bench_lowest_by_pos
-                        or brank > float(bench_lowest_by_pos[bpos].get("rank") or 0.0)
-                    ):
-                        bench_lowest_by_pos[bpos] = b_enriched
-
+                b_merged = merge_roster_and_master_player(b, as_of=as_of_val)
+                bpos = str(b_merged.get("pos", "")).upper()
+                brank, bscore = calculate_player_rank_and_score(
+                    b_merged, format_key=format_key, as_of=as_of_val
+                )
+                b_merged["rank"] = brank
+                b_merged["score"] = bscore
+                if brank < 600:
+                    if bpos not in bench_lowest_by_pos:
+                        bench_lowest_by_pos[bpos] = b_merged
+                    else:
+                        curr_b = bench_lowest_by_pos[bpos]
+                        curr_score = float(
+                            curr_b["score"] if curr_b.get("score") is not None else 0.0
+                        )
+                        curr_rank = float(
+                            curr_b["rank"] if curr_b.get("rank") is not None else 999.0
+                        )
+                        if bscore < curr_score or (bscore == curr_score and brank > curr_rank):
+                            bench_lowest_by_pos[bpos] = b_merged
             # E. Starter bye needs and bench coverage precomputation
             bench_byes_by_pos: dict[str, list[Any]] = {}
             for b in my_bench:
-                if isinstance(b, dict):
-                    bpos = str(b.get("pos", "")).upper()
-                    binj = b.get("injury")
-                    if not (isinstance(binj, dict) and binj.get("status") in ("OUT", "IR")):
-                        bench_byes_by_pos.setdefault(bpos, []).append(b.get("bye"))
-
+                b_merged = merge_roster_and_master_player(b, as_of=as_of_val)
+                bpos = str(b_merged.get("pos", "")).upper()
+                if not is_unavailable_status(b_merged.get("injury")):
+                    bench_byes_by_pos.setdefault(bpos, []).append(b_merged.get("bye"))
             uncovered_starters_by_pos: dict[str, list[dict[str, Any]]] = {}
             for s in my_starters:
                 if isinstance(s, dict):
@@ -4102,13 +4250,13 @@ def get_waiver_matrix(
 
     def _waiver_sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
         avail = int(item.get("available_count", 0))
-        score_val = float(item.get("score") or 0.0)
-        rank_val = float(item.get("rank") or 999.0)
+        score_val = float(item["score"] if item.get("score") is not None else 0.0)
+        rank_val = float(item["rank"] if item.get("rank") is not None else 999.0)
         matches = item.get("need_matches") or []
         has_needs = len(matches) > 0
         if needs_only:
-            return (has_needs, -rank_val, score_val, avail)
-        return (-rank_val, score_val, has_needs, avail)
+            return (has_needs, score_val, -rank_val, avail)
+        return (score_val, -rank_val, has_needs, avail)
 
     for ord_idx, p in enumerate(pool):
         p_name = p.get("name", "")
@@ -4133,8 +4281,9 @@ def get_waiver_matrix(
             continue
 
         # Compute format-aware rank and score
-        rank, score = calculate_player_rank_and_score(p, format_key=format_key)
-
+        rank, score = calculate_player_rank_and_score(p, format_key=format_key, as_of=as_of_val)
+        cand_adj = injury_adjustment(p.get("injury"), as_of=as_of_val)
+        is_cand_unavailable = is_unavailable_status(p.get("injury"))
         available_in: list[dict[str, Any]] = []
         need_matches: list[dict[str, Any]] = []
 
@@ -4156,13 +4305,16 @@ def get_waiver_matrix(
                     "claim_url": ctx["claim_url"],
                 }
             )
+            # Unavailable candidates cannot be immediate solutions or handcuffs
+            if is_cand_unavailable:
+                continue
 
             # Need Matching Engine
-            # Tier A: Injury Replacement (status OUT, IR, DOUBTFUL)
+            # Tier A: Injury Replacement (status OUT, IR, PUP, SUSPENDED, DOUBTFUL)
             if p_pos in ctx["injured_starters_by_pos"]:
                 for inj_s in ctx["injured_starters_by_pos"][p_pos]:
                     st_name = inj_s.get("name", "Starter")
-                    status_tag = inj_s.get("injury", {}).get("status", "OUT")
+                    status_tag = normalize_injury_status(inj_s.get("injury")) or "OUT"
                     need_matches.append(
                         {
                             "league_id": ctx["id"],
@@ -4171,9 +4323,10 @@ def get_waiver_matrix(
                             "icon": "🚨",
                             "tag": f"Fills {st_name} ({status_tag}) starter hole",
                             "severity": "high",
+                            "target_player": st_name,
+                            "status": status_tag,
                         }
                     )
-
             # Tier D: Direct Handcuff (RB on same NFL team as owned RB)
             if p_pos == "RB" and p_team in ctx["owned_rbs_by_team"]:
                 first_rb, second_rb = ctx["owned_rbs_by_team"][p_team]
@@ -4187,33 +4340,34 @@ def get_waiver_matrix(
                             "icon": "🛡️",
                             "tag": f"Direct handcuff for {target_rb[0]} ({p_team})",
                             "severity": "medium",
+                            "target_player": target_rb[0],
                         }
                     )
 
             # Tier C: Upgrade Opportunity
             if p_pos in ctx["bench_lowest_by_pos"] and rank < 300:
                 bench_target = ctx["bench_lowest_by_pos"][p_pos]
-                bench_rank = float(bench_target.get("rank") or 999.0)
-                p_inj_status = (
-                    p.get("injury", {}).get("status") if isinstance(p.get("injury"), dict) else None
+                bench_score = float(
+                    bench_target.get("score") if bench_target.get("score") is not None else 0.0
                 )
-                if (
-                    p_inj_status not in ("OUT", "IR")
-                    and bench_rank < 600
-                    and (bench_rank - rank) >= 15
-                ):
-                    diff = round(bench_rank - rank)
-                    need_matches.append(
-                        {
-                            "league_id": ctx["id"],
-                            "league_name": ctx["name"],
-                            "type": "UPGRADE",
-                            "icon": "📈",
-                            "tag": f"+{diff} rank upgrade over {bench_target.get('name')}",
-                            "severity": "medium",
-                        }
-                    )
-
+                bench_rank = float(
+                    bench_target.get("rank") if bench_target.get("rank") is not None else 999.0
+                )
+                if bench_rank < 600:
+                    diff = round(score - bench_score, 1)
+                    if diff >= 5.0:
+                        need_matches.append(
+                            {
+                                "league_id": ctx["id"],
+                                "league_name": ctx["name"],
+                                "type": "UPGRADE",
+                                "icon": "📈",
+                                "tag": f"+{diff} score upgrade over {bench_target.get('name')}",
+                                "severity": "medium",
+                                "score_gain": diff,
+                                "target_player": bench_target.get("name"),
+                            }
+                        )
             # Tier B: Upcoming Bye Week Filler
             p_bye = p.get("bye")
             if p_bye is not None and p_pos in ctx["uncovered_starters_by_pos"]:
@@ -4228,6 +4382,8 @@ def get_waiver_matrix(
                                 "icon": "⏰",
                                 "tag": f"Bye cover for {s.get('name')} (Week {s_bye})",
                                 "severity": "info",
+                                "target_player": s.get("name"),
+                                "bye_week": s_bye,
                             }
                         )
                         break
@@ -4248,6 +4404,7 @@ def get_waiver_matrix(
                         "icon": "⚠️",
                         "tag": f"Fills empty {p_pos} starting slot",
                         "severity": "high",
+                        "slot": p_pos,
                     }
                 )
 
@@ -4267,6 +4424,7 @@ def get_waiver_matrix(
             "rank": rank,
             "format_key": format_key,
             "injury": p.get("injury"),
+            "injury_adjustment": cand_adj,
             "available_in": available_in,
             "available_count": len(available_in),
             "need_matches": need_matches,
@@ -4320,23 +4478,18 @@ def get_team_view_data(
         my_roster = rosters[0]
 
     cur_settings = cur_league.get("settings", {}) if cur_league else {}
+    as_of_val = datetime.datetime.now(datetime.timezone.utc).date()
     team_format_key = get_league_format_key(cur_league)
 
     # Enrich players with master ranking, depth chart, injury, and schedule data
     def enrich_player(p_raw: Any) -> dict[str, Any]:
-        if isinstance(p_raw, dict):
-            name = p_raw.get("name", "")
-            base = get_player_by_name(name) or {}
-            merged = dict(base)
-            merged.update(p_raw)
-        else:
-            name = str(p_raw)
-            base = get_player_by_name(name) or {"name": name, "pos": "FLEX", "team": "FA"}
-            merged = dict(base)
-
-        prank, pscore = calculate_player_rank_and_score(merged, format_key=team_format_key)
+        merged = merge_roster_and_master_player(p_raw, as_of=as_of_val)
+        prank, pscore = calculate_player_rank_and_score(
+            merged, format_key=team_format_key, as_of=as_of_val
+        )
         merged["rank"] = prank
         merged["score"] = pscore
+        merged["injury_adjustment"] = injury_adjustment(merged.get("injury"), as_of=as_of_val)
         return merged
 
     starters = [enrich_player(p) for p in my_roster.get("starters", [])]
@@ -4418,11 +4571,11 @@ def get_team_view_data(
         s_inj = s_ctx["injury_status"]
         s_bye = s_ctx["is_bye"]
 
-        is_hazard = s_bye or (s_inj in ("OUT", "IR"))
+        is_hazard = s_bye or is_unavailable_status(s_inj)
         if not is_hazard:
             continue
 
-        hazard_reason = "BYE" if s_bye else (s_inj or "OUT")
+        hazard_reason = "BYE" if s_bye else (normalize_injury_status(s_inj) or "OUT")
         card_type = "BYE_SUB" if s_bye else "INJURY_SUB"
 
         s_bounds = s_ctx["bounds"]
@@ -4437,7 +4590,7 @@ def get_team_view_data(
                 continue
             if b_ctx["is_bye"] or b_ctx["is_locked"]:
                 continue
-            if b_ctx["injury_status"] in ("OUT", "IR"):
+            if is_unavailable_status(b_ctx["injury_status"]):
                 continue
             b_team = str(b.get("team") or "").upper()
             if b_team in ("", "FA", "NONE"):
@@ -4504,7 +4657,7 @@ def get_team_view_data(
             s_inj = s_ctx["injury_status"]
             s_bye = s_ctx["is_bye"]
 
-            if s_bye or (s_inj in ("OUT", "IR")):
+            if s_bye or is_unavailable_status(s_inj):
                 continue
             if s_ctx["is_locked"]:
                 continue
@@ -4522,7 +4675,7 @@ def get_team_view_data(
                     continue
                 if b_ctx["is_bye"] or b_ctx["is_locked"]:
                     continue
-                if b_ctx["injury_status"] in ("OUT", "IR"):
+                if is_unavailable_status(b_ctx["injury_status"]):
                     continue
                 b_team = str(b.get("team") or "").upper()
                 if b_team in ("", "FA", "NONE"):
@@ -4664,9 +4817,9 @@ def get_team_view_data(
         p_list.sort(
             key=lambda item: (
                 0 if item.get("is_starter") else 1,
-                -float(item.get("score") or 0.0),
-                float(item.get("rank") or 999.0),
-            )
+                -float(item["score"] if item.get("score") is not None else 0.0),
+                float(item["rank"] if item.get("rank") is not None else 999.0),
+            ),
         )
         for depth_idx, item in enumerate(p_list):
             item["room_depth"] = depth_idx + 1
@@ -4726,7 +4879,21 @@ def get_league_power_rankings(
         "TE": [],
     }
 
+    as_of_val = datetime.datetime.now(datetime.timezone.utc).date()
     team_format_key = get_league_format_key(cur_league)
+
+    def _eval_power_player(p: Any) -> tuple[float, str]:
+        player_data = merge_roster_and_master_player(p, as_of=as_of_val)
+        r_rank, sc = calculate_player_rank_and_score(
+            player_data, format_key=team_format_key, as_of=as_of_val
+        )
+        if r_rank == 999.0:
+            explicit_score = player_data.get("score")
+            if explicit_score is not None:
+                with contextlib.suppress(ValueError, TypeError):
+                    sc = float(explicit_score)
+        pos = str(player_data.get("pos") or "").upper()
+        return (sc, pos)
 
     for r in rosters:
         starters = r.get("starters", [])
@@ -4738,29 +4905,18 @@ def get_league_power_rankings(
         bench_scores = []
 
         for p in starters:
-            name = p.get("name") if isinstance(p, dict) else str(p)
-            info = get_player_by_name(name) or {}
-            _, sc = calculate_player_rank_and_score(info, format_key=team_format_key)
-            if sc <= 0.0:
-                sc = float(info.get("score") or (1000 - int(info.get("rank", 999))))
-            pos = str(info.get("pos") or (p.get("pos") if isinstance(p, dict) else "")).upper()
+            sc, pos = _eval_power_player(p)
             starter_scores.append(sc)
             if pos in pos_totals:
                 pos_totals[pos] += sc
                 pos_counts[pos] += 1
 
         for p in bench:
-            name = p.get("name") if isinstance(p, dict) else str(p)
-            info = get_player_by_name(name) or {}
-            _, sc = calculate_player_rank_and_score(info, format_key=team_format_key)
-            if sc <= 0.0:
-                sc = float(info.get("score") or (1000 - int(info.get("rank", 999))))
-            pos = str(info.get("pos") or (p.get("pos") if isinstance(p, dict) else "")).upper()
+            sc, pos = _eval_power_player(p)
             bench_scores.append(sc)
             if pos in pos_totals:
                 pos_totals[pos] += sc * 0.5  # Weight bench assets at 50%
                 pos_counts[pos] += 1
-
         starter_power = sum(starter_scores)
         depth_power = sum(bench_scores)
         composite_score = starter_power * 0.7 + depth_power * 0.3
@@ -7052,7 +7208,24 @@ def get_player_details(
     p_college = s_info.get("college") if s_info else ""
     p_exp = s_info.get("years_exp") if s_info else None
     p_rookie = bool(base_player.get("rookie")) if base_player else (p_exp == 0)
-    p_injury = base_player.get("injury") if base_player else s_info.get("injury_status")
+    p_injury_raw = (
+        base_player.get("injury")
+        if (base_player and base_player.get("injury") is not None)
+        else (s_info.get("injury_status") or s_info.get("injury"))
+    )
+    p_injury = None
+    if p_injury_raw is not None and not is_healthy_status(p_injury_raw):
+        norm_st = normalize_injury_status(p_injury_raw)
+        if norm_st:
+            if isinstance(p_injury_raw, dict):
+                p_injury = dict(p_injury_raw)
+                p_injury["status"] = norm_st
+                p_injury["code"] = STATUS_CODE_MAP.get(norm_st, norm_st)
+            else:
+                p_injury = {
+                    "status": norm_st,
+                    "code": STATUS_CODE_MAP.get(norm_st, norm_st),
+                }
 
     espn_id = s_info.get("espn_id") if s_info else None
     headshot_url = f"https://sleepercdn.com/content/nfl/players/{s_id}.jpg" if s_id else ""
@@ -7305,11 +7478,32 @@ def get_player_details(
         s_row = stats_by_name.get(rp_name)
         snaps_val = float(s_row["total_snaps"] or 0.0) if s_row else 0.0
         pct_val = round(float(s_row["avg_pct"] or 0.0), 1) if s_row else 0.0
+        rp_inj_raw = rp.get("injury")
+        if rp_inj_raw is None:
+            rp_master = (
+                ds.player_by_name.get(normalize_name(rp_name)) if ds.player_by_name else None
+            )
+            if rp_master and rp_master.get("injury") is not None:
+                rp_inj_raw = rp_master.get("injury")
+
+        rp_inj = None
+        if rp_inj_raw is not None and not is_healthy_status(rp_inj_raw):
+            norm_rp = normalize_injury_status(rp_inj_raw)
+            if norm_rp:
+                if isinstance(rp_inj_raw, dict):
+                    rp_inj = dict(rp_inj_raw)
+                    rp_inj["status"] = norm_rp
+                    rp_inj["code"] = STATUS_CODE_MAP.get(norm_rp, norm_rp)
+                else:
+                    rp_inj = {
+                        "status": norm_rp,
+                        "code": STATUS_CODE_MAP.get(norm_rp, norm_rp),
+                    }
         enriched_room.append(
             {
                 "name": rp_name,
                 "rank": rp_rank,
-                "injury": rp.get("injury"),
+                "injury": rp_inj,
                 "snaps": snaps_val,
                 "snap_pct": pct_val,
                 "role": "Starter" if rp_rank == 1 else f"Depth #{rp_rank}",

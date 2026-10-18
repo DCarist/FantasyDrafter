@@ -184,7 +184,65 @@
   let cachedScoredKey = null;
   let cachedPlayersRef = null;
 
-  function scored() {
+  function getValuationDate() {
+    return (
+      (global.state && (global.state.valuationDate || global.state.settings?.valuationDate)) ||
+      new Date().toISOString().slice(0, 10)
+    );
+  }
+  global.getValuationDate = getValuationDate;
+
+  function resolveInjuryStatus(inj) {
+    if (typeof global.normalizeInjuryStatus === 'function') {
+      return global.normalizeInjuryStatus(inj);
+    }
+    if (typeof normalizeInjuryStatus === 'function') {
+      return normalizeInjuryStatus(inj);
+    }
+    if (!inj) return null;
+    if (typeof inj === 'string') {
+      const s = inj
+        .trim()
+        .toUpperCase()
+        .replace(/[\s_]+/g, ' ');
+      if (['ACTIVE', 'HEALTHY', 'NORMAL', 'CLEAR', 'A'].includes(s)) return null;
+      if (['O', 'OUT'].includes(s)) return 'OUT';
+      if (['IR', 'INJURED RESERVE', 'INJURED_RESERVE'].includes(s)) return 'IR';
+      if (['Q', 'QUESTIONABLE'].includes(s)) return 'QUESTIONABLE';
+      if (['D', 'DOUBTFUL'].includes(s)) return 'DOUBTFUL';
+      if (['PUP', 'PHYSICALLY UNABLE TO PERFORM'].includes(s)) return 'PUP';
+      if (['SUSP', 'SUSPENSION', 'SUSPENDED'].includes(s)) return 'SUSPENDED';
+      if (['P', 'PROBABLE'].includes(s)) return 'PROBABLE';
+      return null;
+    }
+    if (typeof inj === 'object') {
+      let raw = inj.status;
+      if (raw && typeof raw === 'object') raw = raw.name || raw.type || raw.status;
+      if (raw != null) {
+        const res = resolveInjuryStatus(raw);
+        if (res !== undefined) return res;
+      }
+      for (const k of ['code', 'abbreviation', 'abbr', 'type', 'name']) {
+        if (inj[k] != null) {
+          const res = resolveInjuryStatus(inj[k]);
+          if (res !== undefined) return res;
+        }
+      }
+    }
+    return null;
+  }
+
+  function resolveInjuryAdjustment(inj, opts) {
+    if (typeof global.getInjuryAdjustment === 'function') {
+      return global.getInjuryAdjustment(inj, opts);
+    }
+    if (typeof getInjuryAdjustment === 'function') {
+      return getInjuryAdjustment(inj, opts);
+    }
+    return null;
+  }
+
+  function scored(valuationDate = getValuationDate()) {
     const s = global.state?.settings || {};
     const players = global.PLAYERS;
     if (!Array.isArray(players) || players.length === 0) {
@@ -197,7 +255,7 @@
     const scoring = s.scoring ?? '';
     const teprem = Boolean(s.teprem);
 
-    const cacheKey = `${leagueType}:${qbFormat}:${scoring}:${blend}:${teprem}`;
+    const cacheKey = `${leagueType}:${qbFormat}:${scoring}:${blend}:${teprem}:${valuationDate}`;
 
     if (cachedScoredResult && cachedScoredKey === cacheKey && cachedPlayersRef === players) {
       return cachedScoredResult;
@@ -207,22 +265,21 @@
       const dynRank = getDynastyRank(p, qbFormat);
       const redRank = getRedraftRank(p, qbFormat, scoring);
       const prospectRank = getProspectRank(p, qbFormat, scoring);
-      const score = computeFormatScore(p, {
+      const computed = computeFormatScore(p, {
         blend: blend,
         qbFormat: qbFormat,
         scoring: scoring,
         tePremium: teprem,
         depth: 250,
+        asOf: valuationDate,
       });
-      return Object.assign(
-        {
-          activeDyn: dynRank,
-          activeRed: redRank,
-          prospectRank: prospectRank,
-          score: score,
-        },
-        p,
-      );
+      const finalScore = computed ?? p.score;
+      return Object.assign({}, p, {
+        activeDyn: dynRank,
+        activeRed: redRank,
+        prospectRank: prospectRank,
+        score: finalScore,
+      });
     });
 
     if (typeof assignTiers === 'function') {
@@ -342,11 +399,12 @@
 
   function renderPool() {
     const s = global.state.settings;
+    const valuationDate = getValuationDate();
     const taken = takenMap();
     const pickOf = new Map();
     for (const e of global.state.log) if (e.playerId != null) pickOf.set(e.playerId, e);
     const q = normalizeName(global.ui.search || '');
-    const allScored = scored();
+    const allScored = scored(valuationDate);
     const scarcityData =
       typeof getTierScarcity === 'function'
         ? getTierScarcity(allScored, taken, global.ui.posFilter)
@@ -357,7 +415,10 @@
     let rows = allScored;
     if (global.ui.hideTaken) rows = rows.filter((p) => !taken.has(p.id));
     if (global.ui.hideOutIR)
-      rows = rows.filter((p) => !(p.injury && (p.injury.code === 'O' || p.injury.code === 'IR')));
+      rows = rows.filter((p) => {
+        const normStatus = resolveInjuryStatus(p.injury);
+        return !(normStatus === 'OUT' || normStatus === 'IR' || normStatus === 'PUP');
+      });
     if (global.ui.posFilter === 'WATCHLIST')
       rows = rows.filter((p) => isWatched(global.state.watchlist, p.id));
     else if (global.ui.posFilter === 'ROOKIE') rows = rows.filter((p) => p.rookie);
@@ -530,20 +591,35 @@
       }
 
       let injTag = '';
-      if (p.injury?.code) {
-        const c = p.injury.code;
+      const normInj = resolveInjuryStatus(p.injury);
+      if (normInj) {
+        const codeMap =
+          global.STATUS_CODE_MAP ||
+          (typeof STATUS_CODE_MAP !== 'undefined' ? STATUS_CODE_MAP : null) ||
+          {};
+        const codeDisplay = codeMap[normInj] || normInj;
+        const c = codeDisplay.toLowerCase();
+        const statusLabel =
+          typeof p.injury?.status === 'string' && p.injury.status.trim()
+            ? p.injury.status.trim()
+            : normInj;
+        const typeStr = typeof p.injury?.type === 'string' ? p.injury.type.trim() : '';
+        const detailStr = typeof p.injury?.detail === 'string' ? p.injury.detail.trim() : '';
+        const retDate = typeof p.injury?.returnDate === 'string' ? p.injury.returnDate.trim() : '';
         const tip =
-          (p.injury.status || 'Injured') +
-          (p.injury.type ? `: ${p.injury.type}` : '') +
-          (p.injury.detail ? ` (${p.injury.detail})` : '') +
-          (p.injury.returnDate ? ` - Est. Return: ${p.injury.returnDate}` : '');
+          statusLabel +
+          (typeStr ? `: ${typeStr}` : '') +
+          (detailStr && detailStr.toLowerCase() !== typeStr.toLowerCase()
+            ? ` (${detailStr})`
+            : '') +
+          (retDate ? ` - Est. Return: ${retDate}` : '');
         injTag =
           ' <span class="injtag inj-' +
-          c.toLowerCase() +
+          c +
           '" title="' +
           tip.replace(/"/g, '&quot;') +
           '">' +
-          c +
+          codeDisplay +
           '</span>';
       }
 
@@ -704,6 +780,56 @@
           '</td>'
         : `<td class="rk">${idx + 1}${tierBadgeHtml}</td>`;
 
+      let scoreTitle = '';
+      if (p.injury) {
+        const adj = resolveInjuryAdjustment(p.injury, { asOf: valuationDate });
+        if (adj && (adj.redraftPenalty > 0 || adj.dynastyPenalty > 0)) {
+          const dynRank =
+            p.activeDyn ??
+            (typeof getDynastyRank === 'function' ? getDynastyRank(p, s.qbFormat) : null);
+          const redRank =
+            p.activeRed ??
+            (typeof getRedraftRank === 'function'
+              ? getRedraftRank(p, s.qbFormat, s.scoring)
+              : null);
+          const dynScore = typeof rankToScore === 'function' ? rankToScore(dynRank, 250) : null;
+          const redScore = typeof rankToScore === 'function' ? rankToScore(redRank, 250) : null;
+          const blendVal = (s.blend ?? (isRedraft ? 0 : 60)) / 100;
+          const unadj =
+            typeof compositeScore === 'function'
+              ? compositeScore({ pos: p.pos, dynScore, redScore }, blendVal, Boolean(s.teprem))
+              : null;
+          const adjDyn = dynScore != null ? dynScore * (1 - adj.dynastyPenalty) : null;
+          const adjRed = redScore != null ? redScore * (1 - adj.redraftPenalty) : null;
+          const adjScore =
+            typeof compositeScore === 'function'
+              ? compositeScore(
+                  { pos: p.pos, dynScore: adjDyn, redScore: adjRed },
+                  blendVal,
+                  Boolean(s.teprem),
+                )
+              : null;
+
+          let effPct = 0;
+          if (unadj != null && unadj > 0 && adjScore != null) {
+            effPct = ((unadj - adjScore) / unadj) * 100;
+          }
+
+          const redPct = Math.round(adj.redraftPenalty * 100);
+          const dynPct = (adj.dynastyPenalty * 100).toFixed(1).replace(/\.0$/, '');
+          let compDesc;
+          if (dynScore != null && redScore != null) {
+            compDesc = `-${redPct}% redraft / -${dynPct}% dynasty`;
+          } else if (dynScore != null) {
+            compDesc = `-${dynPct}% dynasty component`;
+          } else {
+            compDesc = `-${redPct}% redraft component`;
+          }
+
+          scoreTitle = ` title="Injury discount: ${adj.status} (~${adj.estimatedWeeks}wks), -${effPct.toFixed(1).replace(/\.0$/, '')}% applied (${compDesc})"`;
+        }
+      }
+
       html +=
         '<tr' +
         dragAttrs +
@@ -741,7 +867,7 @@
         rank2Val +
         '</td>' +
         edgeCell +
-        '<td class="num score">' +
+        `<td class="num score"${scoreTitle}>` +
         (p.score != null ? p.score.toFixed(1) : '—') +
         '</td>' +
         actionCell +
@@ -2036,6 +2162,7 @@
                   qbFormat: s.qbFormat,
                   scoring: s.scoring,
                   tePremium: s.teprem,
+                  asOf: getValuationDate(),
                 },
                 availablePlayers: availablePlayers,
                 watchlist: global.state.watchlist || [],
@@ -2659,6 +2786,7 @@
                 qbFormat: s.qbFormat,
                 scoring: s.scoring,
                 tePremium: s.teprem,
+                asOf: getValuationDate(),
               },
             })
           : null;
@@ -3010,7 +3138,8 @@
     const refreshDate =
       (window.DRAFT_DATA && (window.DRAFT_DATA.injuriesUpdated || window.DRAFT_DATA.generated)) ||
       'latest update';
-    if (!p.injury?.code) {
+    const normStatus = resolveInjuryStatus(p.injury);
+    if (!normStatus) {
       return (
         '<div class="injury-accordion inactive">' +
         '<div class="injury-header-inactive">' +
@@ -3023,15 +3152,37 @@
       );
     }
 
-    const inj = p.injury;
-    const c = (inj.code || 'Q').toLowerCase();
-    const returnText = inj.returnDate
-      ? `<span class="inj-returndate">Est. Return: <b>${inj.returnDate}</b></span>`
-      : '';
-    const partText = inj.type
-      ? inj.type + (inj.detail ? ` (${inj.detail})` : '')
-      : inj.detail || 'Undisclosed';
-    const comments = inj.longComment || inj.shortComment || 'No additional notes reported.';
+    const inj = p.injury || {};
+    const codeMap =
+      global.STATUS_CODE_MAP ||
+      (typeof STATUS_CODE_MAP !== 'undefined' ? STATUS_CODE_MAP : null) ||
+      {};
+    const codeDisplay = codeMap[normStatus] || normStatus;
+    const c = codeDisplay.toLowerCase();
+    const returnText =
+      typeof inj.returnDate === 'string' && inj.returnDate.trim()
+        ? `<span class="inj-returndate">Est. Return: <b>${inj.returnDate.trim()}</b></span>`
+        : '';
+    const typeStr = typeof inj.type === 'string' ? inj.type.trim() : '';
+    const detailStr = typeof inj.detail === 'string' ? inj.detail.trim() : '';
+    let partText = 'Undisclosed';
+    if (typeStr && detailStr) {
+      partText =
+        typeStr.toLowerCase() === detailStr.toLowerCase() ? typeStr : `${typeStr} (${detailStr})`;
+    } else if (typeStr) {
+      partText = typeStr;
+    } else if (detailStr) {
+      partText = detailStr;
+    }
+    const comments =
+      typeof inj.longComment === 'string' && inj.longComment.trim()
+        ? inj.longComment.trim()
+        : typeof inj.shortComment === 'string' && inj.shortComment.trim()
+          ? inj.shortComment.trim()
+          : 'No additional notes reported.';
+
+    const statusLabel =
+      typeof inj.status === 'string' && inj.status.trim() ? inj.status.trim() : normStatus;
 
     return (
       '<div class="injury-accordion active inj-theme-' +
@@ -3042,10 +3193,10 @@
       '<span class="injtag inj-' +
       c +
       '">' +
-      inj.code +
+      codeDisplay +
       '</span>' +
       '<span class="inj-title"><b>' +
-      inj.status +
+      statusLabel +
       ':</b> ' +
       partText +
       '</span>' +
@@ -3151,20 +3302,33 @@
 
       const inj = ath.injury || (pid != null && byId(pid) ? byId(pid).injury : null);
       let injTag = '';
-      if (inj?.code) {
-        const c = inj.code;
+      const normAthInj = resolveInjuryStatus(inj);
+      if (normAthInj) {
+        const codeMap =
+          global.STATUS_CODE_MAP ||
+          (typeof STATUS_CODE_MAP !== 'undefined' ? STATUS_CODE_MAP : null) ||
+          {};
+        const codeDisplay = codeMap[normAthInj] || normAthInj;
+        const c = codeDisplay.toLowerCase();
+        const statusLabel =
+          typeof inj?.status === 'string' && inj.status.trim() ? inj.status.trim() : normAthInj;
+        const typeStr = typeof inj?.type === 'string' ? inj.type.trim() : '';
+        const detailStr = typeof inj?.detail === 'string' ? inj.detail.trim() : '';
+        const retDate = typeof inj?.returnDate === 'string' ? inj.returnDate.trim() : '';
         const tip =
-          (inj.status || 'Injured') +
-          (inj.type ? `: ${inj.type}` : '') +
-          (inj.detail ? ` (${inj.detail})` : '') +
-          (inj.returnDate ? ` - Est. Return: ${inj.returnDate}` : '');
+          statusLabel +
+          (typeStr ? `: ${typeStr}` : '') +
+          (detailStr && detailStr.toLowerCase() !== typeStr.toLowerCase()
+            ? ` (${detailStr})`
+            : '') +
+          (retDate ? ` - Est. Return: ${retDate}` : '');
         injTag =
           '<span class="dc-inj inj-' +
-          c.toLowerCase() +
+          c +
           '" title="' +
           tip.replace(/"/g, '&quot;') +
           '">' +
-          c +
+          codeDisplay +
           '</span>';
       }
 
@@ -3242,15 +3406,18 @@
     const p = byId(id);
     if (!p) return;
     const s = global.state.settings;
+    const valuationDate = getValuationDate();
     const _activeDyn = getDynastyRank(p, s.qbFormat);
     const _activeRed = getRedraftRank(p, s.qbFormat, s.scoring);
-    const activeScore = computeFormatScore(p, {
-      blend: s.blend / 100,
-      qbFormat: s.qbFormat,
-      scoring: s.scoring,
-      tePremium: s.teprem,
-      depth: 250,
-    });
+    const activeScore =
+      computeFormatScore(p, {
+        blend: s.blend / 100,
+        qbFormat: s.qbFormat,
+        scoring: s.scoring,
+        tePremium: s.teprem,
+        depth: 250,
+        asOf: valuationDate,
+      }) ?? p.score;
 
     const taken = takenMap();
     const posClass = ['QB', 'RB', 'WR', 'TE'].includes(p.pos)
@@ -3318,7 +3485,15 @@
     }
 
     const rawStats =
-      typeof formatPlayerStats === 'function' ? formatPlayerStats(p, s, activeScore) : [];
+      typeof formatPlayerStats === 'function'
+        ? formatPlayerStats(
+            p,
+            Object.assign({}, s, {
+              asOf: valuationDate,
+            }),
+            activeScore,
+          )
+        : [];
 
     const stats = rawStats.map((x) => `<span class="stat">${x[0]}<b>${x[1]}</b></span>`).join('');
 
@@ -3403,14 +3578,21 @@
       : '';
 
     let headerInjBadge = '';
-    if (p.injury?.code) {
-      const c = p.injury.code.toLowerCase();
+    const normModalInj = resolveInjuryStatus(p.injury);
+    if (normModalInj) {
+      const codeMap =
+        global.STATUS_CODE_MAP ||
+        (typeof STATUS_CODE_MAP !== 'undefined' ? STATUS_CODE_MAP : null) ||
+        {};
+      const codeDisplay = codeMap[normModalInj] || normModalInj;
+      const c = codeDisplay.toLowerCase();
+      const typeStr = p.injury && typeof p.injury.type === 'string' ? p.injury.type.trim() : '';
       headerInjBadge =
         ' <span class="injtag-lg inj-' +
         c +
         '">' +
-        p.injury.code +
-        (p.injury.type ? ` · ${p.injury.type}` : '') +
+        codeDisplay +
+        (typeStr ? ` · ${typeStr}` : '') +
         '</span>';
     }
     const injuryHtml = renderInjurySection(p);

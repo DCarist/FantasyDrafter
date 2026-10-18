@@ -276,6 +276,70 @@ eq(
   'Pick 7 team is Bravo (snake reverse)',
 );
 
+// Scenario 7: Strategy radar valuation reflects injury duration discounts & unranked fallbacks
+const injuredStarWr = {
+  id: 301,
+  name: 'Injured Elite WR',
+  pos: 'WR',
+  team: 'MIA',
+  bye: 6,
+  dynSF: 5,
+  red_sf_half: 5,
+  adp: 5,
+  score: 95.0, // Stale high score that must be recalculated
+  injury: { status: 'Injured Reserve', returnDate: '2026-11-22' }, // 6 weeks -> 30% redraft penalty
+};
+const healthySolidWr = {
+  id: 302,
+  name: 'Healthy Solid WR',
+  pos: 'WR',
+  team: 'DET',
+  bye: 5,
+  dynSF: 15,
+  red_sf_half: 15,
+  adp: 15,
+  score: 80.0,
+  injury: null,
+};
+const customUnrankedWr = {
+  id: 303,
+  name: 'Custom Unranked WR',
+  pos: 'WR',
+  team: 'FA',
+  score: 75.0, // Legitimate explicit fallback for player with no ranks
+};
+
+const radarInjuryRes = L.analyzeLiveDraftStrategy({
+  teams: 4,
+  rounds: 3,
+  mode: 'snake',
+  log: [],
+  keepers: [],
+  tradedPicks: {},
+  mySlot: 1,
+  currentPickNum: 1,
+  teamNames: ['Alpha', 'Bravo', 'Charlie', 'Delta'],
+  playersLookup: byIdLookup,
+  rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 1, superflex: 0, k: 0, dst: 0, bench: 3 },
+  availablePlayers: [injuredStarWr, healthySolidWr, customUnrankedWr],
+  scoringSettings: { qbFormat: 'sf', scoring: 'half', blend: 0.1, asOf: '2026-10-11' },
+});
+
+const wrTargets = radarInjuryRes.targetsByPosition.WR;
+assert(wrTargets && wrTargets.length >= 2, 'WR targets analyzed in strategy radar');
+eq(
+  wrTargets[0].name,
+  'Healthy Solid WR',
+  'Healthy WR with worse raw rank surpasses long-absent injured WR in strategy recommendations',
+);
+assert(
+  wrTargets[0].score > wrTargets[1].score,
+  'Healthy WR target score exceeds discounted score of injured star',
+);
+const customTarget = wrTargets.find((t) => t.name === 'Custom Unranked WR');
+assert(customTarget != null, 'Custom unranked player included in targets');
+eq(customTarget.score, 75.0, 'Custom unranked player preserves legitimate explicit score fallback');
+
 const success = finishSuite('Live Draft Strategy Radar & Opponent Threat Analysis');
 if (!success) {
   process.exit(1);

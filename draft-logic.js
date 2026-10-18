@@ -259,6 +259,205 @@ function getRedraftRank(player, qbFormat, scoringFormat) {
   return player.red_sf_ppr ?? player.red_sf_std ?? player.dynSF ?? null;
 }
 
+// --- Canonical Injury Normalization and Valuation Adjustments ---
+const CANONICAL_STATUSES = new Set([
+  'OUT',
+  'IR',
+  'QUESTIONABLE',
+  'DOUBTFUL',
+  'PUP',
+  'SUSPENDED',
+  'PROBABLE',
+]);
+
+const UNAVAILABLE_STATUSES = new Set(['OUT', 'IR', 'PUP', 'SUSPENDED']);
+
+const STATUS_CODE_MAP = {
+  OUT: 'O',
+  IR: 'IR',
+  QUESTIONABLE: 'Q',
+  DOUBTFUL: 'D',
+  PUP: 'PUP',
+  SUSPENDED: 'SUSP',
+  PROBABLE: 'P',
+};
+
+const STATUS_ALIASES = {
+  O: 'OUT',
+  OUT: 'OUT',
+  IR: 'IR',
+  'INJURED RESERVE': 'IR',
+  INJURED_RESERVE: 'IR',
+  Q: 'QUESTIONABLE',
+  QUESTIONABLE: 'QUESTIONABLE',
+  D: 'DOUBTFUL',
+  DOUBTFUL: 'DOUBTFUL',
+  PUP: 'PUP',
+  'PHYSICALLY UNABLE TO PERFORM': 'PUP',
+  SUSP: 'SUSPENDED',
+  SUSPENSION: 'SUSPENDED',
+  SUSPENDED: 'SUSPENDED',
+  P: 'PROBABLE',
+  PROBABLE: 'PROBABLE',
+};
+
+const CLEAR_STATUSES = new Set(['ACTIVE', 'HEALTHY', 'NORMAL', 'CLEAR', 'A']);
+
+function cleanInjuryStr(val) {
+  if (val == null) return '';
+  const s = String(val).trim();
+  return s.replace(/[\s_]+/g, ' ').toUpperCase();
+}
+
+function normalizeInjuryStatus(injury) {
+  if (injury == null) return null;
+
+  if (typeof injury === 'string') {
+    const cleaned = cleanInjuryStr(injury);
+    if (CLEAR_STATUSES.has(cleaned)) return null;
+    return STATUS_ALIASES[cleaned] || null;
+  }
+
+  if (typeof injury === 'object') {
+    // 1. Try explicit status
+    let rawStatus = injury.status;
+    if (rawStatus && typeof rawStatus === 'object') {
+      rawStatus = rawStatus.name || rawStatus.type || rawStatus.status;
+    }
+    if (rawStatus != null) {
+      const cleanedStatus = cleanInjuryStr(rawStatus);
+      if (CLEAR_STATUSES.has(cleanedStatus)) {
+        return null;
+      }
+      if (STATUS_ALIASES[cleanedStatus]) {
+        return STATUS_ALIASES[cleanedStatus];
+      }
+    }
+
+    // 2. Status missing or unrecognized -> try code / abbreviation / type / name
+    const fallbackKeys = ['code', 'abbreviation', 'abbr', 'type', 'name'];
+    for (const key of fallbackKeys) {
+      const val = injury[key];
+      if (val == null) continue;
+      const cleanedVal = cleanInjuryStr(val);
+      if (CLEAR_STATUSES.has(cleanedVal)) {
+        return null;
+      }
+      if (STATUS_ALIASES[cleanedVal]) {
+        return STATUS_ALIASES[cleanedVal];
+      }
+    }
+
+    return null;
+  }
+
+  return null;
+}
+
+function parseIsoCalendarDate(rawDate) {
+  if (rawDate == null) return null;
+  if (typeof rawDate !== 'string') return null;
+  const s = rawDate.trim();
+  if (!s) return null;
+  const isoPattern = /^(\d{4})-(\d{2})-(\d{2})$/;
+  const match = isoPattern.exec(s);
+  if (!match) return null;
+  const year = parseInt(match[1], 10);
+  const month = parseInt(match[2], 10);
+  const day = parseInt(match[3], 10);
+  if (month < 1 || month > 12) return null;
+  if (day < 1 || day > 31) return null;
+
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (day > daysInMonth) return null;
+
+  return {
+    year,
+    month,
+    day,
+    timeMs: Date.UTC(year, month - 1, day),
+  };
+}
+
+function getInjuryAdjustment(injury, options = {}) {
+  let asOfDate;
+  if (options && options.asOf != null) {
+    const parsed = parseIsoCalendarDate(options.asOf);
+    if (parsed) {
+      asOfDate = parsed;
+    }
+  }
+  if (!asOfDate) {
+    const now = new Date();
+    asOfDate = {
+      year: now.getUTCFullYear(),
+      month: now.getUTCMonth() + 1,
+      day: now.getUTCDate(),
+      timeMs: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    };
+  }
+
+  const normStatus = normalizeInjuryStatus(injury);
+  if (normStatus == null || normStatus === 'PROBABLE') {
+    return {
+      status: normStatus,
+      estimatedWeeks: 0,
+      redraftPenalty: 0.0,
+      dynastyPenalty: 0.0,
+    };
+  }
+
+  if (normStatus === 'QUESTIONABLE') {
+    return {
+      status: 'QUESTIONABLE',
+      estimatedWeeks: 0,
+      redraftPenalty: 0.02,
+      dynastyPenalty: 0.005,
+    };
+  }
+
+  if (normStatus === 'DOUBTFUL') {
+    return {
+      status: 'DOUBTFUL',
+      estimatedWeeks: 0,
+      redraftPenalty: 0.04,
+      dynastyPenalty: 0.01,
+    };
+  }
+
+  // Unavailable statuses: OUT, IR, PUP, SUSPENDED
+  let retDateStr = null;
+  if (injury && typeof injury === 'object') {
+    retDateStr = injury.returnDate || injury.return_date;
+    if (!retDateStr && injury.details && typeof injury.details === 'object') {
+      retDateStr = injury.details.returnDate;
+    }
+  }
+
+  const calRetDate = parseIsoCalendarDate(retDateStr);
+  let estimatedWeeks;
+  if (calRetDate && calRetDate.timeMs > asOfDate.timeMs) {
+    const days = Math.round((calRetDate.timeMs - asOfDate.timeMs) / (24 * 60 * 60 * 1000));
+    estimatedWeeks = Math.max(1, Math.ceil(days / 7));
+  } else {
+    if (normStatus === 'OUT' || normStatus === 'SUSPENDED') {
+      estimatedWeeks = 1;
+    } else {
+      estimatedWeeks = 4;
+    }
+  }
+
+  const redraftPenalty = Math.min(0.5, estimatedWeeks * 0.05);
+  const dynastyPenalty = redraftPenalty * 0.25;
+
+  return {
+    status: normStatus,
+    estimatedWeeks,
+    redraftPenalty,
+    dynastyPenalty,
+  };
+}
+
 // Format-aware Composite Draft Score (0-100 scale)
 function computeFormatScore(player, options) {
   if (!player) return null;
@@ -272,8 +471,22 @@ function computeFormatScore(player, options) {
   const dynRank = getDynastyRank(player, qbFormat);
   const redRank = getRedraftRank(player, qbFormat, scoring);
 
-  const dynScore = rankToScore(dynRank, depth);
-  const redScore = rankToScore(redRank, depth);
+  let dynScore = rankToScore(dynRank, depth);
+  let redScore = rankToScore(redRank, depth);
+
+  if (dynScore == null && redScore == null) return null;
+
+  if (player.injury) {
+    const adj = getInjuryAdjustment(player.injury, { asOf: opt.asOf });
+    if (adj) {
+      if (dynScore != null && adj.dynastyPenalty > 0) {
+        dynScore = dynScore * (1 - adj.dynastyPenalty);
+      }
+      if (redScore != null && adj.redraftPenalty > 0) {
+        redScore = redScore * (1 - adj.redraftPenalty);
+      }
+    }
+  }
 
   return compositeScore(
     { pos: player.pos, dynScore: dynScore, redScore: redScore },
@@ -334,6 +547,52 @@ function formatPlayerStats(p, settings, activeScore) {
     ];
   }
 
+  if (p.injury) {
+    const asOf = s.asOf;
+    const adj = getInjuryAdjustment(p.injury, { asOf });
+    if (adj && (adj.redraftPenalty > 0 || adj.dynastyPenalty > 0)) {
+      const qbFormat = s.qbFormat || 'sf';
+      const scoring = s.scoring || s.scoringFormat || 'half';
+      const blend = s.blend != null ? s.blend / 100 : isRedraft ? 0.0 : 0.6;
+      const tePremium = !!s.tePremium || !!s.teprem;
+      const depth = s.depth || 250;
+
+      const dynRank = getDynastyRank(p, qbFormat);
+      const redRank = getRedraftRank(p, qbFormat, scoring);
+      const dynScore = rankToScore(dynRank, depth);
+      const redScore = rankToScore(redRank, depth);
+
+      const unadj = compositeScore({ pos: p.pos, dynScore, redScore }, blend, tePremium);
+      const adjDyn = dynScore != null ? dynScore * (1 - adj.dynastyPenalty) : null;
+      const adjRed = redScore != null ? redScore * (1 - adj.redraftPenalty) : null;
+      const adjScore = compositeScore(
+        { pos: p.pos, dynScore: adjDyn, redScore: adjRed },
+        blend,
+        tePremium,
+      );
+
+      let effPct = 0;
+      if (unadj != null && unadj > 0 && adjScore != null) {
+        effPct = ((unadj - adjScore) / unadj) * 100;
+      }
+
+      const redPct = Math.round(adj.redraftPenalty * 100);
+      const dynPct = (adj.dynastyPenalty * 100).toFixed(1).replace(/\.0$/, '');
+
+      let breakdownStr;
+      if (dynScore != null && redScore != null) {
+        breakdownStr = `-${redPct}% redraft / -${dynPct}% dynasty`;
+      } else if (dynScore != null) {
+        breakdownStr = `-${dynPct}% dynasty component`;
+      } else {
+        breakdownStr = `-${redPct}% redraft component`;
+      }
+
+      const discountLabel = `Injury Discount (${adj.status})`;
+      const discountVal = `-${effPct.toFixed(1).replace(/\.0$/, '')}% applied (~${adj.estimatedWeeks}wks, ${breakdownStr})`;
+      rawStats.push([discountLabel, discountVal]);
+    }
+  }
   return rawStats.filter((x) => x[1] != null);
 }
 
@@ -980,20 +1239,29 @@ function formatRosterSlotHtml(item, isStarter, teamsCount, byBye = {}) {
       : '';
 
   let injTag = '';
-  if (p.injury?.code) {
-    const c = p.injury.code;
+  const normInj = normalizeInjuryStatus(p.injury);
+  if (normInj) {
+    const codeDisplay = STATUS_CODE_MAP[normInj] || normInj;
+    const c = codeDisplay.toLowerCase();
+    const statusLabel =
+      typeof p.injury?.status === 'string' && p.injury.status.trim()
+        ? p.injury.status.trim()
+        : normInj;
+    const typeStr = typeof p.injury?.type === 'string' ? p.injury.type.trim() : '';
+    const detailStr = typeof p.injury?.detail === 'string' ? p.injury.detail.trim() : '';
+    const retDate = typeof p.injury?.returnDate === 'string' ? p.injury.returnDate.trim() : '';
     const tip =
-      (p.injury.status || 'Injured') +
-      (p.injury.type ? `: ${p.injury.type}` : '') +
-      (p.injury.detail ? ` (${p.injury.detail})` : '') +
-      (p.injury.returnDate ? ` - Est. Return: ${p.injury.returnDate}` : '');
+      statusLabel +
+      (typeStr ? `: ${typeStr}` : '') +
+      (detailStr && detailStr.toLowerCase() !== typeStr.toLowerCase() ? ` (${detailStr})` : '') +
+      (retDate ? ` - Est. Return: ${retDate}` : '');
     injTag =
       ' <span class="injtag inj-' +
-      c.toLowerCase() +
+      c +
       '" title="' +
       tip.replace(/"/g, '&quot;') +
       '">' +
-      c +
+      codeDisplay +
       '</span>';
   }
 
@@ -2478,8 +2746,8 @@ function analyzeLiveDraftStrategy(options) {
       const pCopy = Object.assign({}, player);
       pCopy.pickOverall = overall;
       pCopy.score =
-        pCopy.score ??
         computeFormatScore(pCopy, scoringSettings) ??
+        pCopy.score ??
         rankToScore(pCopy.adp || pCopy.rank, 250) ??
         50;
       teamDraftedMap[teamInfo.slot].push(pCopy);
@@ -2676,14 +2944,14 @@ function analyzeLiveDraftStrategy(options) {
     });
 
     candidates.sort((a, b) => {
-      const scoreA = a.score ?? computeFormatScore(a, scoringSettings) ?? 100 - (a.rank || 200);
-      const scoreB = b.score ?? computeFormatScore(b, scoringSettings) ?? 100 - (b.rank || 200);
+      const scoreA = computeFormatScore(a, scoringSettings) ?? a.score ?? 100 - (a.rank || 200);
+      const scoreB = computeFormatScore(b, scoringSettings) ?? b.score ?? 100 - (b.rank || 200);
       return scoreB - scoreA;
     });
 
     targetsByPosition[pos] = candidates.slice(0, 5).map((cand) => {
       const cScore =
-        cand.score ?? computeFormatScore(cand, scoringSettings) ?? 100 - (cand.rank || 200);
+        computeFormatScore(cand, scoringSettings) ?? cand.score ?? 100 - (cand.rank || 200);
       const valSurplus =
         cand.adp != null && nextUserPick != null ? Math.round(nextUserPick - cand.adp) : 0;
       const byeClash =
@@ -2719,15 +2987,15 @@ function analyzeLiveDraftStrategy(options) {
     });
 
     candidates.sort((a, b) => {
-      const scoreA = a.score ?? computeFormatScore(a, scoringSettings) ?? 100 - (a.rank || 200);
-      const scoreB = b.score ?? computeFormatScore(b, scoringSettings) ?? 100 - (b.rank || 200);
+      const scoreA = computeFormatScore(a, scoringSettings) ?? a.score ?? 100 - (a.rank || 200);
+      const scoreB = computeFormatScore(b, scoringSettings) ?? b.score ?? 100 - (b.rank || 200);
       return scoreB - scoreA;
     });
 
     for (let i = 0; i < Math.min(5, candidates.length); i++) {
       const cand = candidates[i];
       const cScore =
-        cand.score ?? computeFormatScore(cand, scoringSettings) ?? 100 - (cand.rank || 200);
+        computeFormatScore(cand, scoringSettings) ?? cand.score ?? 100 - (cand.rank || 200);
       const valSurplus =
         cand.adp != null && nextUserPick != null ? Math.round(nextUserPick - cand.adp) : 0;
       const byeClash =
@@ -2817,8 +3085,8 @@ function generateDraftSummaryAnalysis(options) {
       pCopy.effectiveSlot = teamInfo.slot;
       pCopy.effectiveTeamName = teamInfo.name;
       pCopy.score =
-        pCopy.score ??
         computeFormatScore(pCopy, scoringSettings) ??
+        pCopy.score ??
         rankToScore(pCopy.adp || pCopy.rank, 250) ??
         50;
       pCopy.adpSurplus = pCopy.adp != null ? pCopy.adp - overall : 0;
@@ -3041,6 +3309,14 @@ if (typeof module !== 'undefined' && module.exports) {
     fmtPick: fmtPick,
     formatRosterSlotHtml: formatRosterSlotHtml,
     FORMAT_OPTIONS: FORMAT_OPTIONS,
+    CANONICAL_STATUSES: CANONICAL_STATUSES,
+    UNAVAILABLE_STATUSES: UNAVAILABLE_STATUSES,
+    STATUS_CODE_MAP: STATUS_CODE_MAP,
+    STATUS_ALIASES: STATUS_ALIASES,
+    CLEAR_STATUSES: CLEAR_STATUSES,
+    normalizeInjuryStatus: normalizeInjuryStatus,
+    getInjuryAdjustment: getInjuryAdjustment,
+    parseIsoCalendarDate: parseIsoCalendarDate,
     getDynastyRank: getDynastyRank,
     getRedraftRank: getRedraftRank,
     computeFormatScore: computeFormatScore,
@@ -3089,6 +3365,15 @@ if (typeof module !== 'undefined' && module.exports) {
 }
 
 if (typeof window !== 'undefined') {
+  window.CANONICAL_STATUSES = CANONICAL_STATUSES;
+  window.UNAVAILABLE_STATUSES = UNAVAILABLE_STATUSES;
+  window.STATUS_CODE_MAP = STATUS_CODE_MAP;
+  window.STATUS_ALIASES = STATUS_ALIASES;
+  window.CLEAR_STATUSES = CLEAR_STATUSES;
+  window.normalizeInjuryStatus = normalizeInjuryStatus;
+  window.getInjuryAdjustment = getInjuryAdjustment;
+  window.parseIsoCalendarDate = parseIsoCalendarDate;
+  window.computeFormatScore = computeFormatScore;
   window.computeJenksBreaks = computeJenksBreaks;
   window.assignTiers = assignTiers;
   window.getTierScarcity = getTierScarcity;
@@ -3103,4 +3388,10 @@ if (typeof window !== 'undefined') {
   window.getDefaultSeason = getDefaultSeason;
   window.serializeLeagueBackup = serializeLeagueBackup;
   window.deserializeLeagueBackup = deserializeLeagueBackup;
+}
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.normalizeInjuryStatus = normalizeInjuryStatus;
+  globalThis.getInjuryAdjustment = getInjuryAdjustment;
+  globalThis.computeFormatScore = computeFormatScore;
 }

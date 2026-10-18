@@ -88,6 +88,50 @@ eq(summary.superlatives.bestQb.teamName, 'Alpha', 'Best QB room is Alpha');
 assert(summary.superlatives.bestTe != null, 'Best TE superlative generated');
 eq(summary.superlatives.bestTe.teamName, 'Delta', 'Best TE room is Delta');
 
+// Verification: Post-draft evaluation recalculates ranked players with injury adjustments and scoringSettings
+const rankedSummary = L.generateDraftSummaryAnalysis({
+  teams: 2,
+  rounds: 1,
+  mode: 'snake',
+  log: [
+    { overall: 1, playerId: 201 },
+    { overall: 2, playerId: 202 },
+  ],
+  keepers: [],
+  tradedPicks: {},
+  teamNames: ['Team One', 'Team Two'],
+  mySlot: 1,
+  playersLookup: (id) =>
+    ({
+      201: {
+        id: 201,
+        name: 'Injured Star',
+        pos: 'WR',
+        dynSF: 5,
+        red_sf_half: 5,
+        score: 95, // Stale high score that must be recalculated
+        injury: { status: 'Out', returnDate: '2026-11-22' },
+      },
+      202: {
+        id: 202,
+        name: 'Healthy Solid',
+        pos: 'WR',
+        dynSF: 15,
+        red_sf_half: 15,
+        score: 80,
+        injury: null,
+      },
+    })[id] || null,
+  scoringSettings: { qbFormat: 'sf', scoring: 'half', blend: 0.1, asOf: '2026-10-11' },
+  rosterSlots: { qb: 0, rb: 0, wr: 1, te: 0, flex: 0, superflex: 0, k: 0, dst: 0, bench: 0 },
+});
+assert(rankedSummary != null, 'Ranked summary generated');
+const t1 = rankedSummary.teams.find((t) => t.teamName === 'Team One');
+const t2 = rankedSummary.teams.find((t) => t.teamName === 'Team Two');
+assert(
+  t2.totalScore > t1.totalScore,
+  'Post-draft summary reflects injury duration discount over stale score for ranked players',
+);
 const success = finishSuite('Post-Draft Summary, Positional Value & League Rankings');
 if (!success) {
   process.exit(1);

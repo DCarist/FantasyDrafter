@@ -205,6 +205,185 @@ eq(L.getRedraftRank(null, '1qb', 'ppr'), null, 'Handles null player gracefully i
 eq(L.computeFormatScore(null, {}), null, 'Handles null player gracefully in computeFormatScore');
 eq(L.getProspectRank(null, 'sf'), null, 'Handles null player gracefully in getProspectRank');
 
+// 8. Duration-Aware Injury Valuation & Component Discounts
+const fixedAsOf = '2026-10-11';
+
+// Base player with identical rank across dynasty and redraft
+const testRbHealthy = {
+  id: 501,
+  pos: 'RB',
+  dynSF: 20,
+  red_sf_half: 20,
+  injury: null,
+};
+const testRbOut1Wk = {
+  id: 502,
+  pos: 'RB',
+  dynSF: 20,
+  red_sf_half: 20,
+  injury: { status: 'Out', returnDate: '2026-10-18' }, // 1 week
+};
+const testRbIr4Wk = {
+  id: 503,
+  pos: 'RB',
+  dynSF: 20,
+  red_sf_half: 20,
+  injury: { status: 'Injured Reserve', returnDate: '2026-11-08' }, // 4 weeks
+};
+
+const healthyScore = L.computeFormatScore(testRbHealthy, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 0.5,
+  asOf: fixedAsOf,
+});
+const out1WkScore = L.computeFormatScore(testRbOut1Wk, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 0.5,
+  asOf: fixedAsOf,
+});
+const ir4WkScore = L.computeFormatScore(testRbIr4Wk, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 0.5,
+  asOf: fixedAsOf,
+});
+
+assert(
+  healthyScore > out1WkScore,
+  'Healthy player scores higher than identical-rank 1-week OUT player',
+);
+assert(
+  out1WkScore > ir4WkScore,
+  '1-week OUT player scores higher than identical-rank 4-week IR player',
+);
+
+// Dynasty reduction is exactly 25% of redraft reduction
+const pureRedraftScore = L.computeFormatScore(testRbOut1Wk, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 0.0,
+  asOf: fixedAsOf,
+});
+const pureDynastyScore = L.computeFormatScore(testRbOut1Wk, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 1.0,
+  asOf: fixedAsOf,
+});
+const baseCompScore = L.computeFormatScore(testRbHealthy, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 0.0,
+  asOf: fixedAsOf,
+});
+
+const redraftDiff = baseCompScore - pureRedraftScore;
+const dynastyDiff = baseCompScore - pureDynastyScore;
+eq(
+  Math.round(dynastyDiff * 1000) / 1000,
+  Math.round(redraftDiff * 0.25 * 1000) / 1000,
+  'Dynasty injury discount is exactly 25% of redraft injury discount',
+);
+
+// Missing component fallback receives available component penalty directly
+const dynastyOnlyInjured = {
+  id: 504,
+  pos: 'WR',
+  dynSF: 15,
+  injury: { status: 'Injured Reserve', returnDate: '2026-11-08' }, // 4 weeks -> 5% dynasty penalty
+};
+const dynastyOnlyHealthy = {
+  id: 505,
+  pos: 'WR',
+  dynSF: 15,
+  injury: null,
+};
+const dynOnlyScoreInjured = L.computeFormatScore(dynastyOnlyInjured, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 0.5,
+  asOf: fixedAsOf,
+});
+const dynOnlyScoreHealthy = L.computeFormatScore(dynastyOnlyHealthy, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 0.5,
+  asOf: fixedAsOf,
+});
+eq(
+  Math.round(dynOnlyScoreInjured * 100) / 100,
+  Math.round(dynOnlyScoreHealthy * (1 - 0.05) * 100) / 100,
+  'Missing redraft rank receives dynasty penalty directly without blend distortion',
+);
+
+const redraftOnlyInjured = {
+  id: 506,
+  pos: 'WR',
+  red_sf_half: 15,
+  injury: { status: 'Injured Reserve', returnDate: '2026-11-08' }, // 4 weeks -> 20% redraft penalty
+};
+const redraftOnlyHealthy = {
+  id: 507,
+  pos: 'WR',
+  red_sf_half: 15,
+  injury: null,
+};
+const redOnlyScoreInjured = L.computeFormatScore(redraftOnlyInjured, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 0.5,
+  asOf: fixedAsOf,
+});
+const redOnlyScoreHealthy = L.computeFormatScore(redraftOnlyHealthy, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 0.5,
+  asOf: fixedAsOf,
+});
+eq(
+  Math.round(redOnlyScoreInjured * 100) / 100,
+  Math.round(redOnlyScoreHealthy * (1 - 0.2) * 100) / 100,
+  'Missing dynasty rank receives redraft penalty directly without blend distortion',
+);
+
+// Better raw-ranked long-absence player drops below worse raw-ranked healthy player by default score
+const starWithLongAbsence = {
+  id: 508,
+  pos: 'WR',
+  dynSF: 10,
+  red_sf_half: 10,
+  injury: { status: 'Injured Reserve', returnDate: '2026-11-22' }, // 6 weeks -> 30% redraft penalty
+};
+const healthyLesserPlayer = {
+  id: 509,
+  pos: 'WR',
+  dynSF: 16,
+  red_sf_half: 16,
+  injury: null,
+};
+const starScore = L.computeFormatScore(starWithLongAbsence, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 0.2,
+  asOf: fixedAsOf,
+});
+const lesserScore = L.computeFormatScore(healthyLesserPlayer, {
+  qbFormat: 'sf',
+  scoring: 'half',
+  blend: 0.2,
+  asOf: fixedAsOf,
+});
+assert(
+  lesserScore > starScore,
+  'Worse raw-rank healthy player scores higher in redraft-heavy blend than better raw-rank player with long absence',
+);
+
+// Raw rank properties remain strictly untouched on player object
+eq(starWithLongAbsence.dynSF, 10, 'Source dynSF rank remains strictly immutable');
+eq(starWithLongAbsence.red_sf_half, 10, 'Source red_sf_half rank remains strictly immutable');
+
 const success = finishSuite('Multi-Format Rankings & League Scoring Models');
 if (!success) {
   process.exit(1);

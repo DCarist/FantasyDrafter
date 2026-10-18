@@ -4,7 +4,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
-import { assert, eq, finishSuite, printSuiteHeader, resetFailures } from './test-helper.mjs';
+import {
+  assert,
+  eq,
+  finishSuite,
+  printSuiteHeader,
+  resetFailures,
+  runPythonJson,
+} from './test-helper.mjs';
 
 resetFailures();
 printSuiteHeader('Data Pipeline & Ingestion');
@@ -486,6 +493,872 @@ try {
   );
 } finally {
   rmSync(mergeFixtureDir, { recursive: true, force: true });
+}
+
+// --- Test 8: Contract A Python Injury Normalizer & Duration Adjustment Boundaries ---
+const test8Result = runPythonJson(`
+import json
+from datetime import date
+from scripts import injury_util as iu
+
+as_of_fixed = date(2026, 10, 11)
+
+norm_cases = {
+    "out_upper": iu.normalize_injury_status("OUT"),
+    "out_lower": iu.normalize_injury_status("out"),
+    "out_code": iu.normalize_injury_status("o"),
+    "ir_full": iu.normalize_injury_status("Injured Reserve"),
+    "ir_underscore": iu.normalize_injury_status("INJURED_RESERVE"),
+    "q_abbr": iu.normalize_injury_status("q"),
+    "q_full": iu.normalize_injury_status("Questionable"),
+    "d_abbr": iu.normalize_injury_status("D"),
+    "d_full": iu.normalize_injury_status("Doubtful"),
+    "pup_full": iu.normalize_injury_status("Physically Unable to Perform"),
+    "pup_abbr": iu.normalize_injury_status("PUP"),
+    "susp_abbr": iu.normalize_injury_status("SUSP"),
+    "susp_full": iu.normalize_injury_status("Suspension"),
+    "p_abbr": iu.normalize_injury_status("P"),
+    "p_full": iu.normalize_injury_status("Probable"),
+    "active": iu.normalize_injury_status("Active"),
+    "healthy": iu.normalize_injury_status("Healthy"),
+    "normal": iu.normalize_injury_status("Normal"),
+    "clear": iu.normalize_injury_status("CLEAR"),
+    "unknown_illness": iu.normalize_injury_status("Illness"),
+    "unknown_day_to_day": iu.normalize_injury_status("Day-To-Day"),
+    "dict_status_wins": iu.normalize_injury_status({"status": "Out", "code": "Q"}),
+    "dict_healthy_wins": iu.normalize_injury_status({"status": "Active", "code": "O"}),
+    "dict_code_fallback": iu.normalize_injury_status({"status": "Hamstring", "code": "O"}),
+    "dict_provider_status": iu.normalize_injury_status({"name": "Active", "type": "day-to-day"}),
+}
+
+adj_cases = {
+    "healthy": iu.injury_adjustment(None, as_of=as_of_fixed),
+    "unknown": iu.injury_adjustment("Illness", as_of=as_of_fixed),
+    "probable": iu.injury_adjustment("PROBABLE", as_of=as_of_fixed),
+    "questionable": iu.injury_adjustment("QUESTIONABLE", as_of=as_of_fixed),
+    "doubtful": iu.injury_adjustment("DOUBTFUL", as_of=as_of_fixed),
+    "out_7days": iu.injury_adjustment({"status": "Out", "returnDate": "2026-10-18"}, as_of=as_of_fixed),
+    "ir_28days": iu.injury_adjustment({"status": "IR", "returnDate": "2026-11-08"}, as_of=as_of_fixed),
+    "out_missing_date": iu.injury_adjustment("OUT", as_of=as_of_fixed),
+    "ir_missing_date": iu.injury_adjustment("IR", as_of=as_of_fixed),
+    "out_past_date": iu.injury_adjustment({"status": "Out", "returnDate": "2026-10-01"}, as_of=as_of_fixed),
+    "ir_invalid_calendar_date": iu.injury_adjustment({"status": "IR", "returnDate": "2026-02-30"}, as_of=date(2026, 2, 1)),
+    "out_junk_suffix": iu.injury_adjustment({"status": "Out", "returnDate": "2026-10-18junk"}, as_of=as_of_fixed),
+    "distant_date": iu.injury_adjustment({"status": "IR", "returnDate": "2027-01-03"}, as_of=as_of_fixed),
+}
+
+helpers = {
+    "is_healthy_active": iu.is_healthy_status("Active"),
+    "is_healthy_out": iu.is_healthy_status("Out"),
+    "is_healthy_none": iu.is_healthy_status(None),
+    "is_unavail_ir": iu.is_unavailable_status("IR"),
+    "is_unavail_q": iu.is_unavailable_status("QUESTIONABLE"),
+}
+
+print(json.dumps({"norm": norm_cases, "adj": adj_cases, "helpers": helpers}))
+`);
+
+eq(test8Result.norm.out_upper, 'OUT', 'normalize_injury_status recognizes uppercase OUT');
+eq(test8Result.norm.out_lower, 'OUT', 'normalize_injury_status recognizes lowercase out');
+eq(test8Result.norm.out_code, 'OUT', 'normalize_injury_status recognizes code O');
+eq(test8Result.norm.ir_full, 'IR', 'normalize_injury_status recognizes Injured Reserve');
+eq(test8Result.norm.ir_underscore, 'IR', 'normalize_injury_status recognizes INJURED_RESERVE');
+eq(test8Result.norm.q_abbr, 'QUESTIONABLE', 'normalize_injury_status recognizes Q');
+eq(test8Result.norm.q_full, 'QUESTIONABLE', 'normalize_injury_status recognizes Questionable');
+eq(test8Result.norm.d_abbr, 'DOUBTFUL', 'normalize_injury_status recognizes D');
+eq(test8Result.norm.d_full, 'DOUBTFUL', 'normalize_injury_status recognizes Doubtful');
+eq(
+  test8Result.norm.pup_full,
+  'PUP',
+  'normalize_injury_status recognizes Physically Unable to Perform',
+);
+eq(test8Result.norm.pup_abbr, 'PUP', 'normalize_injury_status recognizes PUP');
+eq(test8Result.norm.susp_abbr, 'SUSPENDED', 'normalize_injury_status recognizes SUSP');
+eq(test8Result.norm.susp_full, 'SUSPENDED', 'normalize_injury_status recognizes Suspension');
+eq(test8Result.norm.p_abbr, 'PROBABLE', 'normalize_injury_status recognizes P');
+eq(test8Result.norm.p_full, 'PROBABLE', 'normalize_injury_status recognizes Probable');
+eq(test8Result.norm.active, null, 'normalize_injury_status maps Active to null');
+eq(test8Result.norm.healthy, null, 'normalize_injury_status maps Healthy to null');
+eq(test8Result.norm.normal, null, 'normalize_injury_status maps Normal to null');
+eq(test8Result.norm.clear, null, 'normalize_injury_status maps CLEAR to null');
+eq(test8Result.norm.unknown_illness, null, 'normalize_injury_status maps unknown Illness to null');
+eq(test8Result.norm.unknown_day_to_day, null, 'normalize_injury_status maps Day-To-Day to null');
+eq(test8Result.norm.dict_status_wins, 'OUT', 'Dict explicit status wins over contradictory code');
+eq(
+  test8Result.norm.dict_healthy_wins,
+  null,
+  'Dict explicit healthy status wins over contradictory code',
+);
+eq(
+  test8Result.norm.dict_code_fallback,
+  'OUT',
+  'Dict unmapped status falls back to recognized code',
+);
+eq(
+  test8Result.norm.dict_provider_status,
+  null,
+  'Dict provider status object with Active yields null',
+);
+
+eq(
+  test8Result.adj.healthy,
+  { status: null, estimatedWeeks: 0, redraftPenalty: 0, dynastyPenalty: 0 },
+  'Healthy adjustment yields 0 penalties',
+);
+eq(
+  test8Result.adj.unknown,
+  { status: null, estimatedWeeks: 0, redraftPenalty: 0, dynastyPenalty: 0 },
+  'Unknown adjustment yields 0 penalties',
+);
+eq(
+  test8Result.adj.probable,
+  { status: 'PROBABLE', estimatedWeeks: 0, redraftPenalty: 0, dynastyPenalty: 0 },
+  'Probable yields 0 penalties',
+);
+eq(
+  test8Result.adj.questionable,
+  { status: 'QUESTIONABLE', estimatedWeeks: 0, redraftPenalty: 0.02, dynastyPenalty: 0.005 },
+  'Questionable yields 0.02 redraft / 0.005 dynasty penalty',
+);
+eq(
+  test8Result.adj.doubtful,
+  { status: 'DOUBTFUL', estimatedWeeks: 0, redraftPenalty: 0.04, dynastyPenalty: 0.01 },
+  'Doubtful yields 0.04 redraft / 0.01 dynasty penalty',
+);
+eq(
+  test8Result.adj.out_7days,
+  { status: 'OUT', estimatedWeeks: 1, redraftPenalty: 0.05, dynastyPenalty: 0.0125 },
+  'OUT return 7 days after as_of yields 1 week / 0.05 redraft / 0.0125 dynasty',
+);
+eq(
+  test8Result.adj.ir_28days,
+  { status: 'IR', estimatedWeeks: 4, redraftPenalty: 0.2, dynastyPenalty: 0.05 },
+  'IR return 28 days after as_of yields 4 weeks / 0.20 redraft / 0.05 dynasty',
+);
+eq(
+  test8Result.adj.out_missing_date,
+  { status: 'OUT', estimatedWeeks: 1, redraftPenalty: 0.05, dynastyPenalty: 0.0125 },
+  'OUT missing date assumption is 1 week',
+);
+eq(
+  test8Result.adj.ir_missing_date,
+  { status: 'IR', estimatedWeeks: 4, redraftPenalty: 0.2, dynastyPenalty: 0.05 },
+  'IR missing date assumption is 4 weeks',
+);
+eq(
+  test8Result.adj.out_past_date,
+  { status: 'OUT', estimatedWeeks: 1, redraftPenalty: 0.05, dynastyPenalty: 0.0125 },
+  'OUT past date falls back to 1 week assumption',
+);
+eq(
+  test8Result.adj.ir_invalid_calendar_date,
+  { status: 'IR', estimatedWeeks: 4, redraftPenalty: 0.2, dynastyPenalty: 0.05 },
+  'IR invalid calendar date (Feb 30) falls back to 4 weeks assumption',
+);
+eq(
+  test8Result.adj.out_junk_suffix,
+  { status: 'OUT', estimatedWeeks: 1, redraftPenalty: 0.05, dynastyPenalty: 0.0125 },
+  'OUT junk date suffix falls back to 1 week assumption',
+);
+eq(
+  test8Result.adj.distant_date,
+  { status: 'IR', estimatedWeeks: 12, redraftPenalty: 0.5, dynastyPenalty: 0.125 },
+  'Distant date absence caps redraft penalty at 0.50 and dynasty at 0.125',
+);
+
+eq(test8Result.helpers.is_healthy_active, true, 'is_healthy_status identifies Active as true');
+eq(test8Result.helpers.is_healthy_out, false, 'is_healthy_status identifies Out as false');
+eq(test8Result.helpers.is_healthy_none, false, 'is_healthy_status identifies None as false');
+eq(test8Result.helpers.is_unavail_ir, true, 'is_unavailable_status identifies IR as true');
+eq(
+  test8Result.helpers.is_unavail_q,
+  false,
+  'is_unavailable_status identifies Questionable as false',
+);
+
+// --- Test 9: Ingestion Precedence, Achane Roster Fallback & Generic Day-To-Day Handling (R2) ---
+const test9Result = runPythonJson(`
+import json
+from scripts import fetch_injuries as fi
+
+data = {
+    "injuriesUpdated": "2026-10-01",
+    "players": [
+        {"name": "Hollywood Brown", "team": "KC", "pos": "WR", "injury": None},
+        {"name": "De'Von Achane", "team": "MIA", "pos": "RB", "injury": None},
+        {"name": "Nico Collins", "team": "HOU", "pos": "WR", "injury": {
+            "status": "IR", "code": "IR", "date": "2026-09-20", "source": "espn_injuries", "asOf": "2026-10-01T10:00:00Z"
+        }},
+    ],
+    "depthCharts": {
+        "KC": {
+            "wr": {"wr1": [{"name": "Hollywood Brown", "playerId": 0, "espnId": "4241389", "injury": None}]}
+        },
+        "MIA": {
+            "rb": [{"name": "De'Von Achane", "playerId": 1, "espnId": "4429160", "injury": None}]
+        },
+        "HOU": {
+            "wr": {"wr1": [{"name": "Nico Collins", "playerId": 2, "espnId": "4361529", "injury": None}]}
+        }
+    }
+}
+
+mock_aggregate = {
+    "injuries": [
+        {
+            "team": {"abbreviation": "KC"},
+            "injuries": [
+                {
+                    "athlete": {"id": "4241389", "displayName": "Hollywood Brown", "team": {"abbreviation": "KC"}},
+                    "status": "Out",
+                    "details": {"type": "Shoulder", "detail": "Dislocated shoulder", "returnDate": "2026-10-18"},
+                    "date": "2026-10-10T12:00Z"
+                }
+            ]
+        },
+        {
+            "team": {"abbreviation": "HOU"},
+            "injuries": [
+                {
+                    "athlete": {"id": "4361529", "displayName": "Nico Collins", "team": {"abbreviation": "HOU"}},
+                    "status": "Active",
+                    "date": "2026-10-11T09:00Z"
+                }
+            ]
+        }
+    ]
+}
+
+mock_rosters = {
+    "MIA": {
+        "athletes": [
+            {
+                "items": [
+                    {
+                        "id": "4429160",
+                        "displayName": "De'Von Achane",
+                        "status": {"name": "Day-To-Day", "type": "day-to-day"},
+                        "injuries": [
+                            {
+                                "status": "Injured Reserve",
+                                "date": "2026-09-28T20:10Z"
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+mock_roster_by_code = {
+    "mia": mock_rosters["MIA"],
+    "kc": {"athletes": []},
+    "hou": {"athletes": []},
+}
+
+fi.fetch_espn_injuries = lambda: mock_aggregate
+fi.fetch_espn_roster = lambda code: mock_roster_by_code.get(code.lower(), {"athletes": []})
+
+fi.sync_injuries_into_data(data, verbose=False)
+print(json.dumps({
+    "players": data["players"],
+    "depthCharts": data["depthCharts"],
+    "injuriesUpdated": data["injuriesUpdated"]
+}))
+`);
+
+// Hollywood Brown (playerId 0): aggregate Out applied to player and KC depth chart
+eq(test9Result.players[0].injury.status, 'OUT', 'Hollywood Brown receives OUT from aggregate feed');
+eq(
+  test9Result.players[0].injury.source,
+  'espn_injuries',
+  'Hollywood Brown injury source is espn_injuries',
+);
+eq(
+  test9Result.depthCharts.KC.wr.wr1[0].injury.status,
+  'OUT',
+  'KC depth chart preserves playerId 0 and receives OUT',
+);
+
+// Nico Collins: aggregate Active clears prior IR
+eq(test9Result.players[2].injury, null, 'Nico Collins prior IR cleared by aggregate Active status');
+eq(
+  test9Result.depthCharts.HOU.wr.wr1[0].injury,
+  null,
+  'HOU depth chart Nico Collins injury cleared to null',
+);
+
+// De'Von Achane: omitted from aggregate, roster injuries[] IR applied and overrides generic Day-To-Day
+assert(Boolean(test9Result.players[1].injury), 'Achane receives injury from roster fallback');
+eq(
+  test9Result.players[1].injury.status,
+  'IR',
+  'Achane roster injuries[] IR applied as canonical IR',
+);
+eq(test9Result.players[1].injury.code, 'IR', 'Achane injury code is IR');
+eq(test9Result.players[1].injury.source, 'espn_roster', 'Achane injury source is espn_roster');
+eq(
+  test9Result.depthCharts.MIA.rb[0].injury.status,
+  'IR',
+  'MIA depth chart Achane receives reconciled IR',
+);
+
+// --- Test 10: Sparse Same-Status Fallback Retains Details vs Status Change Discards Stale Details ---
+const test10Result = runPythonJson(`
+import json
+from scripts import fetch_injuries as fi
+
+data = {
+    "injuriesUpdated": "2026-10-01",
+    "players": [
+        {
+            "name": "Player Same",
+            "team": "MIA",
+            "pos": "RB",
+            "injury": {
+                "status": "IR",
+                "code": "IR",
+                "type": "Knee",
+                "detail": "Torn MCL",
+                "returnDate": "2026-11-15",
+                "shortComment": "Placed on IR",
+                "longComment": "Out 4-6 weeks",
+                "date": "2026-09-28T20:10Z",
+                "source": "espn_injuries",
+                "asOf": "2026-10-01T12:00:00Z"
+            }
+        },
+        # Player 1: Status changed Questionable -> IR (sparse roster fallback)
+        {
+            "name": "Player Changed",
+            "team": "MIA",
+            "pos": "WR",
+            "injury": {
+                "status": "QUESTIONABLE",
+                "code": "Q",
+                "type": "Hamstring",
+                "detail": "Mild strain",
+                "returnDate": "2026-10-18",
+                "shortComment": "Questionable for Sunday",
+                "longComment": "Limited in practice",
+                "date": "2026-10-09T10:00Z",
+                "source": "espn_injuries",
+                "asOf": "2026-10-01T12:00:00Z"
+            }
+        },
+        # Player 2: Prior IR, roster latest dated entry is Active -> cleared
+        {
+            "name": "Player Healed",
+            "team": "MIA",
+            "pos": "TE",
+            "injury": {
+                "status": "IR",
+                "code": "IR",
+                "date": "2026-09-20T10:00Z"
+            }
+        },
+        # Player 3: Prior IR, roster has unknown injuries[] entry + generic Active -> preserved!
+        {
+            "name": "Player Unknown Inj",
+            "team": "MIA",
+            "pos": "QB",
+            "injury": {
+                "status": "IR",
+                "code": "IR",
+                "date": "2026-09-20T10:00Z"
+            }
+        },
+        # Player 4: Aggregate has unknown status, roster has known IR -> roster IR applied!
+        {
+            "name": "Player Aggregate Unknown",
+            "team": "MIA",
+            "pos": "PK",
+            "injury": None
+        }
+    ],
+    "depthCharts": {}
+}
+
+# Aggregate has Player 4 with unknown status "Illness" (must not block roster fallback!)
+mock_aggregate = {
+    "injuries": [
+        {
+            "team": {"abbreviation": "MIA"},
+            "injuries": [
+                {
+                    "athlete": {"displayName": "Player Aggregate Unknown", "team": {"abbreviation": "MIA"}},
+                    "status": "Illness"
+                }
+            ]
+        }
+    ]
+}
+
+mock_roster_mia = {
+    "athletes": [
+        {
+            "items": [
+                {
+                    "displayName": "Player Same",
+                    "injuries": [{"status": "Injured Reserve", "date": "2026-10-11T12:00Z"}]
+                },
+                {
+                    "displayName": "Player Changed",
+                    "injuries": [{"status": "Injured Reserve", "date": "2026-10-11T12:00Z"}]
+                },
+                {
+                    "displayName": "Player Healed",
+                    "injuries": [
+                        {"status": "Injured Reserve", "date": "2026-09-20T10:00Z"},
+                        {"status": "Active", "date": "2026-10-11T12:00Z"}
+                    ]
+                },
+                {
+                    "displayName": "Player Unknown Inj",
+                    "status": {"name": "Active"},
+                    "injuries": [{"status": "Illness", "date": "2026-10-11T12:00Z"}]
+                },
+                {
+                    "displayName": "Player Aggregate Unknown",
+                    "injuries": [{"status": "Injured Reserve", "date": "2026-10-11T12:00Z"}]
+                }
+            ]
+        }
+    ]
+}
+
+fi.fetch_espn_injuries = lambda: mock_aggregate
+fi.fetch_espn_roster = lambda code: mock_roster_mia if code.lower() == "mia" else {"athletes": []}
+
+fi.sync_injuries_into_data(data, verbose=False)
+print(json.dumps(data["players"]))
+`);
+
+const playerSame = test10Result[0];
+eq(playerSame.injury.status, 'IR', 'Player Same confirmed as IR');
+eq(playerSame.injury.type, 'Knee', 'Sparse roster same-status retains existing type diagnosis');
+eq(playerSame.injury.detail, 'Torn MCL', 'Sparse roster same-status retains existing detail');
+eq(
+  playerSame.injury.returnDate,
+  '2026-11-15',
+  'Sparse roster same-status retains existing returnDate',
+);
+eq(
+  playerSame.injury.shortComment,
+  'Placed on IR',
+  'Sparse roster same-status retains existing comment',
+);
+eq(playerSame.injury.source, 'espn_roster', 'Player Same source updated to espn_roster');
+assert(
+  playerSame.injury.asOf !== '2026-10-01T12:00:00Z',
+  'Player Same asOf updated to fresh observation timestamp',
+);
+
+const playerChanged = test10Result[1];
+eq(playerChanged.injury.status, 'IR', 'Player Changed status updated to IR');
+eq(playerChanged.injury.type, '', 'Status change does not reuse stale diagnosis');
+eq(playerChanged.injury.detail, '', 'Status change does not reuse stale detail');
+eq(playerChanged.injury.returnDate, '', 'Status change does not reuse stale returnDate');
+eq(playerChanged.injury.shortComment, '', 'Status change does not reuse stale comment');
+eq(playerChanged.injury.source, 'espn_roster', 'Player Changed source updated to espn_roster');
+
+const playerHealed = test10Result[2];
+eq(playerHealed.injury, null, 'Latest Active entry in injuries[] clears prior IR');
+
+const playerUnknownInj = test10Result[3];
+assert(Boolean(playerUnknownInj.injury), 'Prior IR preserved when injuries[] has unknown entries');
+eq(
+  playerUnknownInj.injury.status,
+  'IR',
+  'Generic Active does not clear prior IR when injuries[] contains unknown entry',
+);
+
+const playerAggUnknown = test10Result[4];
+assert(
+  Boolean(playerAggUnknown.injury),
+  'Player with unknown aggregate status receives roster fallback',
+);
+eq(
+  playerAggUnknown.injury.status,
+  'IR',
+  'Roster IR resolved for player with unknown aggregate status',
+);
+
+// --- Test 11: Provider / Roster Failure Handling & Legacy asOf Retention (Parent IRC Directive) ---
+const test11Result = runPythonJson(`
+import json
+from scripts import fetch_injuries as fi
+
+data = {
+    "injuriesUpdated": "2026-10-01",
+    "players": [
+        # Player 0: MIA legacy player with date -> materializes old injuriesUpdated
+        {"name": "Legacy Player A", "team": "MIA", "pos": "RB", "injury": {
+            "status": "IR", "code": "IR", "date": "2026-09-25T10:00Z"
+        }},
+        # Player 1: KC active player -> aggregate confirms Out
+        {"name": "Active Player B", "team": "KC", "pos": "WR", "injury": None},
+        # Player 2: MIA WR Tyreek Hill (index 0 in depth chart WR1)
+        {"name": "Tyreek Hill", "team": "MIA", "pos": "WR", "injury": None},
+        # Player 3: MIA WR Jaylen Waddle (index 1 in depth chart WR2, but depth chart playerId was stale 2 pointing to Hill!)
+        {"name": "Jaylen Waddle", "team": "MIA", "pos": "WR", "injury": None},
+    ],
+    "depthCharts": {
+        "MIA": {
+            "wr": {
+                "wr1": [{"name": "Tyreek Hill", "playerId": 2, "espnId": "3116406", "injury": None}],
+                # Stale playerId: points to 2 (Tyreek Hill) instead of 3 (Jaylen Waddle)!
+                "wr2": [{"name": "Jaylen Waddle", "playerId": 2, "espnId": "4372016", "injury": None}],
+            }
+        }
+    }
+}
+
+mock_aggregate = {
+    "injuries": [
+        {
+            "team": {"abbreviation": "KC"},
+            "injuries": [
+                {
+                    "athlete": {"displayName": "Active Player B", "team": {"abbreviation": "KC"}},
+                    "status": "Out",
+                    "details": {"returnDate": "2026-10-18"}
+                }
+            ]
+        }
+    ]
+}
+
+# MIA roster fails; KC roster succeeds
+fi.fetch_espn_injuries = lambda: mock_aggregate
+fi.fetch_espn_roster = lambda code: None if code.lower() == "mia" else {"athletes": []}
+
+fi.sync_injuries_into_data(data, verbose=False)
+
+# Scenario B: Undated legacy record lacking asOf and no old injuriesUpdated (Parent IRC directive 2)
+undated_data = {
+    # note: NO injuriesUpdated in payload!
+    "players": [
+        {"name": "Undated Player", "team": "BUF", "injury": {"status": "IR", "code": "IR"}}
+    ],
+    "depthCharts": {}
+}
+
+fi.fetch_espn_injuries = lambda: {
+    "injuries": [
+        {
+            "team": {"abbreviation": "KC"},
+            "injuries": [{"athlete": {"displayName": "Other", "team": {"abbreviation": "KC"}}, "status": "Active"}]
+        }
+    ]
+}
+fi.fetch_espn_roster = lambda code: {"athletes": []}
+fi.sync_injuries_into_data(undated_data, verbose=False)
+
+# Scenario C: Stale depth chart playerId test after reorder
+stale_reorder_data = {
+    "players": [
+        {"name": "Tyreek Hill", "team": "MIA", "pos": "WR", "injury": None},
+        {"name": "Jaylen Waddle", "team": "MIA", "pos": "WR", "injury": None},
+    ],
+    "depthCharts": {
+        "MIA": {
+            "wr": {
+                "wr1": [{"name": "Tyreek Hill", "playerId": 0, "espnId": "3116406", "injury": None}],
+                # Stale playerId: 0 points to Tyreek Hill!
+                "wr2": [{"name": "Jaylen Waddle", "playerId": 0, "espnId": "4372016", "injury": None}],
+            }
+        }
+    }
+}
+
+fi.fetch_espn_injuries = lambda: {"injuries": []}
+fi.fetch_espn_roster = lambda code: {
+    "athletes": [
+        {"items": [
+            {"id": "4372016", "displayName": "Jaylen Waddle", "injuries": [{"status": "Out", "returnDate": "2026-10-18"}]}
+        ]}
+    ]
+} if code.lower() == "mia" else {"athletes": []}
+
+fi.sync_injuries_into_data(stale_reorder_data, verbose=False)
+
+# Scenario D: All providers fail -> existing state and injuriesUpdated preserved
+all_fail_data = {
+    "injuriesUpdated": "2026-10-01",
+    "players": [
+        {"name": "Preserved Player", "team": "DET", "injury": {"status": "IR", "code": "IR", "asOf": "2026-10-01T12:00:00Z"}}
+    ],
+    "depthCharts": {}
+}
+fi.fetch_espn_injuries = lambda: None
+fi.fetch_espn_roster = lambda code: None
+res_fail = fi.sync_injuries_into_data(all_fail_data, verbose=False)
+
+print(json.dumps({
+    "partial": {
+        "injuriesUpdated": data["injuriesUpdated"],
+        "playerA_injury": data["players"][0]["injury"],
+        "playerB_injury": data["players"][1]["injury"]
+    },
+    "undated": undated_data["players"][0]["injury"],
+    "stale_reorder": {
+        "hill_injury": stale_reorder_data["players"][0]["injury"],
+        "waddle_injury": stale_reorder_data["players"][1]["injury"],
+        "depth_wr1_injury": stale_reorder_data["depthCharts"]["MIA"]["wr"]["wr1"][0]["injury"],
+        "depth_wr2_injury": stale_reorder_data["depthCharts"]["MIA"]["wr"]["wr2"][0]["injury"],
+    },
+    "all_fail": {
+        "matched": res_fail,
+        "injuriesUpdated": all_fail_data["injuriesUpdated"],
+        "player_injury": all_fail_data["players"][0]["injury"]
+    }
+}))
+`);
+
+const partial = test11Result.partial;
+eq(partial.playerA_injury.status, 'IR', 'Failed MIA roster preserves Player A prior IR status');
+eq(
+  partial.playerA_injury.asOf,
+  '2026-10-01',
+  'Retained legacy record lacking asOf materializes asOf from old injuriesUpdated, not today',
+);
+assert(
+  partial.playerB_injury.asOf !== '2026-10-01',
+  'Freshly confirmed Player B receives today timestamp',
+);
+
+const undatedInj = test11Result.undated;
+eq(
+  undatedInj.asOf,
+  null,
+  'Undated retained legacy injury lacking asOf and old injuriesUpdated materializes asOf: None',
+);
+
+const staleReorder = test11Result.stale_reorder;
+eq(
+  staleReorder.hill_injury,
+  null,
+  'Stale depth chart playerId 0 does NOT assign Waddle injury to Hill',
+);
+assert(
+  Boolean(staleReorder.waddle_injury),
+  'Waddle receives injury despite stale depth playerId 0',
+);
+eq(staleReorder.waddle_injury.status, 'OUT', 'Waddle receives OUT');
+eq(staleReorder.depth_wr1_injury, null, 'Depth WR1 Hill injury remains null');
+assert(Boolean(staleReorder.depth_wr2_injury), 'Depth WR2 Waddle carries reconciled OUT injury');
+eq(staleReorder.depth_wr2_injury.status, 'OUT', 'Depth WR2 Waddle injury status is OUT');
+
+const allFail = test11Result.all_fail;
+eq(allFail.matched, 0, 'All-failed sync returns 0 matched');
+eq(allFail.injuriesUpdated, '2026-10-01', 'All-failed sync does not advance injuriesUpdated');
+eq(
+  allFail.player_injury.status,
+  'IR',
+  'All-failed sync completely preserves existing player injury',
+);
+
+// --- Test 12: Identity Collisions, Ambiguity Refusal & Cross-Team Isolation ---
+const test12Result = runPythonJson(`
+import json
+from scripts import fetch_injuries as fi
+
+data = {
+    "injuriesUpdated": "2026-10-01",
+    "players": [
+        {"name": "Josh Allen", "team": "BUF", "pos": "QB", "injury": None},
+        {"name": "Josh Allen", "team": "JAX", "pos": "DE", "injury": None},
+        {"name": "David Johnson", "team": "NYG", "pos": "RB", "injury": None},
+        {"name": "David Johnson", "team": "NYG", "pos": "CB", "injury": None},
+    ],
+    "depthCharts": {}
+}
+
+mock_aggregate = {
+    "injuries": [
+        {
+            "team": {"abbreviation": "BUF"},
+            "injuries": [
+                {
+                    "athlete": {"displayName": "Josh Allen", "team": {"abbreviation": "BUF"}},
+                    "status": "Questionable"
+                }
+            ]
+        },
+        {
+            "team": {"abbreviation": "NYG"},
+            "injuries": [
+                {
+                    "athlete": {"displayName": "David Johnson", "team": {"abbreviation": "NYG"}},
+                    "status": "Out"
+                }
+            ]
+        }
+    ]
+}
+
+fi.fetch_espn_injuries = lambda: mock_aggregate
+fi.fetch_espn_roster = lambda code: {"athletes": []}
+fi.sync_injuries_into_data(data, verbose=False)
+
+print(json.dumps(data["players"]))
+`);
+
+const bufAllen = test12Result[0];
+const jaxAllen = test12Result[1];
+eq(bufAllen.injury.status, 'QUESTIONABLE', 'BUF Josh Allen receives Questionable injury');
+eq(jaxAllen.injury, null, 'JAX Josh Allen untouched (no cross-team matching)');
+
+const nygJohnson1 = test12Result[2];
+const nygJohnson2 = test12Result[3];
+eq(
+  nygJohnson1.injury,
+  null,
+  'Ambiguous NYG David Johnson (RB) refused without unique position match',
+);
+eq(
+  nygJohnson2.injury,
+  null,
+  'Ambiguous NYG David Johnson (CB) refused without unique position match',
+);
+
+// --- Test 13: Actual Offline Ranking Updater Last-Good Retention (Contract B & R2) ---
+const offlineUpdaterFixtureDir = mkdtempSync(join(tmpdir(), 'fantasy-drafter-updater-offline-'));
+try {
+  const mockEcrCsv = `player,pos,team,bye,page_type,ecr
+Alpha RB,RB,DET,6,redraft-overall,1.0
+Beta WR,WR,DET,6,redraft-overall,2.0
+`;
+  const mockValuesCsv = `player,age,draft_year,ecr_1qb,ecr_2qb
+Alpha RB,24.0,2023,1.0,1.0
+Beta WR,25.0,2022,2.0,2.0
+`;
+  const mockSheetCsv = `Col0,Col1,Col2,Col3,Col4,Col5,Col6,Col7,Col8,Col9,Col10,Col11,Col12,Col13,Col14,Col15,Col16,Col17,Col18
+header,,,,,,,,,,,,,,,,,,
+Alpha RB,RB,DET,,,,,,,,,100,50,,,,,,,
+Beta WR,WR,DET,,,,,,,,,90,45,,,,,,,
+`;
+
+  const existingDataset = {
+    generated: '2026-10-01',
+    injuriesUpdated: '2026-10-05',
+    players: [
+      {
+        name: 'Alpha RB',
+        pos: 'RB',
+        team: 'DET',
+        bye: 6,
+        dynSF: 1.0,
+        dyn1QB: 1.0,
+        redraft: 1.0,
+        injury: {
+          status: 'IR',
+          code: 'IR',
+          type: 'Knee',
+          detail: 'Meniscus',
+          returnDate: '2026-11-01',
+          source: 'espn_injuries',
+          asOf: '2026-10-05T14:30:00Z',
+        },
+      },
+      {
+        name: 'Beta WR',
+        pos: 'WR',
+        team: 'DET',
+        bye: 6,
+        dynSF: 2.0,
+        dyn1QB: 2.0,
+        redraft: 2.0,
+        injury: null,
+      },
+    ],
+    schedules: {},
+    byes: { DET: 6 },
+    depthCharts: {
+      DET: {
+        rb: [{ name: 'Alpha RB', rank: 1, playerId: 0, espnId: '99901', injury: null }],
+        wr: { wr1: [{ name: 'Beta WR', rank: 1, playerId: 1, espnId: '99902', injury: null }] },
+      },
+    },
+  };
+
+  const ecrPath = join(offlineUpdaterFixtureDir, 'ecr.csv');
+  const valPath = join(offlineUpdaterFixtureDir, 'val.csv');
+  const sheetPath = join(offlineUpdaterFixtureDir, 'sheet.csv');
+  const outJsPath = join(offlineUpdaterFixtureDir, 'players-data.js');
+  const outJsonPath = join(offlineUpdaterFixtureDir, 'players-data.json');
+
+  writeFileSync(ecrPath, mockEcrCsv, 'utf-8');
+  writeFileSync(valPath, mockValuesCsv, 'utf-8');
+  writeFileSync(sheetPath, mockSheetCsv, 'utf-8');
+  writeFileSync(
+    outJsPath,
+    `window.DRAFT_DATA = ${JSON.stringify(existingDataset, null, 1)};`,
+    'utf-8',
+  );
+
+  const updateScript = join('scripts', 'update_rankings.py');
+  const offlineBootstrap = `
+import os, runpy, sys, urllib.request
+attempts = []
+def forbid_transport(url, *args, **kwargs):
+    attempts.append(str(url))
+    raise RuntimeError("Offline updater must not call external transport")
+script = sys.argv[1]
+sys.argv = sys.argv[1:]
+sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
+import espn_client
+espn_client.fetch_espn_json = forbid_transport
+urllib.request.urlopen = forbid_transport
+runpy.run_path(script, run_name="__main__")
+assert not attempts, f"Offline updater attempted external requests: {attempts}"
+`;
+  const updateProc = spawnSync(
+    'python',
+    [
+      '-c',
+      offlineBootstrap,
+      updateScript,
+      '--offline',
+      '--ecr-source',
+      ecrPath,
+      '--values-source',
+      valPath,
+      '--sheet-source',
+      sheetPath,
+      '--out-js',
+      outJsPath,
+      '--out-json',
+      outJsonPath,
+    ],
+    { encoding: 'utf-8' },
+  );
+
+  eq(updateProc.status, 0, `update_rankings.py --offline succeeds (${updateProc.stderr || ''})`);
+
+  const updatedJson = JSON.parse(readFileSync(outJsonPath, 'utf-8'));
+  eq(updatedJson.injuriesUpdated, '2026-10-05', 'Offline updater preserves prior injuriesUpdated');
+
+  const rebuiltAlpha = updatedJson.players.find((p) => p.name === 'Alpha RB');
+  assert(Boolean(rebuiltAlpha), 'Rebuilt Alpha RB present in output');
+  assert(Boolean(rebuiltAlpha.injury), 'Rebuilt Alpha RB retains injury record');
+  eq(rebuiltAlpha.injury.status, 'IR', 'Alpha RB retained status is IR');
+  eq(rebuiltAlpha.injury.asOf, '2026-10-05T14:30:00Z', 'Alpha RB retained asOf is preserved');
+  eq(rebuiltAlpha.injury.source, 'espn_injuries', 'Alpha RB retained source is preserved');
+  eq(rebuiltAlpha.injury.returnDate, '2026-11-01', 'Alpha RB retained returnDate is preserved');
+
+  const rebuiltBeta = updatedJson.players.find((p) => p.name === 'Beta WR');
+  assert(Boolean(rebuiltBeta), 'Rebuilt Beta WR present in output');
+  eq(rebuiltBeta.injury, null, 'Beta WR injury remains null');
+
+  const detRbAth = updatedJson.depthCharts?.DET?.rb?.[0];
+  assert(Boolean(detRbAth), 'Depth chart DET rb exists');
+  assert(Boolean(detRbAth.injury), 'Depth chart DET rb carries over reconciled injury');
+  eq(detRbAth.injury.status, 'IR', 'Depth chart DET rb injury status is IR');
+} finally {
+  rmSync(offlineUpdaterFixtureDir, { recursive: true, force: true });
 }
 
 const success = finishSuite('Data Pipeline & Ingestion');

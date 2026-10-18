@@ -772,23 +772,17 @@ print(json.dumps(results))
 
   eq(
     resR01.c3_stale_out.status,
-    null,
-    'R01: Stale OUT does not acquire dated confidence (status is null)',
+    'OUT',
+    'R01: Stale OUT remains a warning rather than implying recovery',
   );
   eq(
     resR01.c3_stale_out.conf,
-    'none',
-    'R01: Stale OUT returns confidence none when no roster/feed present',
-  );
-  eq(
-    resR01.c3_stale_out.date_global,
-    '2026-10-09T12:00:00Z',
-    'R01: Stale dataset publishes its date to module state',
+    'roster_unconfirmed',
+    'R01: Stale injury does not acquire current dated confidence',
   );
 
-  eq(resR01.c4_absent_date.status, null, 'R01: Absent date field returns status null');
-  eq(resR01.c4_absent_date.conf, 'none', 'R01: Absent date field returns confidence none');
-  eq(resR01.c4_absent_date.date_global, null, 'R01: Absent date field sets global date to None');
+  eq(resR01.c4_absent_date.status, 'OUT', 'R01: Undated injury remains a warning');
+  eq(resR01.c4_absent_date.conf, 'roster_unconfirmed', 'R01: Undated injury remains unconfirmed');
 
   eq(resR01.c5_absent_file.status, null, 'R01: Absent file returns status null');
   eq(resR01.c5_absent_file.conf, 'none', 'R01: Absent file returns confidence none');
@@ -1148,13 +1142,26 @@ finally:
       `
   const fs = require('fs');
   const vm = require('vm');
-  const sandbox = { window: {}, globalThis: {}, localStorage: { getItem: () => null, setItem: () => {} } };
+  const draftLogic = require('./draft-logic.js');
+  const sandbox = {
+    ...draftLogic,
+    normalizeInjuryStatus: draftLogic.normalizeInjuryStatus,
+    getInjuryAdjustment: draftLogic.getInjuryAdjustment,
+    STATUS_CODE_MAP: draftLogic.STATUS_CODE_MAP,
+    window: {},
+    globalThis: {},
+    localStorage: { getItem: () => null, setItem: () => {} },
+  };
+  sandbox.window = sandbox;
+  sandbox.global = sandbox;
+  sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
+  const codeDraftLogic = fs.readFileSync('draft-logic.js', 'utf8');
+  vm.runInContext(codeDraftLogic, sandbox);
   const codeState = fs.readFileSync('js/roster-manager-state.js', 'utf8');
   vm.runInContext(codeState, sandbox);
   const codeUi = fs.readFileSync('js/roster-manager-ui.js', 'utf8');
   vm.runInContext(codeUi, sandbox);
-
   const state = sandbox.window.inSeasonState;
   const mgr = sandbox.window.inSeasonManager;
   console.log(JSON.stringify({
@@ -3148,6 +3155,384 @@ print(json.dumps({
       res11.r16b_guid_revised,
       'R16b: Revised publisher GUID updates headline and reconciles player association',
     );
+
+    // 17. Spec C: Valuation Invariance, Stale AsOf Confidence, Roster Merging, Power Rankings, and Hazard Coverage
+    const { dir: tempDirSpecC, cleanup: cleanupTempDirSpecC } =
+      createTempFixture('fantasy-spec-c-mgr-');
+    try {
+      const specCScript = `
+import json, sys, os, datetime
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+# Fixed clock to prevent current-day derived drift
+class FixedDateTime(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        dt = datetime.datetime(2026, 10, 11, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        if tz is not None:
+            return dt.astimezone(tz)
+        return dt
+
+datetime.datetime = FixedDateTime
+
+db = os.environ["TEST_DB_SPEC_C"]
+mgr.init_db(db)
+
+# Controlled transports: mock projection context and seed sentinel log row to prevent live fetches
+mgr.get_weekly_projection_context = lambda league, week=None, db_path=db: {
+    'status': 'unavailable',
+    'reason': 'TEST_MOCK',
+    'projections_by_player_id': {},
+    'season': '2026',
+    'week': 1,
+}
+conn = mgr.get_db_connection(db)
+conn.execute("""
+    INSERT INTO player_game_logs (season, week, player_id, player_name, pos, team, opp, updated_at)
+    VALUES (2026, 1, 'sentinel_pid', 'Sentinel Player', 'RB', 'BUF', 'MIA', '2026-10-11T12:00:00Z')
+""")
+conn.commit()
+conn.close()
+
+fixed_as_of = datetime.date(2026, 10, 11)
+
+# 1. Valuation Duration, Dynasty Quarter Rule, and Source Rank Invariance
+p_healthy = {'name': 'Elite Healthy', 'pos': 'WR', 'dynSF': 1, 'dyn1QB': 1, 'red_1qb_ppr': 1, 'redraft': 1}
+p_out_1wk = {'name': 'Elite Out 1Wk', 'pos': 'WR', 'dynSF': 1, 'red_1qb_ppr': 1, 'injury': {'status': 'OUT', 'returnDate': '2026-10-18'}}
+p_ir_4wk = {'name': 'Elite IR 4Wk', 'pos': 'WR', 'dynSF': 1, 'red_1qb_ppr': 1, 'red_1qb_std': 1, 'injury': {'status': 'IR', 'returnDate': '2026-11-08'}}
+p_absurd = {'name': 'Elite Absurd', 'pos': 'WR', 'dynSF': 1, 'red_1qb_ppr': 1, 'injury': {'status': 'IR', 'returnDate': '2028-10-11'}}
+p_malformed = {'name': 'Elite Malformed', 'pos': 'WR', 'dynSF': 1, 'red_1qb_ppr': 1, 'injury': {'status': 'OUT', 'returnDate': 'invalid-date'}}
+p_past = {'name': 'Elite Past', 'pos': 'WR', 'dynSF': 1, 'red_1qb_ppr': 1, 'injury': {'status': 'IR', 'returnDate': '2025-01-01'}}
+
+h_red_rank, h_red_score = mgr.calculate_player_rank_and_score(p_healthy, 'red_ppr', as_of=fixed_as_of)
+h_dyn_rank, h_dyn_score = mgr.calculate_player_rank_and_score(p_healthy, 'dyn_sf', as_of=fixed_as_of)
+
+out_red_rank, out_red_score = mgr.calculate_player_rank_and_score(p_out_1wk, 'red_ppr', as_of=fixed_as_of)
+out_dyn_rank, out_dyn_score = mgr.calculate_player_rank_and_score(p_out_1wk, 'dyn_sf', as_of=fixed_as_of)
+
+ir_red_rank, ir_red_score = mgr.calculate_player_rank_and_score(p_ir_4wk, 'red_ppr', as_of=fixed_as_of)
+ir_dyn_rank, ir_dyn_score = mgr.calculate_player_rank_and_score(p_ir_4wk, 'dyn_sf', as_of=fixed_as_of)
+
+absurd_red_rank, absurd_red_score = mgr.calculate_player_rank_and_score(p_absurd, 'red_ppr', as_of=fixed_as_of)
+absurd_dyn_rank, absurd_dyn_score = mgr.calculate_player_rank_and_score(p_absurd, 'dyn_sf', as_of=fixed_as_of)
+
+mal_red_rank, mal_red_score = mgr.calculate_player_rank_and_score(p_malformed, 'red_ppr', as_of=fixed_as_of)
+past_red_rank, past_red_score = mgr.calculate_player_rank_and_score(p_past, 'red_ppr', as_of=fixed_as_of)
+
+# Format alias checks
+alias_dyn_1qb_r, alias_dyn_1qb_s = mgr.calculate_player_rank_and_score(p_ir_4wk, 'dyn_1qb', as_of=fixed_as_of)
+alias_sf_r, alias_sf_s = mgr.calculate_player_rank_and_score(p_ir_4wk, 'sf', as_of=fixed_as_of)
+alias_red_half_r, alias_red_half_s = mgr.calculate_player_rank_and_score(p_ir_4wk, 'red_half', as_of=fixed_as_of)
+alias_red_std_r, alias_red_std_s = mgr.calculate_player_rank_and_score(p_ir_4wk, 'red_std', as_of=fixed_as_of)
+
+# 2. Resolver: Feed Clearing, Per-Record asOf Dated Confidence, and Stale Warning Retention
+players_json_file = os.path.join(os.environ["TEMP_DIR_SPEC_C"], "spec_c_players.json")
+def load_isolated_players(player_list, injuries_updated_val="2026-10-11T12:00:00Z"):
+    payload = {
+        "players": player_list,
+        "injuriesUpdated": injuries_updated_val,
+    }
+    with open(players_json_file, "w") as f:
+        json.dump(payload, f)
+    mgr.PLAYERS_JSON = players_json_file
+    mgr.invalidate_player_dataset()
+    mgr.load_players_data()
+master_resolver_mock = [
+    {'name': 'Stale IR Player', 'pos': 'RB', 'injury': {'status': 'IR', 'asOf': '2026-10-10T10:00:00Z'}},
+    {'name': 'Fresh IR Player', 'pos': 'RB', 'injury': {'status': 'IR', 'asOf': '2026-10-11T10:00:00Z'}},
+    {'name': 'Legacy Player', 'pos': 'RB', 'injury': {'status': 'OUT'}}, # no asOf
+    {'name': 'Undated IR Player', 'pos': 'RB', 'injury': {'status': 'IR', 'asOf': None}},
+]
+load_isolated_players(master_resolver_mock)
+
+# Resolver cases
+# A) Feed healthy clears master injury
+feed_cleared_st, feed_cleared_conf = mgr.resolve_player_injury_status(
+    {'name': 'Fresh IR Player'}, proj_row={'player': {'injury_status': 'Active'}}
+)
+# B) Feed injury is authoritative
+feed_inj_st, feed_inj_conf = mgr.resolve_player_injury_status(
+    {'name': 'Elite Healthy'}, proj_row={'player': {'injury_status': 'Questionable'}}
+)
+# C) Same-day asOf has 'dated' confidence
+fresh_st, fresh_conf = mgr.resolve_player_injury_status({'name': 'Fresh IR Player'})
+# D) Stale asOf (yesterday) with top-level today is 'roster_unconfirmed' (warning preserved, NOT dated, NOT cleared)
+stale_st, stale_conf = mgr.resolve_player_injury_status({'name': 'Stale IR Player'})
+# E) Legacy record without asOf inherits top-level today as 'dated'
+legacy_st, legacy_conf = mgr.resolve_player_injury_status({'name': 'Legacy Player'})
+undated_st, undated_conf = mgr.resolve_player_injury_status({'name': 'Undated IR Player'})
+
+# 3. Power Rankings Zero-score Preservation
+mgr.save_league(
+    'lg_power_test', 'manual', 'Power Test League',
+    settings={'leagueType': 'dynasty', 'roster_positions': ['WR', 'WR']},
+    my_team_id='tm_power', db_path=db
+)
+mgr.save_roster_snapshots(
+    'lg_power_test',
+    [{
+        'team_id': 'tm_power',
+        'starters': [
+            {'name': 'Zero Score WR', 'pos': 'WR', 'dynSF': 301}, # rank 301 -> score 0.0
+            {'name': 'Custom WR', 'pos': 'WR', 'score': 45.0}, # unranked with explicit score 45.0
+        ],
+        'bench': [
+            {'name': 'Bench WR Weak', 'pos': 'WR', 'dynSF': 250},
+        ]
+    }],
+    snapshot_date='2026-10-11', db_path=db
+)
+power_data = mgr.get_league_power_rankings('lg_power_test', db_path=db)
+tm_eval = power_data['teams'][0] if power_data.get('teams') else {}
+
+# 4. Team View Roster Merging without Incidental Null Erasing Known Injury & Fantasy IR Non-Inference
+mgr.save_league(
+    'lg_team_view_test', 'manual', 'Team View Test League',
+    settings={'leagueType': 'dynasty', 'roster_positions': ['RB', 'RB']},
+    my_team_id='tm_view', db_path=db
+)
+# Master has known injury for 'Roster Null Player' with rich diagnosis details
+master_team_view = [
+    {
+        'name': 'Roster Null Player',
+        'pos': 'RB',
+        'team': 'SF',
+        'dynSF': 50,
+        'injury': {
+            'status': 'OUT',
+            'type': 'Hamstring',
+            'detail': 'Grade 2 strain',
+            'shortComment': 'Expected out 1 week',
+            'returnDate': '2026-10-18',
+            'asOf': '2026-10-11T10:00:00Z',
+        }
+    },
+    {
+        'name': 'Active Roster Player',
+        'pos': 'RB',
+        'team': 'SF',
+        'dynSF': 45,
+        'injury': {
+            'status': 'IR',
+            'returnDate': '2026-10-18',
+            'asOf': '2026-10-10T10:00:00Z', # yesterday stale master IR
+        }
+    },
+    {'name': 'Healthy Slot IR', 'pos': 'RB', 'team': 'SF', 'dynSF': 60},
+    {'name': 'Bench PUP Player', 'pos': 'RB', 'team': 'SF', 'dynSF': 70, 'injury': {'status': 'PUP'}},
+    {'name': 'Healthy Bench RB', 'pos': 'RB', 'team': 'SF', 'dynSF': 55},
+]
+load_isolated_players(master_team_view)
+
+mgr.save_roster_snapshots(
+    'lg_team_view_test',
+    [{
+        'team_id': 'tm_view',
+        'starters': [
+            {'name': 'Roster Null Player', 'pos': 'RB', 'team': 'SF', 'injury': None}, # incidental null on roster
+            {'name': 'Active Roster Player', 'pos': 'RB', 'team': 'SF', 'dynSF': 999, 'injury': {'status': 'Active'}}, # explicit Active + stale roster rank 999
+        ],
+        'bench': [
+            {'name': 'Bench PUP Player', 'pos': 'RB', 'team': 'SF'}, # Bench PUP has real team SF
+            {'name': 'Healthy Bench RB', 'pos': 'RB', 'team': 'SF'},
+        ],
+        'ir': [
+            {'name': 'Healthy Slot IR', 'pos': 'RB', 'team': 'SF', 'slot': 'IR', 'lineupSlot': 'IR'}, # fantasy IR slot but no medical injury
+        ]
+    }],
+    snapshot_date='2026-10-11', db_path=db
+)
+tv_data = mgr.get_team_view_data('lg_team_view_test', db_path=db)
+tv_starter_null = next((s for s in tv_data.get('starters', []) if s.get('name') == 'Roster Null Player'), {})
+tv_starter_active = next((s for s in tv_data.get('starters', []) if s.get('name') == 'Active Roster Player'), {})
+tv_ir = tv_data['ir'][0] if tv_data.get('ir') else {}
+
+# 5. Dossier get_player_details structured metadata
+dossier_data = mgr.get_player_details('Roster Null Player', db_path=db)
+dossier_player = dossier_data.get('player', {})
+
+print(json.dumps({
+    'val': {
+        'h_red_rank': h_red_rank, 'h_red_score': h_red_score,
+        'h_dyn_rank': h_dyn_rank, 'h_dyn_score': h_dyn_score,
+        'out_red_rank': out_red_rank, 'out_red_score': out_red_score,
+        'out_dyn_rank': out_dyn_rank, 'out_dyn_score': out_dyn_score,
+        'ir_red_rank': ir_red_rank, 'ir_red_score': ir_red_score,
+        'ir_dyn_rank': ir_dyn_rank, 'ir_dyn_score': ir_dyn_score,
+        'absurd_red_score': absurd_red_score,
+        'absurd_dyn_score': absurd_dyn_score,
+        'mal_red_score': mal_red_score,
+        'past_red_score': past_red_score,
+        'alias_dyn_1qb_s': alias_dyn_1qb_s,
+        'alias_sf_s': alias_sf_s,
+        'alias_red_half_s': alias_red_half_s,
+        'alias_red_std_s': alias_red_std_s,
+    },
+    'res': {
+        'feed_cleared_st': feed_cleared_st, 'feed_cleared_conf': feed_cleared_conf,
+        'feed_inj_st': feed_inj_st, 'feed_inj_conf': feed_inj_conf,
+        'fresh_st': fresh_st, 'fresh_conf': fresh_conf,
+        'stale_st': stale_st, 'stale_conf': stale_conf,
+        'legacy_st': legacy_st, 'legacy_conf': legacy_conf,
+        'undated_st': undated_st, 'undated_conf': undated_conf,
+    },
+    'power': {
+        'starter_score': tm_eval.get('starter_score'),
+        'pos_totals_wr': tm_eval.get('pos_totals', {}).get('WR'),
+    },
+    'tv': {
+        'starter_has_injury': tv_starter_null.get('injury') is not None,
+        'starter_injury_status': tv_starter_null.get('injury', {}).get('status') if isinstance(tv_starter_null.get('injury'), dict) else None,
+        'starter_adjustment': tv_starter_null.get('injury_adjustment'),
+        'active_starter_rank': tv_starter_active.get('rank'),
+        'active_starter_has_hazard': any(h.get('starter_player') == 'Active Roster Player' for h in tv_data.get('start_sit_advice', [])),
+        'ir_has_injury': tv_ir.get('injury') is not None,
+        'hazard_count': len(tv_data.get('start_sit_advice', [])),
+        'hazard_starters': [h.get('starter_player') for h in tv_data.get('start_sit_advice', [])],
+        'hazard_bench': tv_data.get('start_sit_advice', [])[0].get('bench_player') if tv_data.get('start_sit_advice') else None,
+    },
+    'dossier': {
+        'injury_status': dossier_player.get('injury', {}).get('status') if isinstance(dossier_player.get('injury'), dict) else None,
+        'injury_code': dossier_player.get('injury', {}).get('code') if isinstance(dossier_player.get('injury'), dict) else None,
+        'injury_type': dossier_player.get('injury', {}).get('type') if isinstance(dossier_player.get('injury'), dict) else None,
+        'injury_detail': dossier_player.get('injury', {}).get('detail') if isinstance(dossier_player.get('injury'), dict) else None,
+    }
+}))
+`;
+
+      const specCRes = runPythonJson(specCScript, {
+        env: {
+          TEST_DB_SPEC_C: join(tempDirSpecC, 'spec_c.db'),
+          TEMP_DIR_SPEC_C: tempDirSpecC,
+        },
+      });
+
+      const v = specCRes.val;
+      // Valuation Duration, Dynasty Quarter Rule, and Source Rank Invariance
+      eq(v.h_red_rank, 1.0, 'Healthy redraft rank is 1.0');
+      eq(v.h_red_score, 100.0, 'Healthy redraft score is 100.0');
+      eq(v.h_dyn_rank, 1.0, 'Healthy dynasty rank is 1.0');
+      eq(v.h_dyn_score, 100.0, 'Healthy dynasty score is 100.0');
+
+      eq(v.out_red_rank, 1.0, '1-week OUT redraft source rank is invariant at 1.0');
+      eq(v.out_red_score, 95.0, '1-week OUT redraft score is 95.0 (5% penalty)');
+      eq(v.out_dyn_rank, 1.0, '1-week OUT dynasty source rank is invariant at 1.0');
+      eq(v.out_dyn_score, 98.8, '1-week OUT dynasty score is 98.8 (1.25% penalty)');
+
+      eq(v.ir_red_rank, 1.0, '4-week IR redraft source rank is invariant at 1.0');
+      eq(v.ir_red_score, 80.0, '4-week IR redraft score is 80.0 (20% penalty)');
+      eq(v.ir_dyn_rank, 1.0, '4-week IR dynasty source rank is invariant at 1.0');
+      eq(v.ir_dyn_score, 95.0, '4-week IR dynasty score is 95.0 (5% penalty)');
+      eq(
+        100.0 - v.ir_dyn_score,
+        (100.0 - v.ir_red_score) * 0.25,
+        '4-week IR dynasty reduction is exactly 25% of redraft reduction',
+      );
+
+      eq(v.absurd_red_score, 50.0, 'Future absurd date caps redraft penalty at 50% (score 50.0)');
+      eq(v.absurd_dyn_score, 87.5, 'Future absurd date caps dynasty penalty at 12.5% (score 87.5)');
+      eq(
+        v.mal_red_score,
+        95.0,
+        'Malformed date defaults to OUT status assumption (1 week, score 95.0)',
+      );
+      eq(
+        v.past_red_score,
+        80.0,
+        'Past date defaults to IR status assumption (4 weeks, score 80.0)',
+      );
+
+      eq(v.alias_dyn_1qb_s, 95.0, 'dyn_1qb alias receives dynasty penalty');
+      eq(v.alias_sf_s, 95.0, 'sf alias receives dynasty penalty');
+      eq(v.alias_red_half_s, 80.0, 'red_half alias receives redraft penalty');
+      eq(v.alias_red_std_s, 80.0, 'red_std alias receives redraft penalty');
+
+      // Resolver: Clearing, Stale asOf, and Legacy
+      const r = specCRes.res;
+      eq(r.feed_cleared_st, null, 'Explicit Active in feed clears injury to None');
+      eq(r.feed_cleared_conf, 'feed', 'Feed clearing has feed confidence');
+      eq(r.feed_inj_st, 'QUESTIONABLE', 'Feed injury recognized as canonical QUESTIONABLE');
+      eq(r.feed_inj_conf, 'feed', 'Feed injury has feed confidence');
+      eq(r.fresh_st, 'IR', 'Same-day asOf recognized as IR');
+      eq(r.fresh_conf, 'dated', 'Same-day asOf has dated confidence');
+      eq(r.stale_st, 'IR', 'Stale asOf (yesterday) preserves injury warning as IR');
+      eq(
+        r.stale_conf,
+        'roster_unconfirmed',
+        'Stale asOf demoted to roster_unconfirmed warning despite top-level today',
+      );
+      eq(r.legacy_st, 'OUT', 'Legacy record without asOf preserves OUT');
+      eq(r.legacy_conf, 'dated', 'Legacy record uses top-level date as dated');
+      eq(r.undated_st, 'IR', 'Unknown observation age preserves the IR warning');
+      eq(
+        r.undated_conf,
+        'roster_unconfirmed',
+        'Null asOf cannot borrow a newer overall observation date',
+      );
+
+      // Power Rankings Zero-score Preservation
+      const p = specCRes.power;
+      eq(
+        p.starter_score,
+        45.0,
+        'Zero-score WR (rank 301, sc=0.0) contributes 0.0 without resurrection, + 45.0 custom = 45.0',
+      );
+      eq(
+        p.pos_totals_wr,
+        53.5,
+        'Position total includes 45.0 starters + 8.5 bench (17.0 * 0.5) = 53.5',
+      );
+
+      // Team View Roster Merging & Non-Inference
+      const tv = specCRes.tv;
+      eq(
+        tv.starter_has_injury,
+        true,
+        'Master injury preserved when roster injury is incidentally null',
+      );
+      eq(tv.starter_injury_status, 'OUT', 'Master OUT status retained on enriched roster player');
+      eq(
+        tv.starter_adjustment.status,
+        'OUT',
+        'injury_adjustment attached to enriched roster player',
+      );
+      eq(tv.ir_has_injury, false, 'Fantasy IR slot alone does not fabricate medical injury');
+      eq(
+        tv.hazard_count,
+        1,
+        'Only genuine unavailable starter triggers lineup hazard; active starter does not',
+      );
+      eq(
+        tv.hazard_starters,
+        ['Roster Null Player'],
+        'Hazard card identifies injured starter, active starter omitted',
+      );
+      eq(
+        tv.active_starter_has_hazard,
+        false,
+        'Explicit roster Active overrides stale master IR; no hazard produced',
+      );
+      eq(
+        tv.active_starter_rank,
+        45.0,
+        'Master source rank 45.0 takes precedence over stale roster rank 999',
+      );
+      eq(
+        tv.hazard_bench,
+        'Healthy Bench RB',
+        'Healthy bench replaces injured starter; PUP bench excluded',
+      );
+
+      // Dossier get_player_details diagnosis preservation
+      const d = specCRes.dossier;
+      eq(d.injury_status, 'OUT', 'Dossier returns canonical OUT status');
+      eq(d.injury_code, 'O', 'Dossier attaches canonical O code');
+      eq(d.injury_type, 'Hamstring', 'Dossier preserves injury type detail');
+      eq(d.injury_detail, 'Grade 2 strain', 'Dossier preserves detailed diagnosis');
+    } finally {
+      cleanupTempDirSpecC();
+    }
   } finally {
     cleanupTempDirPhase3();
   }

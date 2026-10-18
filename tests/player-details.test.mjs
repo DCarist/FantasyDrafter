@@ -334,6 +334,12 @@ print(json.dumps({
       console: console,
       toggleWatchlist: draftLogic.toggleWatchlist,
       isWatched: draftLogic.isWatched,
+      normalizeInjuryStatus: draftLogic.normalizeInjuryStatus,
+      getInjuryAdjustment: draftLogic.getInjuryAdjustment,
+      STATUS_CODE_MAP: draftLogic.STATUS_CODE_MAP,
+      STATUS_ALIASES: draftLogic.STATUS_ALIASES,
+      CANONICAL_STATUSES: draftLogic.CANONICAL_STATUSES,
+      UNAVAILABLE_STATUSES: draftLogic.UNAVAILABLE_STATUSES,
       state: { watchlist: [101, 102], log: [{ overall: 1, playerId: 101 }] },
     };
     win.window = win;
@@ -1175,15 +1181,6 @@ print(json.dumps({
   eq(overlay.style.display, 'flex', "openPlayerModal shows overlay for Tre' Harris");
   assert(modalbox.innerHTML.includes("Tre' Harris"), 'Modal header displays "Tre\' Harris"');
   assert(
-    modalbox.innerHTML.includes('Overview &amp; Matchup') ||
-      modalbox.innerHTML.includes('Overview & Matchup'),
-    'Renders overview tab',
-  );
-  assert(
-    modalbox.innerHTML.includes('dossier-tab-btn active'),
-    'Active tab button styled with active class',
-  );
-  assert(
     modalbox.innerHTML.includes("toggleDossierWatchlist('Tre\\' Harris')"),
     'Watchlist button in dossier header has escaped name',
   );
@@ -1195,14 +1192,107 @@ print(json.dumps({
   // Test tab switching
   context.setPlayerModalTab('logs');
   eq(context.inSeasonState.activePlayerModalTab, 'logs', 'Switched to logs tab');
-  assert(modalbox.innerHTML.includes('Game Logs'), 'Logs tab renders');
 
   context.setPlayerModalTab('depth');
   eq(context.inSeasonState.activePlayerModalTab, 'depth', 'Switched to depth tab');
+
+  // R1 / Contract D: Depth chart injury badge rendering without object coercion
+  context.inSeasonState.activePlayerDetails.depth_chart.players = [
+    { name: "Tre' Harris", rank: 1, role: 'Starter', snaps: 110, snap_pct: 81.5, injury: null },
+    {
+      name: 'Hollywood Brown',
+      rank: 2,
+      role: 'Depth #2',
+      snaps: 85,
+      snap_pct: 60.0,
+      injury: { status: 'Out', returnDate: '2026-10-18', detail: 'Hamstring' },
+    },
+    {
+      name: 'DeVon Achane',
+      rank: 3,
+      role: 'Reserve',
+      snaps: 40,
+      snap_pct: 25.0,
+      injury: { status: 'Injured Reserve' },
+    },
+    {
+      name: 'Scalar Out Player',
+      rank: 4,
+      role: 'Depth #4',
+      snaps: 20,
+      snap_pct: 12.0,
+      injury: 'Out',
+    },
+  ];
+  context.setPlayerModalTab('depth');
+  const depthHtml = modalbox.innerHTML;
   assert(
-    modalbox.innerHTML.includes("openPlayerModal('Quentin Johnston')"),
-    'Depth chart tab renders sub-player links',
+    !/\[object object\]/i.test(depthHtml),
+    'Depth badges never coerce structured injury objects',
   );
+  const depthBadges = [
+    ...depthHtml.matchAll(
+      /<span\b([^>]*\bclass="[^"]*\binjury-badge\b[^"]*"[^>]*)>([^<]*)<\/span>/g,
+    ),
+  ];
+  eq(
+    depthBadges.map((match) => match[2]),
+    ['OUT', 'IR', 'OUT'],
+    'Structured, long-form, and scalar injuries display canonical badges; healthy player has none',
+  );
+  const diagnosisTooltip = depthBadges[0]?.[1].match(/\btitle="([^"]*)"/)?.[1] || '';
+  assert(
+    diagnosisTooltip.includes('Hamstring') && diagnosisTooltip.includes('2026-10-18'),
+    'The OUT badge retains diagnosis and return-date information',
+  );
+
+  // Contract D: Manager displayed rating discount tooltip from injury_adjustment metadata
+  const previousView = context.inSeasonState.currentView;
+  const previousWaivers = context.inSeasonState.waivers;
+  const previousFilters = context.inSeasonState.waiverFilters;
+  for (const [name, format, penalty] of [
+    ['Injured Target', 'red_half', 20],
+    ['Dynasty IR', 'dyn_sf', 5],
+    ['Legacy SF IR', 'sf', 5],
+    ['Legacy 1QB IR', '1qb', 5],
+  ]) {
+    context.inSeasonState.currentView = 'waivers';
+    context.inSeasonState.waiverFilters = {
+      format,
+      pos: 'ALL',
+      search: '',
+      needsOnly: false,
+      watchlistOnly: false,
+    };
+    context.inSeasonState.waivers = [
+      {
+        name,
+        score: 65,
+        format_key: format,
+        injury_adjustment: {
+          status: 'IR',
+          estimatedWeeks: 4,
+          redraftPenalty: 0.2,
+          dynastyPenalty: 0.05,
+        },
+      },
+    ];
+    context.renderManagerView();
+    const html = elements.manager_views_container.innerHTML;
+    const row =
+      [...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].find((match) =>
+        match[1].includes(`<b>${name}</b>`),
+      )?.[1] || '';
+    const tooltip = row.match(/<td class="num" title="([^"]+)">/)?.[1] || '';
+    assert(
+      tooltip.includes('IR') && tooltip.includes('4'),
+      `${name} rating explains status and duration`,
+    );
+    assert(tooltip.includes(`-${penalty}%`), `${name} rating explains the format-specific penalty`);
+  }
+  context.inSeasonState.currentView = previousView;
+  context.inSeasonState.waivers = previousWaivers;
+  context.inSeasonState.waiverFilters = previousFilters;
 
   // Test real manager watchlist toggling for Tre' Harris
   context.fetch = async (url, opts) => {

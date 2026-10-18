@@ -139,4 +139,46 @@ const allScarcity = L.getTierScarcity(pList, new Set(), 'ALL');
 eq(allScarcity.isAll, true, 'ALL view recognized');
 assert(allScarcity.tiers.length > 0, 'Overall tiers counted');
 
+// --- 5. Injury Valuation Agreement with Tier Clustering ---
+const asOfDate = '2026-10-11';
+const wrPoolForTiers = [
+  { id: 101, name: 'Healthy Star WR', pos: 'WR', dynSF: 2, red_sf_half: 2, injury: null },
+  { id: 102, name: 'Top WR Beta', pos: 'WR', dynSF: 4, red_sf_half: 4, injury: null },
+  { id: 103, name: 'Tier Two WR A', pos: 'WR', dynSF: 20, red_sf_half: 20, injury: null },
+  { id: 104, name: 'Tier Two WR B', pos: 'WR', dynSF: 22, red_sf_half: 22, injury: null },
+  {
+    id: 105,
+    name: 'Injured Star WR',
+    pos: 'WR',
+    dynSF: 2,
+    red_sf_half: 2,
+    injury: { status: 'Injured Reserve', returnDate: '2026-11-29' }, // 7 weeks absence -> 35% redraft / 8.75% dynasty penalty
+  },
+  { id: 106, name: 'Tier Three WR B', pos: 'WR', dynSF: 50, red_sf_half: 50, injury: null },
+  { id: 107, name: 'Tier Four WR A', pos: 'WR', dynSF: 100, red_sf_half: 100, injury: null },
+  { id: 108, name: 'Tier Four WR B', pos: 'WR', dynSF: 105, red_sf_half: 105, injury: null },
+];
+
+const opt = { leagueType: 'redraft', qbFormat: 'sf', scoring: 'half', blend: 0.1, asOf: asOfDate };
+const tieredRoster = wrPoolForTiers.map((p) => {
+  const pCopy = { ...p };
+  pCopy.score = L.computeFormatScore(pCopy, opt);
+  return pCopy;
+});
+
+L.assignTiers(tieredRoster, opt);
+const healthyResult = tieredRoster.find((p) => p.name === 'Healthy Star WR');
+const injuredResult = tieredRoster.find((p) => p.name === 'Injured Star WR');
+
+assert(
+  healthyResult.score > injuredResult.score,
+  'Format score for healthy star is higher than format score for injured star with identical raw rank',
+);
+assert(
+  injuredResult.posTier > healthyResult.posTier,
+  'Injured star is clustered into a lower tier (higher posTier number) due to injury duration discount',
+);
+eq(wrPoolForTiers[0].red_sf_half, 2, 'Healthy star raw source rank is unchanged');
+eq(wrPoolForTiers[4].red_sf_half, 2, 'Injured star raw source rank is unchanged');
+
 finishSuite('Draft Tier Methodology & Scarcity Alerts');

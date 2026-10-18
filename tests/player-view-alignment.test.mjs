@@ -58,6 +58,12 @@ const sandbox = {
   getRedraftRank: (p) => p.activeRed,
   getProspectRank: () => null,
   computeFormatScore: (p) => p.score,
+  normalizeInjuryStatus: L.normalizeInjuryStatus,
+  getInjuryAdjustment: L.getInjuryAdjustment,
+  STATUS_CODE_MAP: L.STATUS_CODE_MAP,
+  STATUS_ALIASES: L.STATUS_ALIASES,
+  CANONICAL_STATUSES: L.CANONICAL_STATUSES,
+  UNAVAILABLE_STATUSES: L.UNAVAILABLE_STATUSES,
   ui: {
     search: '',
     posFilter: 'ALL',
@@ -276,6 +282,12 @@ sandbox.computeFormatScore = L.computeFormatScore;
 sandbox.assignTiers = L.assignTiers;
 sandbox.getTierScarcity = L.getTierScarcity;
 sandbox.isWatched = (wl, id) => Array.isArray(wl) && wl.includes(id);
+sandbox.normalizeInjuryStatus = L.normalizeInjuryStatus;
+sandbox.getInjuryAdjustment = L.getInjuryAdjustment;
+sandbox.STATUS_CODE_MAP = L.STATUS_CODE_MAP;
+sandbox.STATUS_ALIASES = L.STATUS_ALIASES;
+sandbox.CANONICAL_STATUSES = L.CANONICAL_STATUSES;
+sandbox.UNAVAILABLE_STATUSES = L.UNAVAILABLE_STATUSES;
 
 const richPool = [
   {
@@ -606,6 +618,70 @@ const watchlistHtml = element('leftwatchlist').innerHTML;
 assert(
   watchlistHtml.includes('Top QB') && watchlistHtml.includes('Top WR'),
   'Watchlist panel renders watched players',
+);
+
+// 11. Valuation Date Cache Invalidation, Unranked Fallbacks, and Modal Agreement
+const injuredPlayer = {
+  id: 99,
+  name: 'Injured Target',
+  pos: 'WR',
+  dynSF: 20,
+  dyn_sf: 20,
+  red_sf_half: 20,
+  injury: { status: 'Out', returnDate: '2026-10-25' },
+};
+const customUnranked = {
+  id: 100,
+  name: 'Custom Unranked',
+  pos: 'RB',
+  score: 72.5,
+};
+const rankedWithStaleScore = {
+  id: 101,
+  name: 'Ranked Overwrite',
+  pos: 'RB',
+  dynSF: 150,
+  dyn_sf: 150,
+  red_sf_half: 150,
+  score: 99.0, // Stale high score that must NOT override calculated rank value
+};
+
+sandbox.PLAYERS = [...expandedRoster, injuredPlayer, customUnranked, rankedWithStaleScore];
+sandbox.state.valuationDate = '2026-10-18'; // 7 days until return -> 1 week
+sandbox.renderPool();
+
+const injuredRowOct18 = rowFor('Injured Target');
+assert(injuredRowOct18 != null, 'Injured player rendered in pool');
+const scoreOct18 = parseFloat(injuredRowOct18[9]);
+eq(injuredRowOct18[6], '20', 'Raw rank column remains unchanged by injury valuation');
+
+const rawPoolHtml = element('pool').innerHTML;
+assert(
+  rawPoolHtml.includes('title="Injury discount: OUT'),
+  'Score cell tooltip contains explanation of injury discount',
+);
+
+// Advance valuation date to earlier date with more weeks remaining:
+// 2026-10-04 (21 days until return -> 3 weeks absence -> 15% redraft / 3.75% dynasty penalty)
+sandbox.state.valuationDate = '2026-10-04';
+sandbox.renderPool();
+const injuredRowOct04 = rowFor('Injured Target');
+const scoreOct04 = parseFloat(injuredRowOct04[9]);
+assert(
+  scoreOct04 < scoreOct18,
+  'Valuation date change invalidates cache: earlier date with more remaining absence scores lower',
+);
+
+// Custom unranked player preserves explicitly supplied score
+const customRow = rowFor('Custom Unranked');
+eq(customRow[9], '72.5', 'Unranked custom player preserves explicitly supplied score');
+
+// Ranked player with stale raw score has value recalculated from rankings, ignoring stale score
+const rankedRow = rowFor('Ranked Overwrite');
+const recalculatedScore = parseFloat(rankedRow[9]);
+assert(
+  recalculatedScore < 50.0,
+  'Ranked player recalculates format score from rank rather than reusing stale 99.0 score',
 );
 
 finishSuite('Player Pool Table Alignment & Filter Persistence');
