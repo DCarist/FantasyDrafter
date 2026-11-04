@@ -1704,7 +1704,7 @@ def get_player_data_age():
 
 
 def ensure_player_data_fresh(max_days=2, force=False, skip=False):
-    """Checks the age of player rankings and auto-updates them if older than max_days."""
+    """Age-check rankings and refresh NFL schedules/logs before serving requests."""
     if skip:
         safe_print("⏭️  Skipping player data update check (--skip-update).\n")
         return
@@ -1742,6 +1742,29 @@ def ensure_player_data_fresh(max_days=2, force=False, skip=False):
             else f"{int(age_days)} day{'s' if int(age_days) > 1 else ''} old"
         )
         safe_print(f"📊 Player data is up to date (generated: {gen_date}, {day_label}).\n")
+
+    # NFL publication cadence is independent of the rankings generation date.
+    # Attempt it even when rankings are fresh or their updater failed.
+    try:
+        import scripts.in_season_manager as mgr
+
+        safe_print("🔄 Refreshing NFL schedules and player game logs...")
+        result = mgr.refresh_nfl_data(season=2026)
+        if result.get("ok"):
+            safe_print(f"✅ NFL data refreshed ({result.get('logs_synced', 0)} game logs).\n")
+            if result.get("empty_weeks"):
+                safe_print(f"Week(s) {result['empty_weeks']} stats awaiting publication.\n")
+        else:
+            details = result.get("error") or f"failed weeks: {result.get('failed_weeks', [])}"
+            safe_print(
+                f"⚠️  NFL refresh incomplete ({details}). Continuing with available cached data. "
+                "Retry with League Setup → Refresh Data Now.\n"
+            )
+    except Exception as e:
+        safe_print(
+            f"⚠️  Could not refresh NFL data ({e}). Continuing with available cached data. "
+            "Retry with League Setup → Refresh Data Now.\n"
+        )
 
 
 def broadcast_sse(event_data):
@@ -1800,13 +1823,13 @@ def main():
         "-u",
         "--update",
         action="store_true",
-        help="Force update player rankings data on startup",
+        help="Force update player rankings on startup (NFL schedules/logs refresh on every start)",
     )
     parser.add_argument(
         "--skip-update",
         "--no-update",
         action="store_true",
-        help="Skip automatic player data age check on startup",
+        help="Skip all automatic player rankings and NFL data updates on startup",
     )
     parser.add_argument(
         "--max-age",
@@ -1847,7 +1870,7 @@ def main():
     # Port successfully bound: now initialize persistent event log
     init_logging(port=port, api_version=MANAGER_API_VERSION)
 
-    # Check and update player rankings data if older than max_age days
+    # Age-check rankings and refresh NFL schedules/logs before opening the app.
     ensure_player_data_fresh(max_days=args.max_age, force=args.update, skip=args.skip_update)
 
     server_url = f"http://127.0.0.1:{port}/draft-board.html"

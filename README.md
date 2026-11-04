@@ -247,6 +247,7 @@ npm run check:ty         # Ty type check
 
 To fetch the latest consensus rankings, 32-team depth charts, injury reports, and available regular-season NFL game logs:
 - **In-App:** Open **League Setup** and click **🔄 Refresh Data Now**. This also refreshes NFL schedules and the SQLite game-log store, including the partially completed current week. Missing current-week stats are reported as awaiting publication; failed feeds retain cached logs and expose a retry warning.
+- **On server startup:** NFL schedules and available game logs refresh before the app opens, even when rankings are already fresh. Rankings, depth charts, and injuries retain their existing age-based update policy (`--max-age`, default 2 days; `--update` forces that pipeline). `--skip-update` / `--no-update` skips both startup update paths. Provider failures warn and continue with available cached data; startup can take longer while feeds are fetched.
 - **NFL schedules/logs only:** `python scripts/in_season_manager.py --sync-nfl` (requires matching current regular-season provider state; exits nonzero on incomplete refresh).
 - **Rankings/depth/injuries only:** `npm run update` or `python scripts/update_rankings.py`.
 

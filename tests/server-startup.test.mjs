@@ -97,6 +97,122 @@ const ageCheckResult = spawnSync(
 eq(ageCheckResult.status, 0, 'get_player_data_age runs without error');
 assert(/\b\d{4}-\d{2}-\d{2}\b/.test(ageCheckResult.stdout), 'get_player_data_age returns a date');
 
+// Rankings freshness must not suppress startup NFL updates.
+const startupRefreshScript = `
+import contextlib, functools, io, json, os, tempfile
+from unittest.mock import patch
+import server
+from scripts import in_season_manager as mgr, espn_client
+
+with tempfile.TemporaryDirectory(prefix="startup-nfl-") as directory:
+    db = os.path.join(directory, "manager.db")
+    real_refresh = mgr.refresh_nfl_data
+    points = 12
+    offline = False
+
+    def weekly_response(request, **kwargs):
+        if offline:
+            raise OSError("fixture feed unavailable")
+        return io.BytesIO(json.dumps({"fixture": {"gp": 1, "pts_ppr": points}}).encode())
+
+    scoreboard = {"events": [{
+        "competitions": [{"competitors": [
+            {"homeAway": "home", "team": {"abbreviation": "MIN"}},
+            {"homeAway": "away", "team": {"abbreviation": "GB"}}
+        ]}]
+    }]}
+
+    def persisted():
+        with contextlib.closing(mgr.get_db_connection(db)) as conn:
+            return [list(row) for row in conn.execute(
+                "SELECT week, fantasy_pts_ppr FROM player_game_logs ORDER BY week"
+            )]
+
+    with (
+        patch.object(server, "get_player_data_age", return_value=(0, "2026-10-18")),
+        patch.object(server.subprocess, "run", side_effect=AssertionError("fresh rankings must not update")),
+        patch.object(mgr, "refresh_nfl_data", functools.partial(real_refresh, db_path=db)),
+        patch.object(mgr, "_fetch_nfl_state", return_value={"status": "ready", "season": 2026, "week": 2}),
+        patch.object(mgr, "load_sleeper_players_cache", return_value={
+            "fixture": {"full_name": "Startup Runner", "position": "RB", "team": "MIN"}
+        }),
+        patch.object(espn_client, "fetch_espn_json", return_value=scoreboard),
+        patch.object(mgr.urllib.request, "urlopen", side_effect=weekly_response),
+        contextlib.redirect_stdout(io.StringIO()) as output,
+    ):
+        mgr.init_db(db)
+        server.ensure_player_data_fresh()
+        fresh = persisted()
+        points = 24
+        with (
+            patch.object(server, "get_player_data_age", return_value=(10, "2026-10-08")),
+            patch.object(server.subprocess, "run", return_value=type("Result", (), {"returncode": 1})()),
+        ):
+            server.ensure_player_data_fresh()
+        rankings_failed = persisted()
+        points = 36
+        server.ensure_player_data_fresh(skip=True, force=True)
+        skipped = persisted()
+        offline = True
+        server.ensure_player_data_fresh()
+        retained = persisted()
+        with patch.object(mgr, "refresh_nfl_data", side_effect=RuntimeError("fixture database unavailable")):
+            server.ensure_player_data_fresh()
+        warnings = output.getvalue()
+    print(json.dumps({
+        "fresh": fresh, "rankings_failed": rankings_failed,
+        "skipped": skipped, "retained": retained,
+        "outage_warning": "fixture feed unavailable" in warnings,
+        "exception_warning": "fixture database unavailable" in warnings,
+    }))
+`;
+const startupRefreshResult = spawnSync('python', ['-'], {
+  input: startupRefreshScript,
+  encoding: 'utf-8',
+});
+eq(
+  startupRefreshResult.status,
+  0,
+  `Startup refresh fixture completes (${startupRefreshResult.stderr})`,
+);
+if (startupRefreshResult.status === 0) {
+  const result = JSON.parse(startupRefreshResult.stdout);
+  eq(
+    result.fresh,
+    [
+      [1, 12],
+      [2, 12],
+    ],
+    'Fresh rankings still allow startup to persist current NFL logs',
+  );
+  eq(
+    result.rankings_failed,
+    [
+      [1, 24],
+      [2, 24],
+    ],
+    'Rankings failure does not block NFL corrections',
+  );
+  eq(
+    result.skipped,
+    [
+      [1, 24],
+      [2, 24],
+    ],
+    '--skip-update preserves logs even with --update',
+  );
+  eq(
+    result.retained,
+    [
+      [1, 24],
+      [2, 24],
+    ],
+    'Startup feed outage retains last-good logs',
+  );
+  assert(result.outage_warning, 'Startup reports incomplete NFL refresh');
+  assert(result.exception_warning, 'Startup reports NFL exceptions without aborting');
+}
+
 // --- Test 8: Player News & Manager Route Protections & Dispatch ---
 const newsRoutesScript = `
 import io, json
