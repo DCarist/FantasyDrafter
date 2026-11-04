@@ -1370,7 +1370,12 @@ if (typeof window !== 'undefined' && !window.global) {
   function renderPowerRankingsView() {
     const s = global.inSeasonState;
     const pr = s.powerRankings;
-    if (!pr || !Array.isArray(pr.teams)) {
+    if (
+      !pr ||
+      !Array.isArray(pr.teams) ||
+      (s.activeLeagueId && pr.league_id && pr.league_id !== s.activeLeagueId) ||
+      (s.activeLeagueId && !pr.league_id)
+    ) {
       return `
         ${renderSubHeader()}
         <div class="empty-state-panel">
@@ -2718,10 +2723,13 @@ if (typeof window !== 'undefined' && !window.global) {
       body: JSON.stringify({ id: leagueId }),
     });
     if (res.ok) {
-      await global.inSeasonManager.fetchLeagues();
-      if (global.inSeasonState.activeLeagueId === leagueId) {
-        global.inSeasonState.activeLeagueId = global.inSeasonState.leagues[0]?.id || null;
+      if (typeof global.inSeasonManager?.invalidatePlayerDetailsCache === 'function') {
+        global.inSeasonManager.invalidatePlayerDetailsCache();
       }
+      if (global.inSeasonState?.powerRankingsByLeague) {
+        delete global.inSeasonState.powerRankingsByLeague[leagueId];
+      }
+      await global.inSeasonManager.fetchLeagues();
       renderManagerView();
     }
   };
@@ -2786,6 +2794,9 @@ if (typeof window !== 'undefined' && !window.global) {
       });
       const data = await res.json();
       if (data.ok) {
+        if (typeof global.inSeasonManager?.invalidatePlayerDetailsCache === 'function') {
+          global.inSeasonManager.invalidatePlayerDetailsCache();
+        }
         alert(`Imported ${data.name}!`);
         await global.inSeasonManager.fetchLeagues();
         global.inSeasonManager.selectLeague(data.league_id);
@@ -2821,6 +2832,9 @@ if (typeof window !== 'undefined' && !window.global) {
       });
       const data = await res.json();
       if (data?.ok) {
+        if (typeof global.inSeasonManager?.invalidatePlayerDetailsCache === 'function') {
+          global.inSeasonManager.invalidatePlayerDetailsCache();
+        }
         alert(`Synced ${data.name || 'Sleeper League'}!`);
         await global.inSeasonManager.fetchLeagues();
         global.inSeasonManager.selectLeague(data.league_id);
@@ -2875,6 +2889,9 @@ if (typeof window !== 'undefined' && !window.global) {
       });
       const data = await res.json();
       if (data?.ok) {
+        if (typeof global.inSeasonManager?.invalidatePlayerDetailsCache === 'function') {
+          global.inSeasonManager.invalidatePlayerDetailsCache();
+        }
         alert(`Synced ${data.name || 'ESPN League'}!`);
         await global.inSeasonManager.fetchLeagues();
         await global.inSeasonManager.selectLeague(data.league_id);
@@ -2979,6 +2996,9 @@ if (typeof window !== 'undefined' && !window.global) {
       });
       const data = await res.json();
       if (data?.ok) {
+        if (typeof global.inSeasonManager?.invalidatePlayerDetailsCache === 'function') {
+          global.inSeasonManager.invalidatePlayerDetailsCache();
+        }
         alert('✅ Roster snapshot re-synced from Draft Board!');
         await global.inSeasonManager.fetchLeagues();
         if (global.inSeasonState?.activeLeagueId === leagueId) {

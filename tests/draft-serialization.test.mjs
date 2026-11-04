@@ -154,6 +154,30 @@ eq(
   "Ja'Marr Chase",
   'deserializeLeagueBackup preserves playerSnapshots for single-league backup',
 );
+
+// 8. Single-league draft state with zero ID preserves zero ID in deserialization
+const zeroIdDraftState = {
+  version: 2,
+  settings: { leagueName: 'Zero ID League', teams: 10 },
+  keepers: [{ id: 'k_zero', slot: 1, round: 1, playerId: 0, playerName: 'Patrick Mahomes' }],
+  draftLog: [
+    { overall: 1, playerId: 0, name: 'Patrick Mahomes', pos: 'QB', team: 'KC', mine: true },
+  ],
+  watchlist: [0],
+  queue: [0],
+  playerSnapshots: { 0: { name: 'Patrick Mahomes', pos: 'QB', team: 'KC', bye: 6 } },
+};
+const desZero = L.deserializeLeagueBackup(zeroIdDraftState);
+eq(desZero.ok, true, 'deserializeLeagueBackup succeeds for zero-ID single backup');
+eq(desZero.league.state.keepers[0].playerId, 0, 'Preserves zero ID in keepers');
+eq(desZero.league.state.log[0].playerId, 0, 'Preserves zero ID in log');
+eq(desZero.league.state.watchlist, [0], 'Preserves zero ID in watchlist');
+eq(desZero.league.state.queue, [0], 'Preserves zero ID in queue');
+eq(
+  desZero.league.state.playerSnapshots[0]?.name,
+  'Patrick Mahomes',
+  'Preserves zero ID snapshot in playerSnapshots',
+);
 const success = finishSuite('Draft State Serialization & Schema Versioning');
 if (!success) {
   process.exit(1);

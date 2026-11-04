@@ -320,6 +320,96 @@ print(json.dumps({
   eq(res5.my_team_id, '1', 'R16a: Resolved team ID matches single matching roster ID');
   assert(res5.saved_exists, 'R16a: Saved league exists in SQLite store');
   eq(res5.saved_team_count, 1, 'R16a: Saved league has 1 synced team');
+
+  // Scenario 6 (C2): Native Sleeper settings.type=2 survives fetch/persist and resolves neutral-name ordinary roster to dynasty
+  const c2DynastyScript = `
+import json, os, sys
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+db = os.environ["TEST_DB"]
+mgr.DATA_DIR = os.path.dirname(db)
+mgr.PLAYERS_JSON = os.path.join(mgr.DATA_DIR, "dynasty-players.json")
+with open(mgr.PLAYERS_JSON, "w", encoding="utf-8") as f:
+    json.dump({"players": [{"name": "Josh Allen", "pos": "QB", "team": "BUF"}]}, f)
+with open(os.path.join(mgr.DATA_DIR, "sleeper_players_cache.json"), "w", encoding="utf-8") as f:
+    json.dump({"4984": {"full_name": "Josh Allen", "position": "QB", "team": "BUF"}}, f)
+mgr.invalidate_player_dataset()
+
+class DummyResp:
+    def __init__(self, data_str):
+        self.data_str = data_str
+    def read(self):
+        return self.data_str.encode('utf-8')
+    def __enter__(self):
+        return self
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        pass
+
+def mock_dynasty_urlopen(req, timeout=10):
+    url = req.full_url if hasattr(req, 'full_url') else str(req)
+    if "/users" in url:
+        return DummyResp(json.dumps([
+            {"user_id": "u_dyn", "display_name": "DynastyOwner", "metadata": {"team_name": "Dynasty Team"}}
+        ]))
+    elif "/rosters" in url:
+        return DummyResp(json.dumps([{
+            "roster_id": 1,
+            "owner_id": "u_dyn",
+            "starters": ["4984"],
+            "players": ["4984"],
+            "settings": {"wins": 3, "losses": 1, "fpts": 95, "fpts_decimal": 20}
+        }]))
+    else:
+        return DummyResp(json.dumps({
+            "league_id": "999888777666",
+            "name": "The Ordinary League",
+            "season": "2026",
+            "total_rosters": 10,
+            "status": "in_season",
+            "settings": {"type": 2},
+            "scoring_settings": {"rec": 1.0},
+            "roster_positions": ["QB", "RB", "RB", "WR", "WR", "TE", "FLEX", "BN"]
+        }))
+
+orig_url = mgr.urllib.request.urlopen
+mgr.urllib.request.urlopen = mock_dynasty_urlopen
+try:
+    prep_res = mgr.fetch_sleeper_league("999888777666", my_username="DynastyOwner")
+    sync_res = mgr.sync_sleeper_league("999888777666", my_username="DynastyOwner", db_path=db)
+finally:
+    mgr.urllib.request.urlopen = orig_url
+
+leagues = mgr.get_leagues(db_path=db)
+saved_dyn = next((lg for lg in leagues if lg["id"] == "sleeper_999888777666"), None)
+
+is_dyn = mgr.is_dynasty_league(saved_dyn) if saved_dyn else False
+fmt_key = mgr.get_league_format_key(saved_dyn) if saved_dyn else None
+
+print(json.dumps({
+    "prep_type": prep_res.settings.get("type"),
+    "saved_type": saved_dyn.get("settings", {}).get("type") if saved_dyn else None,
+    "is_dynasty": is_dyn,
+    "format_key": fmt_key,
+}))
+`;
+  const res6 = pyRunner(c2DynastyScript);
+  eq(
+    res6.prep_type,
+    2,
+    'C2: fetch_sleeper_league preserves native settings.type=2 in prepared settings',
+  );
+  eq(res6.saved_type, 2, 'C2: settings.type=2 survives SQLite persistence');
+  eq(
+    res6.is_dynasty,
+    true,
+    'C2: Neutral-name ordinary roster league is recognized as dynasty from persisted type=2',
+  );
+  eq(
+    res6.format_key,
+    'dyn_1qb',
+    'C2: Neutral-name ordinary roster league resolves to dyn_1qb format key',
+  );
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }

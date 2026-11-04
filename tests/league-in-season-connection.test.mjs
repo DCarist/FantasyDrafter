@@ -2618,6 +2618,884 @@ assert(
   manualBatchItem.draft_state != null,
   'pullDraftLeagues includes draft_state for manual league',
 );
+// ============================================================================
+// C11: Latest news request guards publication, state, error, and localStorage cache
+// ============================================================================
+const c11Lc = createLifecycleSandbox();
+const initialArticles = [{ id: 101, headline: 'Initial News Story', impact: 'all' }];
+const filterHighArticles = [{ id: 102, headline: 'High Impact Story', impact: 'high' }];
+const filterAllArticles = [{ id: 103, headline: 'Newer All Impact Story', impact: 'all' }];
+
+c11Lc.sb.inSeasonState.news = initialArticles;
+c11Lc.sb.inSeasonState.newsFilter = 'all';
+
+let resolveRequest1;
+const request1Deferred = new Promise((resolve) => {
+  resolveRequest1 = resolve;
+});
+
+c11Lc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/news?')) {
+    if (url.includes('impact=high')) {
+      return request1Deferred;
+    }
+    return {
+      ok: true,
+      json: async () => ({ ok: true, news: filterAllArticles, meta: { total: 1 } }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+// Dispatch Request 1 (impact: high) - held in-flight
+const req1Promise = c11Lc.sb.inSeasonManager.fetchNews({ impact: 'high' });
+
+// Dispatch Request 2 (impact: all) - resolves immediately
+const req2Result = await c11Lc.sb.inSeasonManager.fetchNews({ impact: 'all' });
+eq(req2Result.news[0].id, 103, 'Request 2 news payload returned');
+eq(c11Lc.sb.inSeasonState.news[0].id, 103, 'Request 2 published to inSeasonState.news');
+
+const cacheAfterReq2 = JSON.parse(
+  c11Lc.sb.localStorage.getItem('fantasy_drafter_in_season_latest_cache'),
+);
+eq(cacheAfterReq2.news[0].id, 103, 'localStorage cache contains Request 2 news');
+
+// Resolve Request 1 with older 'high' articles
+resolveRequest1({
+  ok: true,
+  json: async () => ({ ok: true, news: filterHighArticles, meta: { total: 1 } }),
+});
+await req1Promise;
+
+// Stale Request 1 MUST NOT overwrite state or localStorage
+eq(
+  c11Lc.sb.inSeasonState.news[0].id,
+  103,
+  'Stale Request 1 resolution did NOT overwrite current state news',
+);
+const cacheAfterReq1 = JSON.parse(
+  c11Lc.sb.localStorage.getItem('fantasy_drafter_in_season_latest_cache'),
+);
+eq(
+  cacheAfterReq1.news[0].id,
+  103,
+  'Stale Request 1 resolution did NOT overwrite localStorage cache',
+);
+
+// Stale error handling: older failing request cannot set newsFetchError over newer success
+let resolveFailingReq;
+const failingReqDeferred = new Promise((resolve) => {
+  resolveFailingReq = resolve;
+});
+
+c11Lc.sb.fetch = async (url) => {
+  if (url.includes('offset=20')) {
+    return failingReqDeferred;
+  }
+  return {
+    ok: true,
+    json: async () => ({ ok: true, news: filterAllArticles, meta: { total: 1 } }),
+  };
+};
+
+const staleFailingPromise = c11Lc.sb.inSeasonManager.fetchNews({ offset: 20 });
+await c11Lc.sb.inSeasonManager.fetchNews({ offset: 0 });
+eq(c11Lc.sb.inSeasonState.newsFetchError, null, 'Newer request cleared any prior fetch error');
+
+resolveFailingReq({
+  ok: false,
+  status: 500,
+  json: async () => ({ ok: false, error: 'Database timeout', status: 500 }),
+});
+await staleFailingPromise;
+
+eq(
+  c11Lc.sb.inSeasonState.newsFetchError,
+  null,
+  'Stale failing request did not set newsFetchError over newer successful request',
+);
+const cacheAfterFailing = JSON.parse(
+  c11Lc.sb.localStorage.getItem('fantasy_drafter_in_season_latest_cache'),
+);
+eq(
+  cacheAfterFailing.newsFetchError,
+  null,
+  'Stale failing request did not write error to localStorage',
+);
+
+// Current request error preserves last-good news in state and cache
+c11Lc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/news?')) {
+    return {
+      ok: false,
+      status: 404,
+      json: async () => ({ ok: false, error: 'News feed offline', status: 404 }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+await c11Lc.sb.inSeasonManager.fetchNews({ offset: 0 });
+assert(
+  c11Lc.sb.inSeasonState.newsFetchError?.includes('404'),
+  'Current request failure sets newsFetchError with diagnostic',
+);
+eq(
+  c11Lc.sb.inSeasonState.news[0].id,
+  103,
+  'Current request failure preserves last-good news in state',
+);
+const cachePreserved = JSON.parse(
+  c11Lc.sb.localStorage.getItem('fantasy_drafter_in_season_latest_cache'),
+);
+eq(
+  cachePreserved.news[0].id,
+  103,
+  'Current request failure preserves last-good news in localStorage cache',
+);
+assert(
+  cachePreserved.newsFetchError?.includes('404'),
+  'Current request failure saves error to cache',
+);
+
+// ============================================================================
+// C12: Fresh browser navigation to Team & Rankings bootstraps leagues before data
+// ============================================================================
+const c12Lc = createLifecycleSandbox();
+c12Lc.sb.document.head.appendChild = function (el) {
+  c12Lc.headElements.push(el);
+  el.parentNode = this;
+  if (el.tagName === 'LINK') {
+    c12Lc.heldLinks.push(el);
+    if (el.dataset) el.dataset.loaded = 'true';
+    for (const fn of el.listeners?.load || []) fn();
+  }
+  return el;
+};
+
+let c12LeaguesCalls = 0;
+let c12RosterCalls = 0;
+
+c12Lc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/leagues')) {
+    c12LeaguesCalls++;
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        leagues: [{ id: 'lg_boot_1', name: 'Bootstrapped League 1' }],
+      }),
+    };
+  }
+  if (url.includes('/api/manager/roster?')) {
+    c12RosterCalls++;
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        data: { league_id: 'lg_boot_1', team_id: '1', starters: [], bench: [] },
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+eq(c12Lc.sb.inSeasonState.activeLeagueId, null, 'Fresh browser session has null activeLeagueId');
+eq(c12Lc.sb.inSeasonState.leagues.length, 0, 'Fresh browser session has 0 leagues');
+
+await c12Lc.sb.inSeasonManager.setView('team');
+eq(c12LeaguesCalls, 1, 'Fresh entry into Team calls /api/manager/leagues');
+eq(
+  c12Lc.sb.inSeasonState.activeLeagueId,
+  'lg_boot_1',
+  'Active league reconciled from bootstrapped leagues',
+);
+eq(c12RosterCalls, 1, 'fetchTeamView called with reconciled league ID');
+eq(c12Lc.sb.inSeasonState.currentView, 'team', 'Team view active');
+
+// Repeated entry into 'team' does NOT duplicate metadata fetch
+await c12Lc.sb.inSeasonManager.setView('team');
+eq(c12LeaguesCalls, 1, 'Repeated entry into Team does not duplicate leagues fetch within session');
+
+// Fresh entry to 'rankings' bootstraps leagues and loads rankings
+const c12RankingsLc = createLifecycleSandbox();
+c12RankingsLc.sb.document.head.appendChild = c12Lc.sb.document.head.appendChild;
+let c12RankingsLeaguesCalls = 0;
+let c12RankingsDataCalls = 0;
+c12RankingsLc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/leagues')) {
+    c12RankingsLeaguesCalls++;
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        leagues: [{ id: 'lg_rank_1', name: 'Rankings League' }],
+      }),
+    };
+  }
+  if (url.includes('/api/manager/power-rankings?')) {
+    c12RankingsDataCalls++;
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        rankings: { league_id: 'lg_rank_1', teams: [{ team_name: 'Team 1', power_rank: 1 }] },
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+await c12RankingsLc.sb.inSeasonManager.setView('rankings');
+eq(c12RankingsLeaguesCalls, 1, 'Fresh entry into Rankings bootstraps leagues');
+eq(
+  c12RankingsLc.sb.inSeasonState.activeLeagueId,
+  'lg_rank_1',
+  'Active league reconciled for Rankings',
+);
+eq(c12RankingsDataCalls, 1, 'Power rankings fetched with bootstrapped league');
+
+// Abandoned entry: user navigates to Team, but switches to Draft while leagues fetch is deferred
+const c12AbandonLc = createLifecycleSandbox();
+c12AbandonLc.sb.document.head.appendChild = c12Lc.sb.document.head.appendChild;
+let notifyLeaguesDispatched;
+const leaguesDispatched = new Promise((resolve) => {
+  notifyLeaguesDispatched = resolve;
+});
+let resolveAbandonLeagues;
+const abandonLeaguesDeferred = new Promise((resolve) => {
+  resolveAbandonLeagues = resolve;
+});
+let abandonRosterCalled = false;
+
+c12AbandonLc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/leagues')) {
+    notifyLeaguesDispatched();
+    return abandonLeaguesDeferred;
+  }
+  if (url.includes('/api/manager/roster?')) {
+    abandonRosterCalled = true;
+    return { ok: true, json: async () => ({ ok: true, data: {} }) };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+const abandonTeamPromise = c12AbandonLc.sb.inSeasonManager.setView('team');
+await leaguesDispatched;
+await c12AbandonLc.sb.inSeasonManager.setView('draft');
+eq(c12AbandonLc.sb.inSeasonState.currentView, 'draft', 'User switched back to draft');
+
+resolveAbandonLeagues({
+  ok: true,
+  json: async () => ({
+    ok: true,
+    leagues: [{ id: 'lg_abandon', name: 'Abandon League' }],
+  }),
+});
+await abandonTeamPromise;
+
+eq(abandonRosterCalled, false, 'Abandoned entry did NOT start irrelevant roster request');
+eq(c12AbandonLc.sb.inSeasonState.currentView, 'draft', 'Current view remains draft');
+
+// ============================================================================
+// C13: Rankings fallback only for same league; A->B isolation; explicit identity
+// ============================================================================
+const c13Lc = createLifecycleSandbox();
+c13Lc.sb.document.head.appendChild = c12Lc.sb.document.head.appendChild;
+
+const leagueARankings = {
+  league_id: 'league_a',
+  teams: [{ power_rank: 1, team_name: 'Team Alpha', is_my_team: true, room_grades: {} }],
+};
+
+let notifyRankingsBDispatched;
+const rankingsBDispatched = new Promise((resolve) => {
+  notifyRankingsBDispatched = resolve;
+});
+let resolveRankingsB;
+const deferredRankingsB = new Promise((resolve) => {
+  resolveRankingsB = resolve;
+});
+
+c13Lc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/power-rankings?league_id=league_a')) {
+    return { ok: true, json: async () => ({ ok: true, rankings: leagueARankings }) };
+  }
+  if (url.includes('/api/manager/power-rankings?league_id=league_b')) {
+    notifyRankingsBDispatched();
+    return deferredRankingsB;
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+c13Lc.sb.inSeasonState.activeLeagueId = 'league_a';
+c13Lc.sb.inSeasonState.currentView = 'rankings';
+await c13Lc.sb.inSeasonManager.fetchPowerRankings('league_a');
+eq(c13Lc.sb.inSeasonState.powerRankings.league_id, 'league_a', 'League A rankings loaded');
+
+const selectBPromise = c13Lc.sb.inSeasonManager.selectLeague('league_b');
+await rankingsBDispatched;
+eq(c13Lc.sb.inSeasonState.activeLeagueId, 'league_b', 'Active league switched to League B');
+eq(
+  c13Lc.sb.inSeasonState.powerRankings,
+  null,
+  'While League B is pending, powerRankings does not contain League A rankings',
+);
+
+c13Lc.sb.renderManagerView();
+const pendingHtml = c13Lc.managerContainer.innerHTML;
+assert(
+  !pendingHtml.includes('Team Alpha'),
+  'UI does not render foreign League A team while League B is pending',
+);
+assert(
+  pendingHtml.includes('No Power Rankings Available'),
+  'UI renders empty state while League B rankings are not yet available',
+);
+
+resolveRankingsB({
+  ok: false,
+  status: 500,
+  json: async () => ({ ok: false, error: 'Rankings computation failed' }),
+});
+await selectBPromise;
+
+eq(
+  c13Lc.sb.inSeasonState.powerRankings,
+  null,
+  'Failed League B load does NOT fallback to League A rankings',
+);
+c13Lc.sb.renderManagerView();
+const failedHtml = c13Lc.managerContainer.innerHTML;
+assert(
+  !failedHtml.includes('Team Alpha'),
+  'UI does not display League A rankings under League B after failure',
+);
+
+await c13Lc.sb.inSeasonManager.selectLeague('league_a');
+eq(
+  c13Lc.sb.inSeasonState.powerRankings?.league_id,
+  'league_a',
+  'Reselecting League A restores League A last-good rankings',
+);
+c13Lc.sb.renderManagerView();
+const restoredHtml = c13Lc.managerContainer.innerHTML;
+assert(
+  restoredHtml.includes('Team Alpha'),
+  'UI renders restored League A rankings when League A is reselected',
+);
+
+const legacyCacheLc = createLifecycleSandbox();
+legacyCacheLc.sb.localStorage.setItem(
+  'fantasy_drafter_in_season_latest_cache',
+  JSON.stringify({
+    activeLeagueId: 'league_x',
+    powerRankings: {
+      teams: [{ power_rank: 1, team_name: 'Unlabeled Legacy Team' }],
+    },
+  }),
+);
+vm.runInContext(readFileSync('js/roster-manager-state.js', 'utf8'), legacyCacheLc.sb);
+eq(
+  legacyCacheLc.sb.inSeasonState.powerRankings,
+  null,
+  'Identity-less legacy cache is NOT assigned as powerRankings for active league',
+);
+
+// Ensure fetching foreign rankings response with mismatched explicit league_id cannot cache under requested league
+let c13ForeignCallMade = false;
+c13Lc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/power-rankings?league_id=league_req')) {
+    c13ForeignCallMade = true;
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        rankings: {
+          league_id: 'foreign_mismatched_league',
+          teams: [{ team_name: 'Foreign Team', power_rank: 1 }],
+        },
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+c13Lc.sb.inSeasonState.activeLeagueId = 'league_req';
+await c13Lc.sb.inSeasonManager.fetchPowerRankings('league_req');
+assert(c13ForeignCallMade, 'fetchPowerRankings requested league_req');
+eq(
+  c13Lc.sb.inSeasonState.powerRankingsByLeague?.league_req,
+  undefined,
+  'Mismatched foreign rankings response cannot cache under requested league',
+);
+eq(
+  c13Lc.sb.inSeasonState.powerRankings,
+  null,
+  'Mismatched foreign rankings response is not assigned as active powerRankings',
+);
+
+// ============================================================================
+// C14: Direct mutation entry points invalidate dossier generation before reads
+// ============================================================================
+const c14Lc = createLifecycleSandbox();
+c14Lc.sb.document.head.appendChild = c12Lc.sb.document.head.appendChild;
+c14Lc.sb.confirm = () => true;
+
+const playerVersions = {
+  'Josh Allen': { details: { name: 'Josh Allen', team: 'BUF', news: 'Allen v1 pre-mutation' } },
+  'CeeDee Lamb': { details: { name: 'CeeDee Lamb', team: 'DAL', news: 'Lamb v1 pre-mutation' } },
+  'Breece Hall': { details: { name: 'Breece Hall', team: 'NYJ', news: 'Hall v1 pre-mutation' } },
+  'Amon-Ra St. Brown': {
+    details: { name: 'Amon-Ra St. Brown', team: 'DET', news: 'Amon-Ra v1 pre-mutation' },
+  },
+  'Bijan Robinson': {
+    details: { name: 'Bijan Robinson', team: 'ATL', news: 'Bijan v1 pre-mutation' },
+  },
+  'Jahmyr Gibbs': { details: { name: 'Jahmyr Gibbs', team: 'DET', news: 'Gibbs v1 pre-mutation' } },
+};
+
+const playerFetchCounts = {};
+let resolveInflightDossier;
+const inflightDossierDeferred = new Promise((resolve) => {
+  resolveInflightDossier = resolve;
+});
+
+c14Lc.sb.fetch = async (url, opts) => {
+  if (url.includes('/api/manager/player/details')) {
+    const body = JSON.parse(opts?.body || '{}');
+    const name = body.name || 'Unknown';
+    if (name === 'Stefon Diggs') {
+      return inflightDossierDeferred;
+    }
+    playerFetchCounts[name] = (playerFetchCounts[name] || 0) + 1;
+    const p = playerVersions[name] || { details: { name, team: 'FA', news: 'Default' } };
+    return {
+      ok: true,
+      json: async () => JSON.parse(JSON.stringify({ ok: true, details: p.details })),
+    };
+  }
+  if (url.includes('/api/manager/sync')) {
+    return {
+      ok: true,
+      json: async () => ({ ok: true, name: 'Sleeper Discovered', league_id: 'slp_disc_1' }),
+    };
+  }
+  if (url.includes('/api/manager/leagues/batch-add')) {
+    return { ok: true, json: async () => ({ ok: true, count: 1 }) };
+  }
+  if (url.includes('/api/manager/leagues/delete')) {
+    return { ok: true, json: async () => ({ ok: true }) };
+  }
+  if (url.includes('/api/manager/leagues')) {
+    return { ok: true, json: async () => ({ ok: true, leagues: [{ id: 'slp_disc_1' }] }) };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+// 1. Direct Sleeper discovery import: warm cache, dispatch in-flight, mutate, observe invalidation
+const allenWarm = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('Josh Allen');
+eq(allenWarm.news, 'Allen v1 pre-mutation', 'Initial transport returns Allen v1');
+eq(playerFetchCounts['Josh Allen'], 1, 'Transport called once for Allen');
+
+const allenHit = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('Josh Allen');
+eq(allenHit.news, 'Allen v1 pre-mutation', 'Cached Allen returned');
+eq(playerFetchCounts['Josh Allen'], 1, 'Transport was not called on cache hit');
+
+// Dispatch in-flight dossier for Stefon Diggs (held)
+const inflightPromise = c14Lc.sb.inSeasonManager.fetchPlayerDetails('Stefon Diggs');
+
+// Server updates Allen to v2
+playerVersions['Josh Allen'].details.news = 'Allen v2 post-discovery-mutation';
+
+// Trigger mutation: importDiscoveredSleeperLeague
+await c14Lc.sb.importDiscoveredSleeperLeague('remote_1', 'test_user');
+
+// Resolve the held in-flight dossier request: must return null due to generation mismatch
+resolveInflightDossier({
+  ok: true,
+  json: async () => ({
+    ok: true,
+    details: { name: 'Stefon Diggs', team: 'HOU', news: 'Stale Diggs' },
+  }),
+});
+const inflightResult = await inflightPromise;
+eq(inflightResult, null, 'Stale in-flight dossier returns null after mutation invalidation');
+
+// Second fetch for Allen observes changed returned player/news from transport
+const allenPostMutation = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('Josh Allen');
+eq(
+  allenPostMutation.news,
+  'Allen v2 post-discovery-mutation',
+  'Second dossier fetch after mutation observes updated data from transport',
+);
+eq(playerFetchCounts['Josh Allen'], 2, 'Transport was invoked for fresh dossier after mutation');
+
+// 2. Direct Sleeper Sync (syncDirectSleeperLeague)
+const lambWarm = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('CeeDee Lamb');
+eq(lambWarm.news, 'Lamb v1 pre-mutation', 'Initial transport returns Lamb v1');
+eq(playerFetchCounts['CeeDee Lamb'], 1, 'Lamb transport called once');
+
+await c14Lc.sb.inSeasonManager.fetchPlayerDetails('CeeDee Lamb');
+eq(playerFetchCounts['CeeDee Lamb'], 1, 'Lamb served from cache');
+
+playerVersions['CeeDee Lamb'].details.news = 'Lamb v2 post-sleeper-sync';
+const fakeBtn = { textContent: 'Sync', disabled: false };
+const sleeperInput = { value: 'sleeper_league_123' };
+c14Lc.sb.document.getElementById = (id) =>
+  id === 'sleeper_import_league_id' ? sleeperInput : null;
+await c14Lc.sb.syncDirectSleeperLeague(fakeBtn);
+
+const lambPostMutation = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('CeeDee Lamb');
+eq(
+  lambPostMutation.news,
+  'Lamb v2 post-sleeper-sync',
+  'Second dossier fetch after Sleeper sync observes updated data from transport',
+);
+eq(playerFetchCounts['CeeDee Lamb'], 2, 'Transport invoked for Lamb after Sleeper sync');
+
+// 3. Direct ESPN Sync (syncEspnLeague)
+const hallWarm = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('Breece Hall');
+eq(hallWarm.news, 'Hall v1 pre-mutation', 'Initial transport returns Hall v1');
+playerVersions['Breece Hall'].details.news = 'Hall v2 post-espn-sync';
+
+const espnInputs = {
+  espn_import_league_id: { value: 'espn_12345' },
+  espn_import_swid: { value: '{SWID}' },
+  espn_import_s2: { value: 's2cookie' },
+};
+c14Lc.sb.document.getElementById = (id) => espnInputs[id] || null;
+await c14Lc.sb.syncEspnLeague(fakeBtn);
+
+const hallPostMutation = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('Breece Hall');
+eq(
+  hallPostMutation.news,
+  'Hall v2 post-espn-sync',
+  'Second dossier fetch after ESPN sync observes updated data from transport',
+);
+eq(playerFetchCounts['Breece Hall'], 2, 'Transport invoked for Hall after ESPN sync');
+
+// 4. Direct Manual Draft Board sync (syncDraftBoardRoster)
+const amonWarm = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('Amon-Ra St. Brown');
+eq(amonWarm.news, 'Amon-Ra v1 pre-mutation', 'Initial transport returns Amon-Ra v1');
+playerVersions['Amon-Ra St. Brown'].details.news = 'Amon-Ra v2 post-draft-sync';
+
+await c14Lc.sb.syncDraftBoardRoster('manual_league_1', fakeBtn);
+
+const amonPostMutation = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('Amon-Ra St. Brown');
+eq(
+  amonPostMutation.news,
+  'Amon-Ra v2 post-draft-sync',
+  'Second dossier fetch after draft board sync observes updated data from transport',
+);
+eq(playerFetchCounts['Amon-Ra St. Brown'], 2, 'Transport invoked for Amon-Ra after draft sync');
+
+// 5. Batch pullDraftLeagues
+const bijanWarm = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('Bijan Robinson');
+eq(bijanWarm.news, 'Bijan v1 pre-mutation', 'Initial transport returns Bijan v1');
+playerVersions['Bijan Robinson'].details.news = 'Bijan v2 post-pull-draft';
+
+c14Lc.sb.localStorage.setItem(
+  'fantasy_drafter_leagues_manifest',
+  JSON.stringify({
+    activeLeagueId: 'draft_batch_1',
+    leagues: [{ id: 'draft_batch_1', name: 'Batch League' }],
+  }),
+);
+c14Lc.sb.localStorage.setItem(
+  'fantasy_drafter_league_draft_batch_1',
+  JSON.stringify({ settings: { platform: 'manual' } }),
+);
+await c14Lc.sb.inSeasonManager.pullDraftLeagues();
+
+const bijanPostMutation = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('Bijan Robinson');
+eq(
+  bijanPostMutation.news,
+  'Bijan v2 post-pull-draft',
+  'Second dossier fetch after pullDraftLeagues observes updated data from transport',
+);
+eq(playerFetchCounts['Bijan Robinson'], 2, 'Transport invoked for Bijan after batch pull');
+
+// 6. deleteManagerLeague
+const gibbsWarm = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('Jahmyr Gibbs');
+eq(gibbsWarm.news, 'Gibbs v1 pre-mutation', 'Initial transport returns Gibbs v1');
+playerVersions['Jahmyr Gibbs'].details.news = 'Gibbs v2 post-delete-league';
+
+await c14Lc.sb.deleteManagerLeague('draft_batch_1');
+
+const gibbsPostMutation = await c14Lc.sb.inSeasonManager.fetchPlayerDetails('Jahmyr Gibbs');
+eq(
+  gibbsPostMutation.news,
+  'Gibbs v2 post-delete-league',
+  'Second dossier fetch after league deletion observes updated data from transport',
+);
+eq(playerFetchCounts['Jahmyr Gibbs'], 2, 'Transport invoked for Gibbs after delete');
+
+// ============================================================================
+// C15: Completed partial news refresh invalidates dossier; all-provider failure
+// ============================================================================
+const c15Lc = createLifecycleSandbox();
+c15Lc.sb.document.head.appendChild = c12Lc.sb.document.head.appendChild;
+
+let cmcFetchCount = 0;
+let cmcVersion = 'CMC v1 pre-refresh';
+
+c15Lc.sb.inSeasonState.news = [{ id: 1, headline: 'Existing Story' }];
+
+c15Lc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/player/details')) {
+    cmcFetchCount++;
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        details: { name: 'Christian McCaffrey', news: cmcVersion },
+      }),
+    };
+  }
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        refresh: {
+          ok: false,
+          status: 'partial',
+          items_ingested: 3,
+          provider_status: {
+            sleeper: { status: 'ok', last_sync: '2026-10-10T12:00:00Z' },
+            espn: { status: 'error', last_error: 'Timeout', error: 'Timeout' },
+          },
+        },
+        league_statuses: [],
+      }),
+    };
+  }
+  if (url.includes('/api/manager/news?')) {
+    return {
+      ok: true,
+      json: async () => ({ ok: true, news: [{ id: 2, headline: 'New Partial Story' }], meta: {} }),
+    };
+  }
+  if (url.includes('/api/manager/leagues')) {
+    return { ok: true, json: async () => ({ ok: true, leagues: [] }) };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+const cmcWarm = await c15Lc.sb.inSeasonManager.fetchPlayerDetails('Christian McCaffrey');
+eq(cmcWarm.news, 'CMC v1 pre-refresh', 'Warm CMC returns v1');
+eq(cmcFetchCount, 1, 'Transport called once for CMC');
+
+await c15Lc.sb.inSeasonManager.fetchPlayerDetails('Christian McCaffrey');
+eq(cmcFetchCount, 1, 'Second fetch served from cache');
+
+cmcVersion = 'CMC v2 practicing in full';
+
+await c15Lc.sb.inSeasonManager.refreshNews(false);
+
+eq(
+  c15Lc.sb.inSeasonState.newsSyncNotice?.type,
+  'warn',
+  'Partial news refresh reports warning notice, not total failure',
+);
+
+const cmcPostRefresh = await c15Lc.sb.inSeasonManager.fetchPlayerDetails('Christian McCaffrey');
+eq(
+  cmcPostRefresh.news,
+  'CMC v2 practicing in full',
+  'Second dossier fetch after partial news refresh observes updated data from transport',
+);
+eq(cmcFetchCount, 2, 'Transport invoked for CMC after partial news refresh invalidation');
+
+// All-provider feed failure preserves last-good fallback news and reports error
+c15Lc.sb.inSeasonState.news = [{ id: 1, headline: 'Last Good Story' }];
+c15Lc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/status')) {
+    return { ok: true, json: async () => ({ ok: true, status: 'online', manager_api_version: 2 }) };
+  }
+  if (url.includes('/api/manager/news/refresh')) {
+    return {
+      ok: false,
+      status: 500,
+      json: async () => ({
+        ok: false,
+        error: 'All news feeds failed to refresh',
+        refresh: {
+          status: 'error',
+          provider_status: {
+            sleeper: { status: 'error', last_error: 'Down' },
+            espn: { status: 'error', last_error: 'Down' },
+          },
+        },
+        league_statuses: [],
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+await c15Lc.sb.inSeasonManager.refreshNews(false);
+eq(
+  c15Lc.sb.inSeasonState.news[0].headline,
+  'Last Good Story',
+  'All-provider failure preserves last-good fallback news',
+);
+assert(
+  c15Lc.sb.inSeasonState.newsRefreshError != null,
+  'All-provider failure reports error in newsRefreshError (no false success)',
+);
+eq(
+  c15Lc.sb.inSeasonState.newsSyncNotice?.type,
+  'error',
+  'All-provider failure produces error sync notice',
+);
+
+// ============================================================================
+// C16: fetchLeagues reconciles membership before save; delete handler state owner
+// ============================================================================
+const c16Lc = createLifecycleSandbox();
+c16Lc.sb.confirm = () => true;
+
+c16Lc.sb.inSeasonState.leagues = [
+  { id: 'lg_to_delete', name: 'To Be Deleted' },
+  { id: 'lg_surviving', name: 'Surviving League' },
+];
+c16Lc.sb.inSeasonState.activeLeagueId = 'lg_to_delete';
+c16Lc.sb.inSeasonState.rosterData = { league_id: 'lg_to_delete', starters: ['Player A'] };
+c16Lc.sb.inSeasonState.powerRankings = {
+  league_id: 'lg_to_delete',
+  teams: [{ team_name: 'To Delete Team' }],
+};
+c16Lc.sb.inSeasonState.powerRankingsByLeague = {
+  lg_to_delete: { league_id: 'lg_to_delete', teams: [{ team_name: 'To Delete Team' }] },
+  lg_surviving: { league_id: 'lg_surviving', teams: [{ team_name: 'Surviving Team' }] },
+};
+
+c16Lc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/leagues/delete')) {
+    return { ok: true, json: async () => ({ ok: true }) };
+  }
+  if (url.includes('/api/manager/leagues')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        leagues: [{ id: 'lg_surviving', name: 'Surviving League' }],
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+await c16Lc.sb.deleteManagerLeague('lg_to_delete');
+
+eq(
+  c16Lc.sb.inSeasonState.activeLeagueId,
+  'lg_surviving',
+  'activeLeagueId reconciled to surviving league after deletion',
+);
+eq(
+  c16Lc.sb.inSeasonState.rosterData,
+  null,
+  'rosterData for deleted league cleared after membership reconciliation',
+);
+eq(
+  c16Lc.sb.inSeasonState.powerRankings,
+  { league_id: 'lg_surviving', teams: [{ team_name: 'Surviving Team' }] },
+  'Deletion displays only the surviving league’s own last-good rankings',
+);
+eq(
+  c16Lc.sb.inSeasonState.powerRankingsByLeague?.lg_to_delete,
+  undefined,
+  'Deleted league is pruned from powerRankingsByLeague so it cannot be resurrected',
+);
+eq(
+  c16Lc.sb.inSeasonState.powerRankingsByLeague?.lg_surviving?.league_id,
+  'lg_surviving',
+  'Surviving league rankings retained in powerRankingsByLeague',
+);
+
+const cacheAfterDelete = JSON.parse(
+  c16Lc.sb.localStorage.getItem('fantasy_drafter_in_season_latest_cache'),
+);
+eq(
+  cacheAfterDelete.activeLeagueId,
+  'lg_surviving',
+  'localStorage cache persists reconciled activeLeagueId (lg_surviving)',
+);
+eq(
+  cacheAfterDelete.powerRankingsByLeague?.lg_to_delete,
+  undefined,
+  'localStorage cache prunes deleted league rankings from powerRankingsByLeague',
+);
+
+// Reload test: fresh sandbox restores lg_surviving, NOT deleted ID
+const c16ReloadLc = createLifecycleSandbox();
+c16ReloadLc.sb.localStorage.setItem(
+  'fantasy_drafter_in_season_latest_cache',
+  JSON.stringify(cacheAfterDelete),
+);
+vm.runInContext(readFileSync('js/roster-manager-state.js', 'utf8'), c16ReloadLc.sb);
+eq(
+  c16ReloadLc.sb.inSeasonState.activeLeagueId,
+  'lg_surviving',
+  'Reload restores reconciled surviving league, never deleted ID',
+);
+eq(
+  c16ReloadLc.sb.inSeasonState.powerRankingsByLeague?.lg_to_delete,
+  undefined,
+  'Reload cannot resurrect pruned rankings for deleted league',
+);
+
+// Deleting the ONLY remaining league reconciles activeLeagueId to null
+c16Lc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/leagues/delete')) {
+    return { ok: true, json: async () => ({ ok: true }) };
+  }
+  if (url.includes('/api/manager/leagues')) {
+    return { ok: true, json: async () => ({ ok: true, leagues: [] }) };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+await c16Lc.sb.deleteManagerLeague('lg_surviving');
+eq(
+  c16Lc.sb.inSeasonState.activeLeagueId,
+  null,
+  'Deleting the last league reconciles activeLeagueId to null',
+);
+const cacheEmpty = JSON.parse(
+  c16Lc.sb.localStorage.getItem('fantasy_drafter_in_season_latest_cache'),
+);
+eq(
+  cacheEmpty.activeLeagueId,
+  null,
+  'localStorage cache persists null activeLeagueId when all leagues deleted',
+);
+
+// Failed fetch preserves prior offline state
+const c16OfflineLc = createLifecycleSandbox();
+c16OfflineLc.sb.inSeasonState.activeLeagueId = 'offline_active';
+c16OfflineLc.sb.inSeasonState.leagues = [{ id: 'offline_active', name: 'Offline League' }];
+c16OfflineLc.sb.fetch = async () => {
+  return { ok: false, status: 500, json: async () => ({ ok: false, error: 'Server error' }) };
+};
+
+await c16OfflineLc.sb.inSeasonManager.fetchLeagues();
+eq(
+  c16OfflineLc.sb.inSeasonState.activeLeagueId,
+  'offline_active',
+  'Failed fetchLeagues preserves prior offline activeLeagueId',
+);
+eq(
+  c16OfflineLc.sb.inSeasonState.leagues.length,
+  1,
+  'Failed fetchLeagues preserves prior offline leagues list',
+);
 const success = finishSuite('Draft League Setup & In-Season Manager Connection');
 if (!success) {
   process.exit(1);

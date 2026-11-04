@@ -373,7 +373,7 @@ sched_rows = [
     ("DET", 2026, json.dumps([{"week": 3, "game_date": "2026-09-27T17:00Z"}])),
     ("KC", 2026, json.dumps([{"week": 3, "game_date": "2026-09-27T17:00Z"}])),
     ("BUF", 2026, json.dumps([{"week": 3, "game_date": "2026-09-27T17:00Z"}])),
-    ("DAL", 2026, json.dumps([{"week": 4, "game_date": "2026-10-04T17:00Z"}])),
+    ("DAL", 2026, json.dumps([{"week": 3, "opponent": "BYE", "status": "BYE"}, {"week": 4, "opponent": "NYG", "game_date": "2026-10-04T17:00Z"}])),
 ]
 with conn:
     for team, s_year, s_json in sched_rows:
@@ -4338,6 +4338,570 @@ print(json.dumps(out))
   );
 } finally {
   cleanupRemTempDir();
+}
+
+// ==============================================================================
+// P2 REMEDIATION REGRESSION SUITE: C1, C4, C5, C6, C7, C8
+// ==============================================================================
+const { dir: p2Dir, cleanup: cleanupP2Dir } = createTempFixture('fantasy-p2-remediation-');
+const P2_DB = join(p2Dir, 'p2.db');
+
+try {
+  const p2Script = `
+import json, os, sys, datetime
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+db = os.environ["P2_DB"]
+mgr.init_db(db)
+
+# ------------------------------------------------------------------------------
+# C1: Format detection with dict slot counts and native arrays
+# ------------------------------------------------------------------------------
+lg_c1_std = {"settings": {"scoring": "standard", "rosterSlots": {"QB": 1, "SUPERFLEX": 0}}}
+key_c1_std = mgr.get_league_format_key(lg_c1_std)
+
+lg_c1_sf = {"settings": {"scoring": "standard", "rosterSlots": {"QB": 1, "SUPERFLEX": 1}}}
+key_c1_sf = mgr.get_league_format_key(lg_c1_sf)
+
+lg_c1_op = {"settings": {"scoring": "standard", "rosterSlots": {"QB": 1, "OP": 1}}}
+key_c1_op = mgr.get_league_format_key(lg_c1_op)
+
+lg_c1_dyn_1qb = {"settings": {"type": 2, "scoring": "standard", "rosterSlots": {"QB": 1, "SUPERFLEX": 0}}}
+key_c1_dyn_1qb = mgr.get_league_format_key(lg_c1_dyn_1qb)
+
+lg_c1_dyn_sf = {"settings": {"type": 2, "scoring": "standard", "rosterSlots": {"QB": 1, "SUPERFLEX": 1}}}
+key_c1_dyn_sf = mgr.get_league_format_key(lg_c1_dyn_sf)
+
+lg_c1_arr_sf = {"settings": {"scoring": "standard", "roster_positions": ["QB", "RB", "SUPERFLEX"]}}
+key_c1_arr_sf = mgr.get_league_format_key(lg_c1_arr_sf)
+
+lg_c1_arr_std = {"settings": {"scoring": "standard", "roster_positions": ["QB", "RB"]}}
+key_c1_arr_std = mgr.get_league_format_key(lg_c1_arr_std)
+
+dyn_taxi_dict_pos = mgr.is_dynasty_league({"settings": {"rosterSlots": {"TAXI": 1}}})
+dyn_taxi_dict_zero = mgr.is_dynasty_league({"settings": {"rosterSlots": {"TAXI": 0}}})
+dyn_taxi_arr = mgr.is_dynasty_league({"settings": {"roster_positions": ["QB", "TAXI"]}})
+
+# ------------------------------------------------------------------------------
+# C4: Custom DST scoring abstention and component scoring (Sleeper & ESPN)
+# ------------------------------------------------------------------------------
+sl_lg_custom_dst = {"platform": "sleeper", "settings": {"scoring_settings": {"sack": 10.0}}}
+sl_stats_dst = {"sack": 2.0, "pts_std": 6.0}
+sl_score_custom = mgr.score_weekly_projection(sl_stats_dst, sl_lg_custom_dst, "DST")
+
+sl_lg_unsupported_dst = {"platform": "sleeper", "settings": {"scoring_settings": {"pts_allow_0": 15.0}}}
+sl_score_unsupported = mgr.score_weekly_projection(sl_stats_dst, sl_lg_unsupported_dst, "DST")
+
+sl_lg_std_dst = {"platform": "sleeper", "settings": {"scoring": "half"}}
+sl_score_std = mgr.score_weekly_projection(sl_stats_dst, sl_lg_std_dst, "DST")
+
+sl_stats_missing_comp = {"pts_std": 6.0}
+sl_score_missing_comp = mgr.score_weekly_projection(sl_stats_missing_comp, sl_lg_custom_dst, "DST")
+
+espn_lg_custom_dst = {
+    "platform": "espn",
+    "settings": {
+        "scoring_settings": {
+            "scoringItems": [
+                {"statId": 99, "points": 10.0, "pointsOverrides": {}},
+            ]
+        }
+    }
+}
+espn_stats_dst = {"sack": 2.0, "pts_std": 6.0}
+espn_score_custom = mgr.score_weekly_projection(espn_stats_dst, espn_lg_custom_dst, "DST")
+
+espn_lg_unsupported_dst = {
+    "platform": "espn",
+    "settings": {
+        "scoring_settings": {
+            "scoringItems": [
+                {"statId": 120, "points": 15.0, "pointsOverrides": {}},
+            ]
+        }
+    }
+}
+espn_score_unsupported = mgr.score_weekly_projection(espn_stats_dst, espn_lg_unsupported_dst, "DST")
+
+espn_lg_std_dst = {"platform": "espn", "settings": {"scoring": "ppr"}}
+espn_score_std = mgr.score_weekly_projection(espn_stats_dst, espn_lg_std_dst, "DST")
+
+espn_score_missing_comp = mgr.score_weekly_projection(sl_stats_missing_comp, espn_lg_custom_dst, "DST")
+
+# Specific regressions requested by review:
+# 1) sack10+int3 with missing int -> None
+sl_lg_sack10_int3 = {"platform": "sleeper", "settings": {"scoring_settings": {"sack": 10.0, "int": 3.0}}}
+sl_stats_missing_int = {"sack": 2.0}
+sl_score_missing_int = mgr.score_weekly_projection(sl_stats_missing_int, sl_lg_sack10_int3, "DST")
+
+# 2) sack10 with unconfigured def_td present in stats -> 20 not default TD bonus
+sl_lg_sack10_only = {"platform": "sleeper", "settings": {"scoring_settings": {"sack": 10.0}}}
+sl_stats_with_td = {"sack": 2.0, "def_td": 1.0}
+sl_score_no_default_td = mgr.score_weekly_projection(sl_stats_with_td, sl_lg_sack10_only, "DST")
+
+# 3) partial standard-looking dict sack1 + pts_std6 + sack2 -> 2.0 not 6.0
+sl_lg_partial_std = {"platform": "sleeper", "settings": {"scoring_settings": {"sack": 1.0}}}
+sl_stats_sack2_std6 = {"sack": 2.0, "pts_std": 6.0}
+sl_score_partial_std = mgr.score_weekly_projection(sl_stats_sack2_std6, sl_lg_partial_std, "DST")
+
+# 4) unsupported DST weight -> None
+sl_lg_unsupported_weight = {"platform": "sleeper", "settings": {"scoring_settings": {"pts_allow_0": 10.0}}}
+sl_score_unsupported_weight = mgr.score_weekly_projection(sl_stats_dst, sl_lg_unsupported_weight, "DST")
+
+# 5) explicit zero DST rules score 0.0, never 6.0
+sl_lg_zero_dst = {"platform": "sleeper", "settings": {"scoring_settings": {"sack": 0.0}}}
+sl_score_zero_dst = mgr.score_weekly_projection(sl_stats_sack2_std6, sl_lg_zero_dst, "DST")
+
+# 6) custom dictionary with no representable DST rules abstains (returns None, never 6.0)
+sl_lg_empty_dst = {"platform": "sleeper", "settings": {"scoring_settings": {"rec": 0.5}}}
+sl_score_empty_dst = mgr.score_weekly_projection(sl_stats_sack2_std6, sl_lg_empty_dst, "DST")
+
+# 7) ESPN position 16 override takes precedence
+espn_lg_pos_override = {
+    "platform": "espn",
+    "settings": {
+        "scoring_settings": {
+            "scoringItems": [
+                {"statId": 99, "points": 1.0, "pointsOverrides": {"16": 10.0}},
+            ]
+        }
+    }
+}
+espn_score_pos_override = mgr.score_weekly_projection(espn_stats_dst, espn_lg_pos_override, "DST")
+
+# 8) ESPN explicit zero DST rules score 0.0, never 6.0
+espn_lg_zero_dst = {
+    "platform": "espn",
+    "settings": {
+        "scoring_settings": {
+            "scoringItems": [
+                {"statId": 99, "points": 0.0, "pointsOverrides": {}},
+            ]
+        }
+    }
+}
+espn_score_zero_dst = mgr.score_weekly_projection(espn_stats_dst, espn_lg_zero_dst, "DST")
+
+# 9) ESPN custom scoringItems with no representable DST rules abstains (returns None, never 6.0)
+espn_lg_empty_dst = {
+    "platform": "espn",
+    "settings": {
+        "scoring_settings": {
+            "scoringItems": [
+                {"statId": 53, "points": 1.0, "pointsOverrides": {}},
+            ]
+        }
+    }
+}
+espn_score_empty_dst = mgr.score_weekly_projection(espn_stats_dst, espn_lg_empty_dst, "DST")
+# ------------------------------------------------------------------------------
+# C5: Zero kicker weights
+# ------------------------------------------------------------------------------
+sl_lg_zero_k = {
+    "platform": "sleeper",
+    "settings": {
+        "scoring_settings": {
+            "xpm": 0.0,
+            "fgm_20_29": 0.0,
+            "fgm_30_39": 0.0,
+            "fgm_40_49": 0.0,
+            "fgm_50p": 0.0,
+        }
+    }
+}
+k_stats = {"xpm": 3.0, "fgm_20_29": 2.0, "fgm_30_39": 1.0, "fgm_40_49": 1.0, "fgm_50p": 1.0}
+sl_k_score_zero = mgr.score_weekly_projection(k_stats, sl_lg_zero_k, "K")
+
+sl_lg_k_60_zero = {
+    "platform": "sleeper",
+    "settings": {
+        "scoring_settings": {
+            "xpm": 1.0,
+            "fgm_20_29": 3.0,
+            "fgm_30_39": 3.0,
+            "fgm_40_49": 4.0,
+            "fgm_50p": 5.0,
+            "fgm_60p": 0.0,
+        }
+    }
+}
+sl_k_score_60_zero = mgr.score_weekly_projection(k_stats, sl_lg_k_60_zero, "K")
+
+sl_lg_k_default = {"platform": "sleeper", "settings": {"scoring": "half"}}
+sl_k_score_default = mgr.score_weekly_projection(k_stats, sl_lg_k_default, "K")
+
+espn_lg_zero_k50 = {
+    "platform": "espn",
+    "settings": {
+        "scoring_settings": {
+            "scoringItems": [
+                {"statId": 86, "points": 1.0, "pointsOverrides": {}},
+                {"statId": 75, "points": 3.0, "pointsOverrides": {}},
+                {"statId": 76, "points": 3.0, "pointsOverrides": {}},
+                {"statId": 77, "points": 4.0, "pointsOverrides": {}},
+                {"statId": 80, "points": 0.0, "pointsOverrides": {}},
+            ]
+        }
+    }
+}
+espn_k_score_zero50 = mgr.score_weekly_projection(k_stats, espn_lg_zero_k50, "K")
+
+# ------------------------------------------------------------------------------
+# C6: Explicit BYE vs TBD/Unavailable in schedules
+# ------------------------------------------------------------------------------
+conn = mgr.get_db_connection(db)
+with conn:
+    conn.execute(
+        "INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, 'BYE_TM', ?, '2026-09-24')",
+        (json.dumps([{"week": 3, "opponent": "BYE", "status": "BYE"}]),),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, 'TBD_TM', ?, '2026-09-24')",
+        (json.dumps([{"week": 3, "opponent": "TBD", "status": "Unavailable"}]),),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, 'LEG_TM', ?, '2026-09-24')",
+        (json.dumps([{"week": 4, "opponent": "KC", "game_date": "2026-10-04T17:00Z"}]),),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, 'COLD_TM', '[]', '2026-09-24')",
+    )
+
+bye_teams_w3, locked_teams_w3 = mgr.get_nfl_schedule_context(2026, 3, db_path=db)
+
+# ------------------------------------------------------------------------------
+# C7: Cold offline schedule and player dossier honesty
+# ------------------------------------------------------------------------------
+c7_db = os.path.join(os.path.dirname(db), "c7_cold.db")
+mgr.init_db(c7_db)
+
+# Load isolated metadata through the production loaders, not workstation caches.
+mgr.DATA_DIR = os.path.dirname(db)
+mgr.PLAYERS_JSON = os.path.join(mgr.DATA_DIR, "players-data.json")
+with open(mgr.PLAYERS_JSON, "w", encoding="utf-8") as f:
+    json.dump({"players": [{"name": "Patrick Mahomes", "pos": "QB", "team": "KC"}]}, f)
+with open(os.path.join(mgr.DATA_DIR, "sleeper_players_cache.json"), "w", encoding="utf-8") as f:
+    json.dump({"4046": {"full_name": "Patrick Mahomes", "position": "QB", "team": "KC"}}, f)
+mgr.invalidate_player_dataset()
+mgr.load_players_data()
+mgr.load_sleeper_players_cache()
+
+class MockColdEspnClient:
+    @staticmethod
+    def fetch_espn_json(url):
+        return None
+
+try:
+    from scripts import espn_client as ec
+except ImportError:
+    import espn_client as ec
+
+orig_fetch_espn = ec.fetch_espn_json
+ec.fetch_espn_json = MockColdEspnClient.fetch_espn_json
+try:
+    c7_sync_res = mgr.sync_nfl_schedules(season=2026, db_path=c7_db)
+finally:
+    ec.fetch_espn_json = orig_fetch_espn
+
+conn_c7 = mgr.get_db_connection(c7_db)
+with conn_c7:
+    conn_c7.execute(
+        "INSERT OR REPLACE INTO player_game_logs (season, week, player_id, player_name, pos, team, opp, updated_at) VALUES (2026, 1, '4046', 'Patrick Mahomes', 'QB', 'KC', 'TBD', '2026-09-24')"
+    )
+
+kc_sched_row = conn_c7.execute(
+    "SELECT schedule_json FROM nfl_team_schedules WHERE season=2026 AND team='KC'"
+).fetchone()
+kc_games = json.loads(kc_sched_row["schedule_json"]) if kc_sched_row else []
+c7_all_tbd = len(kc_games) == 18 and all(
+    g.get("opponent") == "TBD" and g.get("status") == "Unavailable" for g in kc_games
+)
+
+c7_dossier = mgr.get_player_details("Patrick Mahomes", db_path=c7_db)
+c7_dossier_next_matchup = c7_dossier.get("next_matchup")
+c7_dossier_schedule = c7_dossier.get("schedule", [])
+c7_dossier_all_tbd = len(c7_dossier_schedule) == 18 and all(
+    g.get("opponent") == "TBD" and g.get("status") == "Unavailable" for g in c7_dossier_schedule
+)
+# ------------------------------------------------------------------------------
+# C8: Locked hazardous starter warning without impossible swap
+# ------------------------------------------------------------------------------
+# Fixed held dates: past for locked, future for unlocked
+past_iso = "2020-09-20T17:00:00+00:00"
+future_iso = "2035-10-04T17:00:00+00:00"
+conn = mgr.get_db_connection(db)
+with conn:
+    conn.execute(
+        "INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, 'KC', ?, '2026-09-24')",
+        (json.dumps([{"week": 3, "opponent": "LAC", "game_date": past_iso}]),),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, 'DAL', ?, '2026-09-24')",
+        (json.dumps([{"week": 3, "opponent": "NYG", "game_date": future_iso}]),),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, 'SF', ?, '2026-09-24')",
+        (json.dumps([{"week": 3, "opponent": "LAR", "game_date": future_iso}]),),
+    )
+
+c8_league_settings = {
+    "scoring": "ppr",
+    "rosterSlots": {"RB": 2, "BENCH": 1},
+}
+mgr.save_league("c8_league", "sleeper", "C8 Test League", season="2026", settings=c8_league_settings, my_team_id="my_t", db_path=db)
+
+c8_starters = [
+    {"id": "s_locked", "name": "Locked Injured RB", "pos": "RB", "team": "KC", "slot": "RB", "injury": "OUT", "score": 80.0},
+    {"id": "s_unlocked", "name": "Unlocked Injured RB", "pos": "RB", "team": "DAL", "slot": "RB", "injury": "OUT", "score": 80.0},
+]
+c8_bench = [
+    {"id": "b_hero", "name": "Bench Hero RB", "pos": "RB", "team": "SF", "injury": None, "score": 75.0},
+]
+mgr.save_roster_snapshots("c8_league", [{
+    "team_id": "my_t", "owner_name": "Me", "team_name": "My Team",
+    "starters": c8_starters, "bench": c8_bench, "taxi": [], "ir": [], "points": 0.0, "wins": 0, "losses": 0
+}], snapshot_date="2026-09-24", db_path=db)
+
+orig_proj_ctx = mgr.get_weekly_projection_context
+mgr.get_weekly_projection_context = lambda lg=None: {
+    "status": "unavailable",
+    "season": "2026",
+    "week": 3,
+    "source": "Sleeper",
+    "fetched_at": "2026-09-24T12:00:00+00:00",
+    "projections_by_player_id": {},
+}
+try:
+    c8_view = mgr.get_team_view_data("c8_league", team_id="my_t", db_path=db)
+finally:
+    mgr.get_weekly_projection_context = orig_proj_ctx
+c8_advices = c8_view.get("start_sit_advice", [])
+locked_card = next((a for a in c8_advices if a.get("starter_player") == "Locked Injured RB"), None)
+unlocked_card = next((a for a in c8_advices if a.get("starter_player") == "Unlocked Injured RB"), None)
+
+print(json.dumps({
+    "key_c1_std": key_c1_std,
+    "key_c1_sf": key_c1_sf,
+    "key_c1_op": key_c1_op,
+    "key_c1_dyn_1qb": key_c1_dyn_1qb,
+    "key_c1_dyn_sf": key_c1_dyn_sf,
+    "key_c1_arr_sf": key_c1_arr_sf,
+    "key_c1_arr_std": key_c1_arr_std,
+    "dyn_taxi_dict_pos": dyn_taxi_dict_pos,
+    "dyn_taxi_dict_zero": dyn_taxi_dict_zero,
+    "dyn_taxi_arr": dyn_taxi_arr,
+    "sl_score_custom": sl_score_custom,
+    "sl_score_unsupported": sl_score_unsupported,
+    "sl_score_std": sl_score_std,
+    "sl_score_missing_comp": sl_score_missing_comp,
+    "espn_score_custom": espn_score_custom,
+    "espn_score_unsupported": espn_score_unsupported,
+    "espn_score_std": espn_score_std,
+    "espn_score_missing_comp": espn_score_missing_comp,
+    "sl_score_missing_int": sl_score_missing_int,
+    "sl_score_no_default_td": sl_score_no_default_td,
+    "sl_score_partial_std": sl_score_partial_std,
+    "sl_score_unsupported_weight": sl_score_unsupported_weight,
+    "sl_score_zero_dst": sl_score_zero_dst,
+    "sl_score_empty_dst": sl_score_empty_dst,
+    "espn_score_pos_override": espn_score_pos_override,
+    "espn_score_zero_dst": espn_score_zero_dst,
+    "espn_score_empty_dst": espn_score_empty_dst,
+    "sl_k_score_zero": sl_k_score_zero,
+    "sl_k_score_60_zero": sl_k_score_60_zero,
+    "sl_k_score_default": sl_k_score_default,
+    "espn_k_score_zero50": espn_k_score_zero50,
+    "bye_has_bye_tm": "BYE_TM" in bye_teams_w3,
+    "bye_has_tbd_tm": "TBD_TM" in bye_teams_w3,
+    "bye_has_leg_tm": "LEG_TM" in bye_teams_w3,
+    "bye_has_cold_tm": "COLD_TM" in bye_teams_w3,
+    "c7_sync_ok": c7_sync_res.get("ok"),
+    "c7_sync_cached": c7_sync_res.get("cached"),
+    "c7_all_tbd": c7_all_tbd,
+    "c7_dossier_next_matchup": c7_dossier_next_matchup,
+    "c7_dossier_all_tbd": c7_dossier_all_tbd,
+    "locked_card_type": locked_card.get("type") if locked_card else None,
+    "locked_card_bench_player": locked_card.get("bench_player") if locked_card else "MISSING",
+    "locked_card_is_locked": locked_card.get("is_locked") if locked_card else False,
+    "unlocked_card_type": unlocked_card.get("type") if unlocked_card else None,
+    "unlocked_card_bench_player": unlocked_card.get("bench_player") if unlocked_card else None,
+}))
+`;
+
+  const p2Res = runPythonJson(p2Script, {
+    env: { P2_DB },
+  });
+
+  // C1 Assertions
+  eq(p2Res.key_c1_std, 'red_std', 'C1: Redraft with explicit superflex=0 resolves to red_std');
+  eq(p2Res.key_c1_sf, 'red_sf', 'C1: Redraft with superflex=1 resolves to red_sf');
+  eq(p2Res.key_c1_op, 'red_sf', 'C1: Redraft with OP=1 resolves to red_sf');
+  eq(p2Res.key_c1_dyn_1qb, 'dyn_1qb', 'C1: Dynasty with superflex=0 resolves to dyn_1qb');
+  eq(p2Res.key_c1_dyn_sf, 'dyn_sf', 'C1: Dynasty with superflex=1 resolves to dyn_sf');
+  eq(
+    p2Res.key_c1_arr_sf,
+    'red_sf',
+    'C1: Native roster_positions array with SUPERFLEX resolves to red_sf',
+  );
+  eq(
+    p2Res.key_c1_arr_std,
+    'red_std',
+    'C1: Native roster_positions array without superflex resolves to red_std',
+  );
+  eq(p2Res.dyn_taxi_dict_pos, true, 'C1: Taxi count > 0 in rosterSlots detects dynasty');
+  eq(
+    p2Res.dyn_taxi_dict_zero,
+    false,
+    'C1: Taxi count = 0 in rosterSlots does not falsely detect dynasty',
+  );
+  eq(p2Res.dyn_taxi_arr, true, 'C1: TAXI in native roster_positions detects dynasty');
+
+  // C4 Assertions
+  eq(
+    p2Res.sl_score_custom,
+    [20.0, 20.0, 20.0],
+    'C4: Sleeper custom sack=10 with 2 sacks scores 20.0 (not provider standard 6.0)',
+  );
+  eq(
+    p2Res.sl_score_unsupported,
+    null,
+    'C4: Sleeper unsupported custom DST rule abstains (returns null)',
+  );
+  eq(p2Res.sl_score_std, [6.0, 6.0, 6.0], 'C4: Sleeper standard DST uses provider standard total');
+  eq(
+    p2Res.sl_score_missing_comp,
+    null,
+    'C4: Sleeper custom DST with missing component stats abstains (returns null)',
+  );
+  eq(
+    p2Res.espn_score_custom,
+    [20.0, 20.0, 20.0],
+    'C4: ESPN custom sack=10 with 2 sacks scores 20.0 (not provider standard 6.0)',
+  );
+  eq(
+    p2Res.espn_score_unsupported,
+    null,
+    'C4: ESPN unsupported custom DST rule abstains (returns null)',
+  );
+  eq(p2Res.espn_score_std, [6.0, 6.0, 6.0], 'C4: ESPN standard DST uses provider standard total');
+  eq(
+    p2Res.espn_score_missing_comp,
+    null,
+    'C4: ESPN custom DST with missing component stats abstains (returns null)',
+  );
+  eq(
+    p2Res.sl_score_missing_int,
+    null,
+    'C4 Regression: sack10+int3 with missing int returns null (abstains)',
+  );
+  eq(
+    p2Res.sl_score_no_default_td,
+    [20.0, 20.0, 20.0],
+    'C4 Regression: sack10 with unconfigured def_td present scores 20.0 (no default TD bonus added)',
+  );
+  eq(
+    p2Res.sl_score_partial_std,
+    [2.0, 2.0, 2.0],
+    'C4 Regression: partial standard-looking dict sack1 with sack2 scores 2.0, not pts_std 6.0',
+  );
+  eq(
+    p2Res.sl_score_unsupported_weight,
+    null,
+    'C4 Regression: unsupported DST weight (pts_allow_0) returns null (abstains)',
+  );
+  eq(
+    p2Res.sl_score_zero_dst,
+    [0.0, 0.0, 0.0],
+    'C4 Boundary: Sleeper explicit zero sack weight scores 0.0 (never provider standard 6.0)',
+  );
+  eq(
+    p2Res.sl_score_empty_dst,
+    null,
+    'C4 Boundary: Sleeper custom dictionary with no representable DST rules abstains (never substitutes 6.0)',
+  );
+  eq(
+    p2Res.espn_score_pos_override,
+    [20.0, 20.0, 20.0],
+    'C4 Regression: ESPN position 16 override takes precedence and scores 20.0',
+  );
+  eq(
+    p2Res.espn_score_zero_dst,
+    [0.0, 0.0, 0.0],
+    'C4 Boundary: ESPN explicit zero sack stat scores 0.0 (never provider standard 6.0)',
+  );
+  eq(
+    p2Res.espn_score_empty_dst,
+    null,
+    'C4 Boundary: ESPN custom scoringItems with no representable DST rules abstains (never substitutes 6.0)',
+  );
+
+  // C5 Assertions
+  eq(
+    p2Res.sl_k_score_zero,
+    [0.0, 0.0, 0.0],
+    'C5: Sleeper explicit numeric zero kicking weights remain 0.0',
+  );
+  eq(
+    p2Res.sl_k_score_60_zero,
+    [16.0, 21.0, 21.0],
+    'C5: Sleeper explicit fgm_60p=0 with fgm_50p=5 bounds range 16 to 21',
+  );
+  eq(
+    p2Res.sl_k_score_default,
+    [21.0, 21.0, 21.0],
+    'C5: Sleeper absent kicking weights use standard defaults totaling 21',
+  );
+  eq(
+    p2Res.espn_k_score_zero50,
+    [16.0, 16.0, 16.0],
+    'C5: ESPN explicit stat 80 weight 0.0 remains 0.0 totaling 16',
+  );
+
+  // C6 Assertions
+  eq(p2Res.bye_has_bye_tm, true, 'C6: Actual stored opponent BYE row marks team as bye');
+  eq(p2Res.bye_has_tbd_tm, false, 'C6: Stored opponent TBD/Unavailable row does not imply bye');
+  eq(p2Res.bye_has_leg_tm, true, 'C6: Genuine schedule missing week marks team as bye');
+  eq(p2Res.bye_has_cold_tm, false, 'C6: Cold empty schedule does not infer bye');
+
+  // C7 Assertions
+  eq(p2Res.c7_sync_ok, false, 'C7: Cold offline sync_nfl_schedules returns ok false');
+  eq(p2Res.c7_sync_cached, false, 'C7: Cold offline sync_nfl_schedules returns cached false');
+  eq(
+    p2Res.c7_all_tbd,
+    true,
+    'C7: Cold offline sync writes 18 TBD/Unavailable weeks without invented data',
+  );
+  eq(
+    p2Res.c7_dossier_next_matchup,
+    null,
+    'C7: Cold offline player dossier returns next_matchup null',
+  );
+  eq(
+    p2Res.c7_dossier_all_tbd,
+    true,
+    'C7: Cold offline player dossier schedule is 18 TBD/Unavailable games',
+  );
+  // C8 Assertions
+  eq(
+    p2Res.locked_card_type,
+    'LINEUP_HAZARD',
+    'C8: Locked hazardous starter emits LINEUP_HAZARD warning',
+  );
+  eq(
+    p2Res.locked_card_bench_player,
+    null,
+    'C8: Locked hazardous starter has no bench replacement player (no impossible swap)',
+  );
+  eq(p2Res.locked_card_is_locked, true, 'C8: Locked hazardous starter card records is_locked flag');
+  eq(p2Res.unlocked_card_type, 'INJURY_SUB', 'C8: Unlocked hazardous starter offers INJURY_SUB');
+  eq(
+    p2Res.unlocked_card_bench_player,
+    'Bench Hero RB',
+    'C8: Unlocked starter consumes available bench hero not consumed by locked starter',
+  );
+} finally {
+  cleanupP2Dir();
 }
 const success = finishSuite('In-Season Roster Management & Multi-League Engine');
 if (!success) {

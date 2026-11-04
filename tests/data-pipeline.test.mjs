@@ -985,6 +985,46 @@ eq(
   'Roster IR resolved for player with unknown aggregate status',
 );
 
+// Unknown detailed statuses cannot hide an explicit unavailable roster status.
+const genericInjuryFallback = runPythonJson(`
+import json
+from unittest.mock import patch
+from scripts import fetch_injuries as fi
+
+cases = [
+    ("Generic Out", "Out", None),
+    ("Generic IR", {"name": "Injured Reserve"}, None),
+    ("Generic Active", "Active", {"status": "IR", "code": "IR"}),
+    ("Dated Healthy", "Out", {"status": "IR", "code": "IR"}),
+]
+data = {
+    "players": [
+        {"name": name, "team": "MIA", "pos": "WR", "injury": old}
+        for name, _, old in cases
+    ],
+    "depthCharts": {},
+}
+athletes = [
+    {
+        "displayName": name,
+        "status": status,
+        "injuries": [{"status": "Active", "date": "2026-10-11T12:00Z"}]
+        if name == "Dated Healthy" else [{"status": "Illness"}],
+    }
+    for name, status, _ in cases
+]
+with patch.object(fi, "fetch_espn_injuries", return_value={"injuries": []}), patch.object(
+    fi, "fetch_all_rosters", return_value={"MIA": {"athletes": athletes}}
+):
+    fi.sync_injuries_into_data(data, verbose=False)
+print(json.dumps([p["injury"]["status"] if p["injury"] else None for p in data["players"]]))
+`);
+eq(
+  genericInjuryFallback,
+  ['OUT', 'IR', 'IR', null],
+  'Generic Out/IR survive unknown details, unknown Active preserves injury, dated healthy wins',
+);
+
 // --- Test 11: Provider / Roster Failure Handling & Legacy asOf Retention (Parent IRC Directive) ---
 const test11Result = runPythonJson(`
 import json

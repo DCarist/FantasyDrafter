@@ -553,11 +553,8 @@ def sync_injuries_into_data(data: dict[str, Any], verbose: bool = True) -> int:
                         )
                         if rec is not None:
                             players[pid]["injury"] = rec
-                elif len(injuries_list) > 0:
-                    # Unknown entries in injuries[] -> do not let generic status imply recovery
-                    pass
                 else:
-                    # injuries[] is completely empty -> generic roster status applies
+                    # Recognized generic injuries apply even when detailed entries are unknown.
                     raw_status = ath.get("status")
                     canonical_status = normalize_injury_status(raw_status)
                     if canonical_status is not None:
@@ -572,8 +569,8 @@ def sync_injuries_into_data(data: dict[str, Any], verbose: bool = True) -> int:
                         )
                         if rec is not None:
                             players[pid]["injury"] = rec
-                    elif is_healthy_status(raw_status):
-                        # Precedence 3: Explicit healthy generic status clears prior injury
+                    elif not injuries_list and is_healthy_status(raw_status):
+                        # Unknown detailed entries must not let generic Active imply recovery.
                         players[pid]["injury"] = None
                     else:
                         # Precedence 4: Omitted/unknown coverage preserves last-known injury

@@ -3081,6 +3081,55 @@ results["sc17"] = {
     "requested_weeks": res17.get("requested_weeks"),
     "fetch_calls": [u.split("/")[-1] for u in fetch_call_urls],
 }
+
+# --- Scenario 18: Native DEF shape canonical name resolution, DST normalization, and weekly persistence (C3) ---
+db18 = os.path.join(os.environ["TEST_DB"] + "_sc18.db")
+mgr.init_db(db18)
+
+native_def_pinfo = {
+    "full_name": None,
+    "first_name": "San Francisco",
+    "last_name": "49ers",
+    "position": "DEF",
+    "team": None,
+}
+resolved_def = mgr._resolve_sleeper_player_identity(native_def_pinfo, "SF")
+
+orig_load_players = mgr.load_sleeper_players
+mgr.load_sleeper_players = lambda cache_dir=None: {"SF": native_def_pinfo}
+
+def urlopen_sc18(req, *args, **kwargs):
+    return MockResponse(json.dumps({
+        "SF": {"gp": 1, "pts_std": 12.0, "pts_half_ppr": 12.0, "pts_ppr": 12.0, "sack": 4, "int": 2}
+    }))
+
+orig_url_sc18 = mgr.urllib.request.urlopen
+mgr.urllib.request.urlopen = urlopen_sc18
+try:
+    res18 = mgr.sync_nfl_weekly_stats(season=2026, weeks=[1], db_path=db18)
+finally:
+    mgr.load_sleeper_players = orig_load_players
+    mgr.urllib.request.urlopen = orig_url_sc18
+
+conn18 = mgr.get_db_connection(db18)
+row18_log = conn18.execute(
+    "SELECT player_name, pos, team, fantasy_pts_std FROM player_game_logs WHERE season=2026 AND week=1 AND player_name='San Francisco 49ers'"
+).fetchone()
+
+row18_unnormalized = conn18.execute(
+    "SELECT count(*) as c FROM player_game_logs WHERE pos='DEF'"
+).fetchone()["c"]
+
+results["sc18"] = {
+    "resolved_name": resolved_def[0] if resolved_def else None,
+    "resolved_pos": resolved_def[1] if resolved_def else None,
+    "resolved_team": resolved_def[2] if resolved_def else None,
+    "sync_ok": res18.get("ok"),
+    "stats_pos": row18_log["pos"] if row18_log else None,
+    "stats_team": row18_log["team"] if row18_log else None,
+    "stats_pts": float(row18_log["fantasy_pts_std"]) if row18_log else 0.0,
+    "unnormalized_def_count": row18_unnormalized,
+}
 print(json.dumps(results))
 `;
 
@@ -3215,6 +3264,24 @@ print(json.dumps(results))
     r26Res.sc17.fetch_calls,
     ['3', '1', '2'],
     'R26.17: Exact 3 fetch calls made without repeated fetch',
+  );
+
+  // Scenario 18 assertions: Native DEF shape canonical name resolution, DST normalization, and weekly persistence (C3)
+  eq(
+    r26Res.sc18.resolved_name,
+    'San Francisco 49ers',
+    'C3: Native DEF shape resolves to canonical full name',
+  );
+  eq(r26Res.sc18.resolved_pos, 'DST', 'C3: Native DEF position normalized to DST');
+  eq(r26Res.sc18.resolved_team, 'SF', 'C3: Native DEF team falls back to provider ID');
+  eq(r26Res.sc18.sync_ok, true, 'C3: Weekly stats sync completes successfully for native defense');
+  eq(r26Res.sc18.stats_pos, 'DST', 'C3: Weekly game log persisted with normalized DST pos');
+  eq(r26Res.sc18.stats_team, 'SF', 'C3: Weekly game log persisted with provider team SF');
+  eq(r26Res.sc18.stats_pts, 12.0, 'C3: Weekly game log points persisted accurately');
+  eq(
+    r26Res.sc18.unnormalized_def_count,
+    0,
+    'C3: No unnormalized DEF positions remain in player_game_logs',
   );
 } finally {
   cleanupTempDir();

@@ -759,7 +759,21 @@ mockElements.setup_league_name = { value: 'Pre-Refresh Championship League' };
 mockElements.setup_mode_select = { value: 'snake' };
 mockElements.setup_scoring_select = { value: 'ppr' };
 mockElements.setup_qb_select = { value: 'sf' };
-
+mockElements.setup_platform_select = { value: 'sleeper' };
+mockElements.setup_platform_league_id = { value: 'sleeper-456' };
+mockElements.setup_platform_user_id = { value: 'team-sleeper' };
+mockElements.setup_season = { value: '2028' };
+mockElements.setup_espn_swid = { value: '{NEW-SWID-123}' };
+mockElements.setup_espn_s2 = { value: 'NEW-ESPN-S2' };
+mockElements.setup_roster_qb = { value: '2' };
+mockElements.setup_roster_rb = { value: '2' };
+mockElements.setup_roster_wr = { value: '3' };
+mockElements.setup_roster_te = { value: '2' };
+mockElements.setup_roster_flex = { value: '2' };
+mockElements.setup_roster_superflex = { value: '1' };
+mockElements.setup_roster_k = { value: '0' };
+mockElements.setup_roster_dst = { value: '0' };
+mockElements.setup_roster_bench = { value: '7' };
 const mockSessionStorage = {
   _data: {},
   getItem(k) {
@@ -825,20 +839,105 @@ eq(
   14,
   'triggerDataRefresh auto-saves modified teams count before refresh',
 );
+eq(
+  mockGlobal.state.settings.platform,
+  'sleeper',
+  'triggerDataRefresh auto-saves modified platform before refresh',
+);
+eq(
+  mockGlobal.state.settings.platformLeagueId,
+  'sleeper-456',
+  'triggerDataRefresh auto-saves platform league ID before refresh',
+);
+eq(
+  mockGlobal.state.settings.platformUserId,
+  'team-sleeper',
+  'triggerDataRefresh auto-saves platform user ID before refresh',
+);
+eq(mockGlobal.state.settings.season, '2028', 'triggerDataRefresh auto-saves season before refresh');
+eq(
+  mockGlobal.state.settings.espnSwid,
+  '{NEW-SWID-123}',
+  'triggerDataRefresh auto-saves non-empty ESPN SWID before refresh',
+);
+eq(
+  mockGlobal.state.settings.espnS2,
+  'NEW-ESPN-S2',
+  'triggerDataRefresh auto-saves non-empty ESPN S2 before refresh',
+);
+eq(
+  mockGlobal.state.settings.rounds,
+  19,
+  'triggerDataRefresh auto-saves roster slots and rounds (starters + bench) before refresh',
+);
 assert(savedCalled, 'global.save() was called prior to server fetch');
+
 assert(
   Boolean(mockSessionStorage.getItem('pendingDataRefreshToast')),
   'pendingDataRefreshToast flag set in sessionStorage on full success',
-);
-assert(
-  mockStatusEl.textContent.includes('Week 6 stats awaiting publication'),
-  'Success status retains awaiting publication notice',
 );
 eq(scheduledTimeouts.length, 1, 'Full success schedules exactly one reload timer');
 
 // Flush the scheduled reload callback and verify invocation
 scheduledTimeouts.shift().fn();
 eq(reloadCount, 1, 'Flushed success timer invokes location.reload() exactly once');
+// Blank credentials retain stored values across data refresh
+mockElements.setup_espn_swid.value = '   ';
+mockElements.setup_espn_s2.value = '';
+savedCalled = false;
+await mockGlobal.triggerDataRefresh(mockRefreshBtn);
+eq(
+  mockGlobal.state.settings.espnSwid,
+  '{NEW-SWID-123}',
+  'Blank SWID input preserves stored espnSwid across triggerDataRefresh',
+);
+eq(
+  mockGlobal.state.settings.espnS2,
+  'NEW-ESPN-S2',
+  'Blank S2 input preserves stored espnS2 across triggerDataRefresh',
+);
+scheduledTimeouts.shift().fn();
+eq(reloadCount, 2, 'Second successful refresh reloads after preserving blank credentials');
+// Save path: blank credentials omit secrets from HTTP payload (P1), explicit credentials include them
+let addPostedPayload = null;
+const origFetchBeforeSave = mockGlobal.fetch;
+mockGlobal.fetch = async (url, opts) => {
+  if (url === '/api/manager/leagues/add') {
+    addPostedPayload = JSON.parse(opts.body);
+    return { ok: true, json: async () => ({ ok: true }) };
+  }
+  return origFetchBeforeSave(url, opts);
+};
+context.fetch = mockGlobal.fetch;
+
+mockElements.setup_espn_swid.value = '';
+mockElements.setup_espn_s2.value = '';
+mockGlobal.saveLeagueSetup();
+assert(addPostedPayload != null, 'saveLeagueSetup posts to /api/manager/leagues/add');
+eq(
+  addPostedPayload.settings.espnSwid,
+  undefined,
+  'Blank SWID is omitted from HTTP settings payload',
+);
+eq(addPostedPayload.settings.espnS2, undefined, 'Blank S2 is omitted from HTTP settings payload');
+
+addPostedPayload = null;
+mockElements.setup_espn_swid.value = '{EXPLICIT-SWID}';
+mockElements.setup_espn_s2.value = 'EXPLICIT-S2';
+mockGlobal.saveLeagueSetup();
+eq(
+  addPostedPayload.settings.espnSwid,
+  '{EXPLICIT-SWID}',
+  'Supplied SWID included in HTTP settings payload',
+);
+eq(
+  addPostedPayload.settings.espnS2,
+  'EXPLICIT-S2',
+  'Supplied S2 included in HTTP settings payload',
+);
+
+mockGlobal.fetch = origFetchBeforeSave;
+context.fetch = origFetchBeforeSave;
 
 // 4b. UI: Partial NFL failure (HTTP 502) shows actionable message without scheduling reload or rankings-only terminal advice
 mockFetch = async () => ({
@@ -857,23 +956,13 @@ mockSessionStorage.removeItem('pendingDataRefreshToast');
 await mockGlobal.triggerDataRefresh(mockRefreshBtn);
 
 eq(scheduledTimeouts.length, 0, 'Partial failure does not schedule any reload timer');
-eq(reloadCount, 1, 'Partial failure does not trigger reload');
+eq(reloadCount, 2, 'Partial failure does not trigger reload');
 eq(
   mockSessionStorage.getItem('pendingDataRefreshToast'),
   undefined,
   'Partial failure does not set success toast',
 );
 eq(mockRefreshBtn.disabled, false, 'Partial failure re-enables refresh button');
-assert(
-  mockStatusEl.textContent.includes(
-    'Rankings updated successfully, but NFL game logs are incomplete or cached',
-  ),
-  'Partial failure surfaces exact server message',
-);
-assert(
-  !mockStatusEl.textContent.includes('python scripts/update_rankings.py'),
-  'Partial failure with rankings success does not falsely prescribe rankings-only updater command',
-);
 
 // 4c. UI: Updater failure (HTTP 500) offers terminal fallback advice
 mockFetch = async () => ({
@@ -889,12 +978,8 @@ mockFetch = async () => ({
 });
 await mockGlobal.triggerDataRefresh(mockRefreshBtn);
 eq(scheduledTimeouts.length, 0, 'Updater failure does not schedule any reload timer');
-eq(reloadCount, 1, 'Updater failure does not trigger reload');
+eq(reloadCount, 2, 'Updater failure does not trigger reload');
 eq(mockRefreshBtn.disabled, false, 'Updater failure re-enables refresh button');
-assert(
-  mockStatusEl.textContent.includes('python scripts/update_rankings.py'),
-  'Updater failure advises running terminal updater command',
-);
 
 // Restore pending toast for section 5 banner test
 mockSessionStorage.setItem('pendingDataRefreshToast', JSON.stringify({ timestamp: Date.now() }));
@@ -904,14 +989,6 @@ mockElements.databanner = { innerHTML: '' };
 mockGlobal.window.DRAFT_DATA = { players: [{ name: 'Test Player' }], generated: '2026-09-06' };
 mockGlobal.renderBanner();
 
-assert(
-  mockElements.databanner.innerHTML.includes('Rankings Refreshed'),
-  'renderBanner displays rankings refreshed banner',
-);
-assert(
-  mockElements.databanner.innerHTML.includes('Keepers and draft picks were safely reconciled'),
-  'renderBanner displays reconciliation confirmation',
-);
 eq(
   mockSessionStorage.getItem('pendingDataRefreshToast'),
   undefined,

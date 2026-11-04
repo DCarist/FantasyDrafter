@@ -1147,6 +1147,20 @@ def get_default_sleeper_scoring_settings(scoring_type: str = "half") -> dict[str
     }
 
 
+def _get_setting_weight(settings_dict: dict[str, Any], key: str, default: float) -> float:
+    """Returns numeric weight for key if explicitly present, else default."""
+    if key not in settings_dict:
+        return default
+    val = settings_dict[key]
+    if val is None:
+        return default
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (ValueError, TypeError):
+        return default
+
+
 def score_weekly_projection(
     stats: dict[str, Any] | None,
     league: dict[str, Any] | None,
@@ -1171,9 +1185,15 @@ def score_weekly_projection(
     platform = str(league.get("platform") or "sleeper").lower()
 
     if platform == "sleeper":
-        scoring_settings = settings.get("scoring_settings")
-        if not isinstance(scoring_settings, dict) or not scoring_settings:
-            scoring_settings = get_default_sleeper_scoring_settings(settings.get("scoring", "half"))
+        raw_scoring_settings = settings.get("scoring_settings")
+        has_custom_settings = (
+            isinstance(raw_scoring_settings, dict) and len(raw_scoring_settings) > 0
+        )
+        scoring_settings = (
+            raw_scoring_settings
+            if has_custom_settings
+            else get_default_sleeper_scoring_settings(settings.get("scoring", "half"))
+        )
 
         if norm_pos in ("QB", "RB", "WR", "TE"):
             # Check for unknown nonzero keys applicable to offense
@@ -1284,19 +1304,22 @@ def score_weekly_projection(
                 val = stats.get(rk)
                 if val is None or not isinstance(val, (int, float)) or not math.isfinite(val):
                     return None
-            fg50_w = float(
-                scoring_settings.get("fgm_50p", 0.0)
-                or scoring_settings.get("fgm_50_59", 0.0)
-                or 5.0
+            fg50_w = _get_setting_weight(
+                scoring_settings,
+                "fgm_50p",
+                _get_setting_weight(scoring_settings, "fgm_50_59", 5.0),
             )
-            fg60_w = float(scoring_settings.get("fgm_60p", 0.0) or fg50_w)
+            fg60_w = _get_setting_weight(scoring_settings, "fgm_60p", fg50_w)
             base_k = (
-                stats.get("xpm", 0.0) * float(scoring_settings.get("xpm", 0.0) or 1.0)
-                + stats.get("fgm_20_29", 0.0) * float(scoring_settings.get("fgm_20_29", 0.0) or 3.0)
-                + stats.get("fgm_30_39", 0.0) * float(scoring_settings.get("fgm_30_39", 0.0) or 3.0)
-                + stats.get("fgm_40_49", 0.0) * float(scoring_settings.get("fgm_40_49", 0.0) or 4.0)
-                + stats.get("xpmiss", 0.0) * float(scoring_settings.get("xpmiss", 0.0) or 0.0)
-                + stats.get("fgmiss", 0.0) * float(scoring_settings.get("fgmiss", 0.0) or 0.0)
+                stats.get("xpm", 0.0) * _get_setting_weight(scoring_settings, "xpm", 1.0)
+                + stats.get("fgm_20_29", 0.0)
+                * _get_setting_weight(scoring_settings, "fgm_20_29", 3.0)
+                + stats.get("fgm_30_39", 0.0)
+                * _get_setting_weight(scoring_settings, "fgm_30_39", 3.0)
+                + stats.get("fgm_40_49", 0.0)
+                * _get_setting_weight(scoring_settings, "fgm_40_49", 4.0)
+                + stats.get("xpmiss", 0.0) * _get_setting_weight(scoring_settings, "xpmiss", 0.0)
+                + stats.get("fgmiss", 0.0) * _get_setting_weight(scoring_settings, "fgmiss", 0.0)
             )
             fg50_cnt = float(stats.get("fgm_50p", 0.0) or 0.0)
             k_lower = round(base_k + fg50_cnt * min(fg50_w, fg60_w), 2)
@@ -1305,17 +1328,73 @@ def score_weekly_projection(
             return (k_lower, k_upper, k_base)
 
         elif norm_pos == "DST":
-            d_pts = float(stats.get("pts_std", 0.0) or stats.get("pts_half_ppr", 0.0) or 0.0)
-            if d_pts == 0.0 and stats.get("sack") is not None:
-                d_pts = (
-                    stats.get("sack", 0.0) * float(scoring_settings.get("sack", 1.0) or 1.0)
-                    + stats.get("int", 0.0) * float(scoring_settings.get("int", 2.0) or 2.0)
-                    + stats.get("fum_rec", 0.0) * float(scoring_settings.get("fum_rec", 2.0) or 2.0)
-                    + stats.get("def_td", 0.0) * float(scoring_settings.get("def_td", 6.0) or 6.0)
-                    + stats.get("blk_kick", 0.0)
-                    * float(scoring_settings.get("blk_kick", 2.0) or 2.0)
-                    + stats.get("safe", 0.0) * float(scoring_settings.get("safe", 2.0) or 2.0)
-                )
+            supported_dst_map = {
+                "sack": "sack",
+                "int": "int",
+                "fum_rec": "fum_rec",
+                "def_td": "def_td",
+                "blk_kick": "blk_kick",
+                "safe": "safe",
+            }
+            if not has_custom_settings:
+                d_pts = float(stats.get("pts_std", 0.0) or stats.get("pts_half_ppr", 0.0) or 0.0)
+                if math.isfinite(d_pts):
+                    d_round = round(d_pts, 2)
+                    return (d_round, d_round, d_round)
+                return None
+
+            configured_dst_rules: dict[str, float] = {}
+            for k, w in raw_scoring_settings.items():
+                if (
+                    k in KNOWN_OFFENSE_BASE_KEYS
+                    or k in KNOWN_OFFENSE_POS_BONUSES
+                    or k in KNOWN_OFFENSE_ONCE_BONUSES
+                    or k in KNOWN_OFFENSE_TD_BONUSES
+                    or k in KNOWN_K_KEYS
+                    or str(k).startswith("idp_")
+                ):
+                    continue
+
+                try:
+                    w_val = float(w)
+                    if not math.isfinite(w_val):
+                        return None
+                except (ValueError, TypeError):
+                    return None
+
+                if k not in supported_dst_map:
+                    if w_val != 0.0:
+                        return None
+                    continue
+
+                stat_name = supported_dst_map[k]
+                s_val = stats.get(stat_name)
+                if w_val != 0.0:
+                    if s_val is None:
+                        return None
+                    try:
+                        s_num = float(s_val)
+                        if not math.isfinite(s_num):
+                            return None
+                    except (ValueError, TypeError):
+                        return None
+                else:
+                    if s_val is not None:
+                        try:
+                            if not math.isfinite(float(s_val)):
+                                return None
+                        except (ValueError, TypeError):
+                            return None
+
+                configured_dst_rules[stat_name] = w_val
+
+            if not configured_dst_rules:
+                return None
+
+            d_pts = sum(
+                float(stats.get(s_name, 0.0) or 0.0) * w
+                for s_name, w in configured_dst_rules.items()
+            )
             d_round = round(d_pts, 2)
             return (d_round, d_round, d_round)
 
@@ -1468,7 +1547,11 @@ def score_weekly_projection(
                 if not isinstance(item, dict):
                     continue
                 sid, w_val = get_espn_item_weight(item, 17)
-                if sid is None or w_val == 0.0:
+                if sid is None:
+                    continue
+                if sid in (80, 198, 201):
+                    fg50_weights.append(w_val)
+                if w_val == 0.0:
                     continue
                 if sid == 86:
                     k_pts += stats.get("xpm", 0.0) * w_val
@@ -1478,8 +1561,6 @@ def score_weekly_projection(
                     k_pts += stats.get("fgm_30_39", 0.0) * w_val
                 elif sid == 77:
                     k_pts += stats.get("fgm_40_49", 0.0) * w_val
-                elif sid in (80, 198, 201):
-                    fg50_weights.append(w_val)
                 elif sid in (83, 85):
                     k_pts += stats.get("fgmiss", 0.0) * w_val
                 elif sid == 88:
@@ -1494,7 +1575,91 @@ def score_weekly_projection(
             return (k_lower, k_upper, k_base)
 
         elif norm_pos == "DST":
-            d_pts = float(stats.get("pts_std", 0.0) or stats.get("pts_half_ppr", 0.0) or 0.0)
+            espn_supported_dst = {
+                99: "sack",
+                95: "int",
+                96: "fum_rec",
+                104: "def_td",
+                97: "blk_kick",
+                98: "safe",
+            }
+            raw_scoring_items = (
+                scoring_settings.get("scoringItems") if isinstance(scoring_settings, dict) else None
+            )
+            has_custom_espn = isinstance(raw_scoring_items, list) and len(raw_scoring_items) > 0
+            if not has_custom_espn:
+                d_pts = float(stats.get("pts_std", 0.0) or stats.get("pts_half_ppr", 0.0) or 0.0)
+                if math.isfinite(d_pts):
+                    d_round = round(d_pts, 2)
+                    return (d_round, d_round, d_round)
+                return None
+
+            configured_espn_dst_rules: dict[str, float] = {}
+            for item in raw_scoring_items:
+                if not isinstance(item, dict):
+                    continue
+                sid = item.get("statId")
+                if not isinstance(sid, int):
+                    continue
+
+                ov = item.get("pointsOverrides")
+                ov_dict = ov if isinstance(ov, dict) else {}
+                has_pos_override = "16" in ov_dict
+
+                if has_pos_override:
+                    try:
+                        w_val = float(ov_dict["16"])
+                        if not math.isfinite(w_val):
+                            return None
+                    except (ValueError, TypeError):
+                        return None
+                else:
+                    if (
+                        sid in ESPN_OFFENSE_BASE_MAP
+                        or sid in ESPN_OFFENSE_BONUSES_MAP
+                        or sid in ESPN_KNOWN_K_STAT_IDS
+                    ):
+                        continue
+                    try:
+                        w_val = float(item.get("points", 0.0) or 0.0)
+                        if not math.isfinite(w_val):
+                            return None
+                    except (ValueError, TypeError):
+                        return None
+
+                if sid not in espn_supported_dst:
+                    if w_val != 0.0:
+                        return None
+                    continue
+
+                stat_name = espn_supported_dst[sid]
+                s_val = stats.get(stat_name)
+                if w_val != 0.0:
+                    if s_val is None:
+                        return None
+                    try:
+                        s_num = float(s_val)
+                        if not math.isfinite(s_num):
+                            return None
+                    except (ValueError, TypeError):
+                        return None
+                else:
+                    if s_val is not None:
+                        try:
+                            if not math.isfinite(float(s_val)):
+                                return None
+                        except (ValueError, TypeError):
+                            return None
+
+                configured_espn_dst_rules[stat_name] = w_val
+
+            if not configured_espn_dst_rules:
+                return None
+
+            d_pts = sum(
+                float(stats.get(s_name, 0.0) or 0.0) * w
+                for s_name, w in configured_espn_dst_rules.items()
+            )
             d_round = round(d_pts, 2)
             return (d_round, d_round, d_round)
     return None
@@ -1646,20 +1811,33 @@ def get_nfl_schedule_context(
             (g for g in games if isinstance(g, dict) and int(g.get("week", 0)) == current_week),
             None,
         )
-        if not matching_game:
-            bye_teams.add(team)
+        if matching_game:
+            opp_str = str(matching_game.get("opponent") or "").upper().strip()
+            status_str = str(matching_game.get("status") or "").upper().strip()
+            if opp_str == "BYE" or status_str == "BYE":
+                bye_teams.add(team)
+            elif opp_str == "TBD" or status_str == "UNAVAILABLE":
+                pass
+            else:
+                g_date = matching_game.get("game_date") or matching_game.get("date")
+                if g_date and isinstance(g_date, str):
+                    try:
+                        dt_str = g_date.replace("Z", "+00:00")
+                        game_dt = datetime.datetime.fromisoformat(dt_str)
+                        if game_dt.tzinfo is None:
+                            game_dt = game_dt.replace(tzinfo=datetime.timezone.utc)
+                        if now_utc >= game_dt:
+                            locked_teams.add(team)
+                    except Exception:
+                        pass
         else:
-            g_date = matching_game.get("game_date") or matching_game.get("date")
-            if g_date and isinstance(g_date, str):
-                try:
-                    dt_str = g_date.replace("Z", "+00:00")
-                    game_dt = datetime.datetime.fromisoformat(dt_str)
-                    if game_dt.tzinfo is None:
-                        game_dt = game_dt.replace(tzinfo=datetime.timezone.utc)
-                    if now_utc >= game_dt:
-                        locked_teams.add(team)
-                except Exception:
-                    pass
+            has_genuine_games = any(
+                isinstance(g, dict)
+                and str(g.get("opponent") or "").upper().strip() not in ("", "TBD", "UNAVAILABLE")
+                for g in games
+            )
+            if has_genuine_games:
+                bye_teams.add(team)
     return (bye_teams, locked_teams)
 
 
@@ -1778,6 +1956,21 @@ def set_my_team(league_id: str, team_id: str, db_path: str = DB_PATH) -> dict[st
         conn.close()
 
 
+def _has_positive_slot(slots_or_positions: Any, target_slots: set[str]) -> bool:
+    if isinstance(slots_or_positions, dict):
+        for slot, count in slots_or_positions.items():
+            if str(slot).upper().strip() in target_slots:
+                try:
+                    if float(count) > 0:
+                        return True
+                except (ValueError, TypeError):
+                    continue
+        return False
+    if isinstance(slots_or_positions, (list, tuple, set)):
+        return any(str(s).upper().strip() in target_slots for s in slots_or_positions)
+    return False
+
+
 def is_dynasty_league(league: dict[str, Any]) -> bool:
     """Returns True if the league is a dynasty format, False if redraft."""
     settings = league.get("settings") or {}
@@ -1786,13 +1979,17 @@ def is_dynasty_league(league: dict[str, Any]) -> bool:
         return True
     if lt == "redraft":
         return False
-    if settings.get("type") == 2 or settings.get("sleeper_type") == 2:
+    if settings.get("type") in (2, "2") or settings.get("sleeper_type") in (2, "2"):
         return True
     name = str(league.get("name") or "").lower()
     if "dynasty" in name:
         return True
-    roster_positions = settings.get("roster_positions") or []
-    return any(str(p).upper() == "TAXI" for p in roster_positions)
+    roster_positions = settings.get("roster_positions")
+    if roster_positions is None or (
+        isinstance(roster_positions, (dict, list, tuple, set)) and len(roster_positions) == 0
+    ):
+        roster_positions = settings.get("rosterSlots") or []
+    return _has_positive_slot(roster_positions, {"TAXI"})
 
 
 def get_league_format_key(league: dict[str, Any] | None) -> str:
@@ -1804,10 +2001,12 @@ def get_league_format_key(league: dict[str, Any] | None) -> str:
         return "dyn_sf"
 
     cur_settings = league.get("settings", {}) or {}
-    roster_slots = cur_settings.get("rosterSlots") or cur_settings.get("roster_positions") or []
-    has_superflex = any(
-        str(s).upper() in ("SUPERFLEX", "SUPER_FLEX", "REC_FLEX", "OP") for s in roster_slots
-    )
+    roster_slots = cur_settings.get("rosterSlots")
+    if roster_slots is None or (
+        isinstance(roster_slots, (dict, list, tuple, set)) and len(roster_slots) == 0
+    ):
+        roster_slots = cur_settings.get("roster_positions") or []
+    has_superflex = _has_positive_slot(roster_slots, {"SUPERFLEX", "SUPER_FLEX", "REC_FLEX", "OP"})
     is_dyn = is_dynasty_league(league)
 
     if is_dyn:
@@ -4746,6 +4945,24 @@ def get_team_view_data(
         s_lower = s_bounds[0] if s_bounds else 0.0
         s_upper = s_bounds[1] if s_bounds else 0.0
 
+        if s_ctx.get("is_locked"):
+            hazard_cards.append(
+                {
+                    "type": "LINEUP_HAZARD",
+                    "severity": "high",
+                    "starter_player": s_name,
+                    "starter_slot": s_slot,
+                    "bench_player": None,
+                    "starter_points": {"lower": s_lower, "upper": s_upper} if s_bounds else None,
+                    "bench_points": None,
+                    "guaranteed_gain": None,
+                    "reason": hazard_reason,
+                    "is_locked": True,
+                    "message": f"🚨 Starter {s_name} is {hazard_reason} in slot {s_slot} (game locked, cannot be swapped).",
+                }
+            )
+            continue
+
         eligible_candidates = []
         for b_ctx in bench_ctx:
             b = b_ctx["player"]
@@ -5628,6 +5845,11 @@ def discover_sleeper_leagues(
                                     "scoring": lg.get("scoring_settings", {}),
                                     "roster_positions": lg.get("roster_positions", []),
                                     "status": lg.get("status"),
+                                    "type": (
+                                        lg.get("settings", {}).get("type")
+                                        if isinstance(lg.get("settings"), dict)
+                                        else lg.get("type")
+                                    ),
                                 }
                             )
                     if discovered and season:
@@ -5868,12 +6090,20 @@ def fetch_sleeper_league(
             }
         )
 
+    raw_settings = lg_data.get("settings") if isinstance(lg_data.get("settings"), dict) else {}
+    sleeper_type = raw_settings.get("type") if "type" in raw_settings else lg_data.get("type")
+
     new_settings = {
         "platformLeagueId": clean_id,
         "total_rosters": lg_data.get("total_rosters"),
         "roster_positions": lg_data.get("roster_positions"),
         "scoring_settings": lg_data.get("scoring_settings"),
     }
+    if sleeper_type is not None:
+        try:
+            new_settings["type"] = int(sleeper_type)
+        except (ValueError, TypeError):
+            new_settings["type"] = sleeper_type
     if my_username:
         new_settings["username"] = my_username
 

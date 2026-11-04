@@ -4462,8 +4462,10 @@
     }
   }
 
-  function saveLeagueSetup() {
-    setupIsDirty = false;
+  function captureLeagueSetupFromDom() {
+    if (!$('setup_team_count') && !$('setup_league_name')) {
+      return { suppliedSwid: '', suppliedS2: '' };
+    }
     syncSetupInputsFromDom();
     const s = global.state.settings;
     const prevLeagueType = s.leagueType;
@@ -4474,9 +4476,15 @@
           ? String(new Date().getFullYear() - 1)
           : String(new Date().getFullYear());
 
-    s.leagueName = ($('setup_league_name').value || 'Your Draft Board').trim();
-    s.teams = Math.max(2, Math.min(32, parseInt($('setup_team_count').value, 10) || 12));
-    s.mode = $('setup_mode_select').value;
+    if ($('setup_league_name')) {
+      s.leagueName = ($('setup_league_name').value || 'Your Draft Board').trim();
+    }
+    if ($('setup_team_count')) {
+      s.teams = Math.max(2, Math.min(32, parseInt($('setup_team_count').value, 10) || 12));
+    }
+    if ($('setup_mode_select')) {
+      s.mode = $('setup_mode_select').value;
+    }
     if ($('setup_leaguetype_select')) {
       s.leagueType = $('setup_leaguetype_select').value;
       if (s.leagueType !== prevLeagueType) {
@@ -4487,12 +4495,19 @@
         }
       }
     }
-    s.scoring = $('setup_scoring_select').value;
-    s.qbFormat = $('setup_qb_select').value;
+    if ($('setup_scoring_select')) {
+      s.scoring = $('setup_scoring_select').value;
+    }
+    if ($('setup_qb_select')) {
+      s.qbFormat = $('setup_qb_select').value;
+    }
     s.slot = setupMySlot;
-    s.teamNames = setupDraftNames.slice(0, s.teams);
-    while (s.teamNames.length < s.teams) s.teamNames.push(`Team ${s.teamNames.length + 1}`);
-
+    if (Array.isArray(setupDraftNames)) {
+      s.teamNames = setupDraftNames.slice(0, s.teams);
+      while (s.teamNames.length < s.teams) {
+        s.teamNames.push(`Team ${s.teamNames.length + 1}`);
+      }
+    }
     if ($('setup_max_keepers')) {
       s.maxKeepers = Math.max(0, Math.min(10, parseInt($('setup_max_keepers').value, 10) || 0));
     }
@@ -4515,28 +4530,45 @@
     if (suppliedSwid) s.espnSwid = suppliedSwid;
     if (suppliedS2) s.espnS2 = suppliedS2;
 
-    s.rosterSlots = {
-      qb: Math.max(0, parseInt($('setup_roster_qb').value, 10) || 0),
-      rb: Math.max(0, parseInt($('setup_roster_rb').value, 10) || 0),
-      wr: Math.max(0, parseInt($('setup_roster_wr').value, 10) || 0),
-      te: Math.max(0, parseInt($('setup_roster_te').value, 10) || 0),
-      flex: Math.max(0, parseInt($('setup_roster_flex').value, 10) || 0),
-      superflex: Math.max(0, parseInt($('setup_roster_superflex').value, 10) || 0),
-      k: Math.max(0, parseInt($('setup_roster_k').value, 10) || 0),
-      dst: Math.max(0, parseInt($('setup_roster_dst').value, 10) || 0),
-      bench: Math.max(0, parseInt($('setup_roster_bench').value, 10) || 0),
-    };
+    if ($('setup_roster_qb') && $('setup_roster_qb').value !== '') {
+      s.rosterSlots = {
+        qb: Math.max(0, parseInt($('setup_roster_qb').value, 10) || 0),
+        rb: Math.max(0, parseInt($('setup_roster_rb').value, 10) || 0),
+        wr: Math.max(0, parseInt($('setup_roster_wr').value, 10) || 0),
+        te: Math.max(0, parseInt($('setup_roster_te').value, 10) || 0),
+        flex: Math.max(0, parseInt($('setup_roster_flex').value, 10) || 0),
+        superflex: Math.max(0, parseInt($('setup_roster_superflex').value, 10) || 0),
+        k: Math.max(0, parseInt($('setup_roster_k').value, 10) || 0),
+        dst: Math.max(0, parseInt($('setup_roster_dst').value, 10) || 0),
+        bench: Math.max(0, parseInt($('setup_roster_bench').value, 10) || 0),
+      };
+      const starters =
+        s.rosterSlots.qb +
+        s.rosterSlots.rb +
+        s.rosterSlots.wr +
+        s.rosterSlots.te +
+        s.rosterSlots.flex +
+        s.rosterSlots.superflex +
+        s.rosterSlots.k +
+        s.rosterSlots.dst;
+      s.rounds = Math.max(1, starters + s.rosterSlots.bench);
+    } else if ($('setup_rounds_count')) {
+      s.rounds = Math.max(1, Math.min(50, parseInt($('setup_rounds_count').value, 10) || 20));
+    }
 
-    const starters =
-      s.rosterSlots.qb +
-      s.rosterSlots.rb +
-      s.rosterSlots.wr +
-      s.rosterSlots.te +
-      s.rosterSlots.flex +
-      s.rosterSlots.superflex +
-      s.rosterSlots.k +
-      s.rosterSlots.dst;
-    s.rounds = Math.max(1, starters + s.rosterSlots.bench);
+    return { suppliedSwid, suppliedS2 };
+  }
+
+  function saveLeagueSetup() {
+    setupIsDirty = false;
+    const { suppliedSwid, suppliedS2 } = captureLeagueSetupFromDom();
+    const s = global.state.settings;
+    const defSeason =
+      typeof global.getDefaultSeason === 'function'
+        ? global.getDefaultSeason()
+        : new Date().getMonth() === 0
+          ? String(new Date().getFullYear() - 1)
+          : String(new Date().getFullYear());
 
     // Synchronize league with In-Season Manager SQLite store
     const activeId =
@@ -4591,6 +4623,12 @@
       })
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
+          if (
+            data?.ok &&
+            typeof global.inSeasonManager?.invalidatePlayerDetailsCache === 'function'
+          ) {
+            global.inSeasonManager.invalidatePlayerDetailsCache();
+          }
           if (data?.ok && typeof global.inSeasonManager?.fetchLeagues === 'function') {
             global.inSeasonManager.fetchLeagues().then(() => {
               if (typeof global.inSeasonManager?.refreshCurrentView === 'function') {
@@ -4629,59 +4667,9 @@
     }
 
     // Auto-commit any open league setup inputs so changes aren't lost across refresh
-    if ($('setup_team_count')) {
+    if ($('setup_team_count') || $('setup_league_name')) {
       try {
-        syncSetupInputsFromDom();
-        const s = global.state.settings;
-        const prevLeagueType = s.leagueType;
-        if ($('setup_league_name'))
-          s.leagueName = ($('setup_league_name').value || "Ken's Draft Board").trim();
-        if ($('setup_team_count'))
-          s.teams = Math.max(2, Math.min(32, parseInt($('setup_team_count').value, 10) || 12));
-        if ($('setup_mode_select')) s.mode = $('setup_mode_select').value;
-        if ($('setup_leaguetype_select')) {
-          s.leagueType = $('setup_leaguetype_select').value;
-          if (s.leagueType !== prevLeagueType) {
-            if (s.leagueType === 'redraft') {
-              s.blend = 0;
-            } else if (s.leagueType === 'dynasty' && s.blend === 0) {
-              s.blend = 60;
-            }
-          }
-        }
-        if ($('setup_scoring_select')) s.scoring = $('setup_scoring_select').value;
-        if ($('setup_qb_select')) s.qbFormat = $('setup_qb_select').value;
-        s.slot = setupMySlot;
-        if (Array.isArray(setupDraftNames)) {
-          s.teamNames = setupDraftNames.slice(0, s.teams);
-          while (s.teamNames.length < s.teams) s.teamNames.push(`Team ${s.teamNames.length + 1}`);
-        }
-        if ($('setup_max_keepers')) {
-          s.maxKeepers = Math.max(0, Math.min(10, parseInt($('setup_max_keepers').value, 10) || 0));
-        }
-        if ($('setup_roster_qb')) {
-          s.rosterSlots = {
-            qb: Math.max(0, parseInt($('setup_roster_qb').value, 10) || 0),
-            rb: Math.max(0, parseInt($('setup_roster_rb').value, 10) || 0),
-            wr: Math.max(0, parseInt($('setup_roster_wr').value, 10) || 0),
-            te: Math.max(0, parseInt($('setup_roster_te').value, 10) || 0),
-            flex: Math.max(0, parseInt($('setup_roster_flex').value, 10) || 0),
-            superflex: Math.max(0, parseInt($('setup_roster_superflex').value, 10) || 0),
-            k: Math.max(0, parseInt($('setup_roster_k').value, 10) || 0),
-            dst: Math.max(0, parseInt($('setup_roster_dst').value, 10) || 0),
-            bench: Math.max(0, parseInt($('setup_roster_bench').value, 10) || 0),
-          };
-          const starters =
-            s.rosterSlots.qb +
-            s.rosterSlots.rb +
-            s.rosterSlots.wr +
-            s.rosterSlots.te +
-            s.rosterSlots.flex +
-            s.rosterSlots.superflex +
-            s.rosterSlots.k +
-            s.rosterSlots.dst;
-          s.rounds = Math.max(1, starters + s.rosterSlots.bench);
-        }
+        captureLeagueSetupFromDom();
         global.save();
       } catch (err) {
         console.warn('Failed to auto-save setup prior to data refresh:', err);
@@ -4807,47 +4795,8 @@
   }
 
   function openKeepersModal() {
-    if ($('setup_team_count')) {
-      syncSetupInputsFromDom();
-      const s = global.state.settings;
-      if ($('setup_league_name'))
-        s.leagueName = ($('setup_league_name').value || "Ken's Draft Board").trim();
-      s.teams = Math.max(2, Math.min(32, parseInt($('setup_team_count').value, 10) || 12));
-      if ($('setup_mode_select')) s.mode = $('setup_mode_select').value;
-      if ($('setup_leaguetype_select')) s.leagueType = $('setup_leaguetype_select').value;
-      if ($('setup_scoring_select')) s.scoring = $('setup_scoring_select').value;
-      if ($('setup_qb_select')) s.qbFormat = $('setup_qb_select').value;
-      s.slot = setupMySlot;
-      s.teamNames = setupDraftNames.slice(0, s.teams);
-      while (s.teamNames.length < s.teams) s.teamNames.push(`Team ${s.teamNames.length + 1}`);
-      if ($('setup_max_keepers')) {
-        s.maxKeepers = Math.max(0, Math.min(10, parseInt($('setup_max_keepers').value, 10) || 0));
-      }
-      if ($('setup_roster_qb') && $('setup_roster_qb').value !== '') {
-        s.rosterSlots = {
-          qb: Math.max(0, parseInt($('setup_roster_qb').value, 10) || 0),
-          rb: Math.max(0, parseInt($('setup_roster_rb').value, 10) || 0),
-          wr: Math.max(0, parseInt($('setup_roster_wr').value, 10) || 0),
-          te: Math.max(0, parseInt($('setup_roster_te').value, 10) || 0),
-          flex: Math.max(0, parseInt($('setup_roster_flex').value, 10) || 0),
-          superflex: Math.max(0, parseInt($('setup_roster_superflex').value, 10) || 0),
-          k: Math.max(0, parseInt($('setup_roster_k').value, 10) || 0),
-          dst: Math.max(0, parseInt($('setup_roster_dst').value, 10) || 0),
-          bench: Math.max(0, parseInt($('setup_roster_bench').value, 10) || 0),
-        };
-        const starters =
-          s.rosterSlots.qb +
-          s.rosterSlots.rb +
-          s.rosterSlots.wr +
-          s.rosterSlots.te +
-          s.rosterSlots.flex +
-          s.rosterSlots.superflex +
-          s.rosterSlots.k +
-          s.rosterSlots.dst;
-        s.rounds = Math.max(1, starters + s.rosterSlots.bench);
-      } else if ($('setup_rounds_count')) {
-        s.rounds = Math.max(1, Math.min(50, parseInt($('setup_rounds_count').value, 10) || 16));
-      }
+    if ($('setup_team_count') || $('setup_league_name')) {
+      captureLeagueSetupFromDom();
       global.save();
     }
     editingKeeperId = null;

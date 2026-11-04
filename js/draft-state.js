@@ -1366,9 +1366,14 @@ if (typeof window !== 'undefined' && !window.global) {
           body: JSON.stringify({ leagues: batchPayload }),
         })
           .then((res) => (res.ok ? res.json() : null))
-          .then((_data) => {
-            if (typeof global.inSeasonManager?.fetchLeagues === 'function') {
-              global.inSeasonManager.fetchLeagues();
+          .then((data) => {
+            if (data?.ok) {
+              if (typeof global.inSeasonManager?.invalidatePlayerDetailsCache === 'function') {
+                global.inSeasonManager.invalidatePlayerDetailsCache();
+              }
+              if (typeof global.inSeasonManager?.fetchLeagues === 'function') {
+                global.inSeasonManager.fetchLeagues();
+              }
             }
           })
           .catch((_e) => {});
@@ -1379,7 +1384,26 @@ if (typeof window !== 'undefined' && !window.global) {
       const l = parsed.league;
       const newId = `league_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
       const name = l.name || 'Imported League';
-      const normalizedState = normalizeState(l.state || {});
+      const rawState = l.state || {};
+      if (!rawState.log && Array.isArray(rawState.draftLog)) {
+        rawState.log = rawState.draftLog;
+      }
+      rawState.playerSnapshots =
+        rawState.playerSnapshots && typeof rawState.playerSnapshots === 'object'
+          ? rawState.playerSnapshots
+          : {};
+
+      const reconcileFn =
+        typeof reconcileStateWithNewPlayerPool === 'function'
+          ? reconcileStateWithNewPlayerPool
+          : typeof global.reconcileStateWithNewPlayerPool === 'function'
+            ? global.reconcileStateWithNewPlayerPool
+            : null;
+      if (typeof reconcileFn === 'function' && Array.isArray(PLAYERS) && PLAYERS.length > 0) {
+        reconcileFn(rawState, PLAYERS);
+      }
+
+      const normalizedState = normalizeState(rawState);
       normalizedState.settings.leagueName = name;
 
       try {
@@ -1420,9 +1444,14 @@ if (typeof window !== 'undefined' && !window.global) {
           body: JSON.stringify(addPayload),
         })
           .then((res) => (res.ok ? res.json() : null))
-          .then((_data) => {
-            if (typeof global.inSeasonManager?.fetchLeagues === 'function') {
-              global.inSeasonManager.fetchLeagues();
+          .then((data) => {
+            if (data?.ok) {
+              if (typeof global.inSeasonManager?.invalidatePlayerDetailsCache === 'function') {
+                global.inSeasonManager.invalidatePlayerDetailsCache();
+              }
+              if (typeof global.inSeasonManager?.fetchLeagues === 'function') {
+                global.inSeasonManager.fetchLeagues();
+              }
             }
           })
           .catch((_e) => {});
@@ -1486,8 +1515,13 @@ if (typeof window !== 'undefined' && !window.global) {
         body: JSON.stringify({ leagues: batchPayload }),
       });
       const data = await res.json();
-      if (data?.ok && typeof global.inSeasonManager?.fetchLeagues === 'function') {
-        await global.inSeasonManager.fetchLeagues();
+      if (data?.ok) {
+        if (typeof global.inSeasonManager?.invalidatePlayerDetailsCache === 'function') {
+          global.inSeasonManager.invalidatePlayerDetailsCache();
+        }
+        if (typeof global.inSeasonManager?.fetchLeagues === 'function') {
+          await global.inSeasonManager.fetchLeagues();
+        }
       }
       return data;
     } catch (err) {

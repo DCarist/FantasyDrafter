@@ -141,6 +141,10 @@ mockStorage.set(
 
 // Load draft-state.js in mock environment
 Object.assign(globalThis, L);
+globalThis.reconcileStateWithNewPlayerPool = L.reconcileStateWithNewPlayerPool;
+if (typeof global !== 'undefined') {
+  global.reconcileStateWithNewPlayerPool = L.reconcileStateWithNewPlayerPool;
+}
 const fs = require('node:fs');
 const stateCode = fs.readFileSync('./js/draft-state.js', 'utf8');
 // biome-ignore lint/security/noGlobalEval: test environment evaluation of draft-state.js
@@ -356,6 +360,242 @@ try {
 } finally {
   globalThis.localStorage.setItem = setItemBeforeFailure;
 }
+
+// --- 9. H3 Single-Backup Snapshot Reconciliation ---
+const fixturePlayers = [
+  { id: 0, name: 'Patrick Mahomes', pos: 'QB', team: 'KC', bye: 6 },
+  { id: 1, name: 'Justin Jefferson', pos: 'WR', team: 'MIN', bye: 7 },
+  { id: 2, name: 'Christian McCaffrey', pos: 'RB', team: 'SF', bye: 9 },
+  { id: 3, name: 'CeeDee Lamb', pos: 'WR', team: 'DAL', bye: 7 },
+  { id: 4, name: 'Bijan Robinson', pos: 'RB', team: 'ATL', bye: 12 },
+];
+
+// Ensure production reconcile symbol is exposed in context
+globalThis.reconcileStateWithNewPlayerPool = L.reconcileStateWithNewPlayerPool;
+if (typeof global !== 'undefined') {
+  global.reconcileStateWithNewPlayerPool = L.reconcileStateWithNewPlayerPool;
+}
+if (typeof window !== 'undefined') {
+  window.reconcileStateWithNewPlayerPool = L.reconcileStateWithNewPlayerPool;
+}
+
+// Ensure PLAYERS closure and host references fixture correctly before import
+if (Array.isArray(globalThis.PLAYERS)) {
+  globalThis.PLAYERS.length = 0;
+  globalThis.PLAYERS.push(...fixturePlayers);
+} else {
+  globalThis.PLAYERS = fixturePlayers.slice();
+}
+if (typeof window !== 'undefined') {
+  window.PLAYERS = globalThis.PLAYERS;
+  window.DRAFT_DATA = { players: fixturePlayers };
+}
+
+let managerAddPostedPayload = null;
+globalThis.inSeasonManager = {
+  invalidatePlayerDetailsCache: () => {},
+  fetchLeagues: async () => {},
+};
+const savedProfilesFetch = globalThis.fetch;
+globalThis.fetch = async (url, opts) => {
+  if (url === '/api/manager/leagues/add') {
+    managerAddPostedPayload = JSON.parse(opts.body);
+    return { ok: true, json: async () => ({ ok: true, id: managerAddPostedPayload.id }) };
+  }
+  if (url === '/api/manager/leagues/batch-add') {
+    return { ok: true, json: async () => ({ ok: true, count: 1 }) };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+// Reordered single backup:
+// Old pool had:
+// 0: Justin Jefferson (now index 1)
+// 1: Patrick Mahomes (now index 0)
+// 2: Bijan Robinson (now index 4)
+// 3: Dropped Veteran (not in new pool)
+const reorderedSingleBackup = {
+  version: 2,
+  settings: {
+    leagueName: 'Reordered Pool League',
+    teams: 4,
+    slot: 1,
+    mode: 'snake',
+    maxKeepers: 2,
+  },
+  keepers: [
+    {
+      id: 'k_reorder_1',
+      slot: 1,
+      round: 1,
+      playerId: 0,
+      playerName: 'Justin Jefferson',
+      playerPos: 'WR',
+      playerTeam: 'MIN',
+      playerBye: 7,
+    },
+    {
+      id: 'k_reorder_2',
+      slot: 2,
+      round: 2,
+      playerId: 3,
+      playerName: 'Dropped Veteran',
+      playerPos: 'TE',
+      playerTeam: 'FA',
+      playerBye: null,
+    },
+  ],
+  draftLog: [
+    {
+      overall: 1,
+      playerId: 1,
+      name: 'Patrick Mahomes',
+      pos: 'QB',
+      team: 'KC',
+      mine: true,
+    },
+    {
+      overall: 2,
+      playerId: 3,
+      name: 'Dropped Veteran',
+      pos: 'TE',
+      team: 'FA',
+      mine: false,
+    },
+  ],
+  watchlist: [0, 2, 3], // Jefferson(0->1), Robinson(2->4), Dropped(3->dropped)
+  queue: [1, 3], // Mahomes(1->0), Dropped(3->dropped)
+  playerSnapshots: {
+    0: { name: 'Justin Jefferson', pos: 'WR', team: 'MIN', bye: 7 },
+    1: { name: 'Patrick Mahomes', pos: 'QB', team: 'KC', bye: 6 },
+    2: { name: 'Bijan Robinson', pos: 'RB', team: 'ATL', bye: 12 },
+    3: { name: 'Dropped Veteran', pos: 'TE', team: 'FA', bye: null },
+  },
+  tradedPicks: {},
+};
+
+const reorderedImportRes = globalThis.importLeagueBackup(reorderedSingleBackup);
+eq(reorderedImportRes.ok, true, 'Reordered single backup imports successfully');
+
+// In-memory state assertions
+eq(
+  globalThis.state.keepers[0].playerId,
+  1,
+  'Keeper 1 (Justin Jefferson) remapped from old index 0 to new pool index 1',
+);
+eq(globalThis.state.keepers[0].playerName, 'Justin Jefferson', 'Keeper 1 preserves playerName');
+eq(
+  globalThis.state.keepers[1].playerId,
+  null,
+  'Keeper 2 (Dropped Veteran) cleared playerId per reconcile policy',
+);
+eq(
+  globalThis.state.keepers[1].customName,
+  'Dropped Veteran',
+  'Keeper 2 converts to unlisted custom keeper with customName',
+);
+eq(
+  globalThis.state.keepers[1].wasDroppedFromPool,
+  true,
+  'Keeper 2 marked wasDroppedFromPool = true',
+);
+
+eq(
+  globalThis.state.log[0].playerId,
+  0,
+  'Draft pick 1 (Patrick Mahomes) remapped from old index 1 to new pool index 0 (valid zero ID)',
+);
+eq(globalThis.state.log[0].name, 'Patrick Mahomes', 'Draft pick 1 preserves name');
+eq(
+  globalThis.state.log[1].playerId,
+  null,
+  'Draft pick 2 (Dropped Veteran) cleared playerId per reconcile policy',
+);
+eq(
+  globalThis.state.log[1].customName,
+  'Dropped Veteran',
+  'Draft pick 2 converted to unlisted pick',
+);
+eq(globalThis.state.log[1].isUnlisted, true, 'Draft pick 2 marked isUnlisted = true');
+
+eq(
+  globalThis.state.watchlist,
+  [1, 4],
+  'Watchlist remapped old IDs [0, 2] to [1, 4] and dropped missing ID 3',
+);
+eq(
+  globalThis.state.queue,
+  [0],
+  'Queue remapped old ID 1 to 0 (valid zero ID) and dropped missing ID 3',
+);
+
+eq(
+  globalThis.state.playerSnapshots[0]?.name,
+  'Patrick Mahomes',
+  'Snapshot for zero ID 0 preserved in memory',
+);
+eq(
+  globalThis.state.playerSnapshots[1]?.name,
+  'Justin Jefferson',
+  'Snapshot for ID 1 preserved in memory',
+);
+eq(
+  globalThis.state.playerSnapshots[4]?.name,
+  'Bijan Robinson',
+  'Snapshot for ID 4 preserved in memory',
+);
+
+// LocalStorage assertions
+const storedLeague = JSON.parse(mockStorage.get(`fantasy_drafter_league_${reorderedImportRes.id}`));
+eq(
+  storedLeague.keepers[0].playerId,
+  1,
+  'Stored league in localStorage has remapped keeper playerId 1',
+);
+eq(storedLeague.log[0].playerId, 0, 'Stored league in localStorage has remapped pick zero ID 0');
+eq(storedLeague.watchlist, [1, 4], 'Stored league in localStorage has remapped watchlist [1, 4]');
+eq(storedLeague.queue, [0], 'Stored league in localStorage has remapped queue [0]');
+
+// Outgoing manager add payload assertion
+assert(managerAddPostedPayload != null, 'Manual draft state posted to /api/manager/leagues/add');
+eq(
+  managerAddPostedPayload.draft_state.log[0].playerId,
+  0,
+  'Outgoing manual draft state contains reconciled pick zero ID 0',
+);
+eq(
+  managerAddPostedPayload.draft_state.keepers[0].playerId,
+  1,
+  'Outgoing manual draft state contains reconciled keeper playerId 1',
+);
+eq(
+  managerAddPostedPayload.draft_state.watchlist,
+  [1, 4],
+  'Outgoing manual draft state contains reconciled watchlist [1, 4]',
+);
+
+// Same-pool import assertion
+const samePoolBackup = {
+  version: 2,
+  settings: { leagueName: 'Same Pool League', teams: 4 },
+  keepers: [{ id: 'k_same_0', slot: 1, round: 1, playerId: 0, playerName: 'Patrick Mahomes' }],
+  draftLog: [{ overall: 1, playerId: 1, name: 'Justin Jefferson', mine: true }],
+  watchlist: [0, 1],
+  queue: [1],
+  playerSnapshots: {
+    0: { name: 'Patrick Mahomes', pos: 'QB', team: 'KC', bye: 6 },
+    1: { name: 'Justin Jefferson', pos: 'WR', team: 'MIN', bye: 7 },
+  },
+};
+const samePoolRes = globalThis.importLeagueBackup(samePoolBackup);
+eq(samePoolRes.ok, true, 'Same pool single backup imports successfully');
+eq(globalThis.state.keepers[0].playerId, 0, 'Same pool keeper retains playerId 0');
+eq(globalThis.state.log[0].playerId, 1, 'Same pool log retains playerId 1');
+eq(globalThis.state.watchlist, [0, 1], 'Same pool watchlist retains [0, 1]');
+eq(globalThis.state.queue, [1], 'Same pool queue retains [1]');
+
+// Restore fetch
+globalThis.fetch = savedProfilesFetch;
 const success = finishSuite('Multi-League Profiles & Manifest Management');
 if (!success) {
   process.exit(1);
