@@ -208,6 +208,154 @@ eq(globalThis.getLeagueList().length, 1, 'Only 1 league left');
 const lastDeleteRes = globalThis.deleteLeague(remaining[0].id);
 eq(lastDeleteRes.ok, false, 'Prevents deleting the last remaining league');
 
+// --- 8. Non-destructive Multi-Backup Import & Activation ---
+// Scenario A: Multi-backup import where incoming active ID is DIFFERENT from workspace
+globalThis.state.log = [
+  { overall: 1, playerId: 5, mine: true },
+  { overall: 2, playerId: 12, mine: false },
+  { overall: 3, playerId: 20, mine: false },
+];
+globalThis.state.settings.leagueName = 'Workspace Prior League';
+globalThis.save();
+
+const diffBackupPayload = {
+  version: 1,
+  backupType: 'fantasy_drafter_multi_league_backup',
+  manifest: {
+    version: 1,
+    activeLeagueId: 'league_incoming_diff_1',
+    leagues: [
+      { id: 'league_incoming_diff_1', name: 'Incoming League Diff' },
+      { id: 'league_incoming_diff_2', name: 'Incoming Second' },
+    ],
+  },
+  leagues: {
+    league_incoming_diff_1: {
+      settings: { leagueName: 'Incoming League Diff', teams: 12, mode: 'snake' },
+      log: [
+        { overall: 1, playerId: 101, mine: false },
+        { overall: 2, playerId: 102, mine: true },
+        { overall: 3, playerId: 103, mine: false },
+        { overall: 4, playerId: 104, mine: true },
+      ],
+      keepers: [],
+    },
+    league_incoming_diff_2: {
+      settings: { leagueName: 'Incoming Second', teams: 10, mode: '3rr' },
+      log: [{ overall: 1, playerId: 201, mine: true }],
+      keepers: [],
+    },
+  },
+};
+
+const diffImportRes = globalThis.importLeagueBackup(diffBackupPayload);
+eq(diffImportRes.ok, true, 'Multi-backup import succeeds for different incoming active ID');
+eq(diffImportRes.count, 2, 'Reports 2 leagues imported');
+eq(globalThis.getActiveLeagueId(), 'league_incoming_diff_1', 'Switched to incoming active ID');
+eq(
+  globalThis.state.settings.leagueName,
+  'Incoming League Diff',
+  'Active state settings reflects incoming backup, not prior workspace',
+);
+eq(
+  globalThis.state.log.length,
+  4,
+  'Active draft log loaded 4 incoming picks without pre-load workspace overwrite',
+);
+const storedDiff1 = JSON.parse(mockStorage.get('fantasy_drafter_league_league_incoming_diff_1'));
+eq(storedDiff1.log.length, 4, 'Stored incoming league preserves 4 picks in localStorage');
+eq(
+  storedDiff1.settings.leagueName,
+  'Incoming League Diff',
+  'Stored incoming league preserves incoming settings name in localStorage',
+);
+
+// Scenario B: Multi-backup import where incoming active ID is the SAME as the active league
+const activeSameId = globalThis.getActiveLeagueId();
+// Set in-memory workspace to have 1 pick
+globalThis.state.settings.leagueName = 'Prior In-Memory Before Restore';
+globalThis.state.log = [{ overall: 1, playerId: 999, mine: true }];
+globalThis.save();
+
+const sameIdBackupPayload = {
+  version: 1,
+  backupType: 'fantasy_drafter_multi_league_backup',
+  manifest: {
+    version: 1,
+    activeLeagueId: activeSameId,
+    leagues: [{ id: activeSameId, name: 'Restored Same-ID League' }],
+  },
+  leagues: {
+    [activeSameId]: {
+      settings: { leagueName: 'Restored Same-ID League', teams: 14, mode: 'snake' },
+      log: [
+        { overall: 1, playerId: 301, mine: false },
+        { overall: 2, playerId: 302, mine: false },
+        { overall: 3, playerId: 303, mine: true },
+        { overall: 4, playerId: 304, mine: false },
+        { overall: 5, playerId: 305, mine: true },
+        { overall: 6, playerId: 306, mine: false },
+      ],
+      keepers: [],
+    },
+  },
+};
+
+const sameImportRes = globalThis.importLeagueBackup(sameIdBackupPayload);
+eq(sameImportRes.ok, true, 'Multi-backup import succeeds for same incoming active ID');
+eq(globalThis.getActiveLeagueId(), activeSameId, 'Active league ID remains same ID');
+eq(
+  globalThis.state.settings.leagueName,
+  'Restored Same-ID League',
+  'Settings reflects restored incoming backup, not prior in-memory workspace',
+);
+eq(
+  globalThis.state.log.length,
+  6,
+  'Restored league preserves 6 incoming picks without save-before-load overwrite',
+);
+
+const reloadedSame = globalThis.load(activeSameId);
+eq(reloadedSame.log.length, 6, 'Reloading same-ID league from storage yields 6 picks');
+eq(
+  reloadedSame.settings.leagueName,
+  'Restored Same-ID League',
+  'Reloading same-ID league from storage yields restored league name',
+);
+
+// A failed storage write must not discard a parsed single-league backup in memory.
+const beforeStorageFailureId = globalThis.getActiveLeagueId();
+const setItemBeforeFailure = globalThis.localStorage.setItem;
+globalThis.localStorage.setItem = (key, value) => {
+  if (
+    key.startsWith('fantasy_drafter_league_') &&
+    key !== `fantasy_drafter_league_${beforeStorageFailureId}`
+  ) {
+    throw new Error('Fixture storage unavailable');
+  }
+  setItemBeforeFailure(key, value);
+};
+try {
+  const memoryImport = globalThis.importLeagueBackup(
+    L.serializeDraftState({
+      settings: { leagueName: 'Memory Retained Import', teams: 4 },
+      draftLog: [{ overall: 1, customName: 'Retained Runner', customPos: 'RB' }],
+    }),
+  );
+  eq(memoryImport.ok, true, 'Single backup remains usable when storage is unavailable');
+  eq(
+    globalThis.state.settings.leagueName,
+    'Memory Retained Import',
+    'Parsed settings remain active after a failed storage write',
+  );
+  eq(
+    globalThis.state.log.map((pick) => pick.customName),
+    ['Retained Runner'],
+    'Parsed picks are not replaced by an empty workspace after storage failure',
+  );
+} finally {
+  globalThis.localStorage.setItem = setItemBeforeFailure;
+}
 const success = finishSuite('Multi-League Profiles & Manifest Management');
 if (!success) {
   process.exit(1);

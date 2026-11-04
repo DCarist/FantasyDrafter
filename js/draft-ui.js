@@ -4510,12 +4510,10 @@
     if ($('setup_season')) {
       s.season = ($('setup_season').value || '').trim() || defSeason;
     }
-    if ($('setup_espn_swid')) {
-      s.espnSwid = ($('setup_espn_swid').value || '').trim();
-    }
-    if ($('setup_espn_s2')) {
-      s.espnS2 = ($('setup_espn_s2').value || '').trim();
-    }
+    const suppliedSwid = ($('setup_espn_swid')?.value || '').trim();
+    const suppliedS2 = ($('setup_espn_s2')?.value || '').trim();
+    if (suppliedSwid) s.espnSwid = suppliedSwid;
+    if (suppliedS2) s.espnS2 = suppliedS2;
 
     s.rosterSlots = {
       qb: Math.max(0, parseInt($('setup_roster_qb').value, 10) || 0),
@@ -4550,52 +4548,52 @@
     s.inSeasonConnected = true;
 
     if (typeof fetch !== 'undefined') {
+      const isManual = !s.platform || s.platform === 'manual';
+      const settingsPayload = {
+        teams: s.teams,
+        scoring: s.scoring,
+        qbFormat: s.qbFormat,
+        leagueType: s.leagueType,
+        rosterSlots: s.rosterSlots,
+        mode: s.mode,
+        maxKeepers: s.maxKeepers,
+        platformLeagueId: s.platformLeagueId || '',
+      };
+      if (suppliedSwid) settingsPayload.espnSwid = suppliedSwid;
+      if (suppliedS2) settingsPayload.espnS2 = suppliedS2;
+
+      const payload = {
+        id: inSeasonId,
+        platform: s.platform || 'manual',
+        name: s.leagueName,
+        season: s.season || defSeason,
+        my_team_id: s.platformUserId || String(s.slot || 1),
+        settings: settingsPayload,
+      };
+
+      if (isManual) {
+        payload.draft_state = {
+          settings: s,
+          log: global.state?.log || [],
+          keepers: global.state?.keepers || [],
+          tradedPicks: global.state?.tradedPicks || s.tradedPicks || {},
+          playerSnapshots: global.state?.playerSnapshots || {},
+          teamNames: s.teamNames || [],
+          slot: s.slot || 1,
+          rosterSlots: s.rosterSlots,
+        };
+      }
+
       fetch('/api/manager/leagues/add', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: inSeasonId,
-          platform: s.platform || 'manual',
-          name: s.leagueName,
-          season: s.season || defSeason,
-          my_team_id: s.platformUserId || String(s.slot || 1),
-          settings: {
-            teams: s.teams,
-            scoring: s.scoring,
-            qbFormat: s.qbFormat,
-            leagueType: s.leagueType,
-            rosterSlots: s.rosterSlots,
-            mode: s.mode,
-            maxKeepers: s.maxKeepers,
-            platformLeagueId: s.platformLeagueId || '',
-            espnSwid: s.espnSwid || '',
-            espnS2: s.espnS2 || '',
-          },
-          draft_state: {
-            settings: s,
-            log: global.state?.log || [],
-            keepers: global.state?.keepers || [],
-            teamNames: s.teamNames || [],
-            slot: s.slot || 1,
-            rosterSlots: s.rosterSlots,
-          },
-        }),
+        body: JSON.stringify(payload),
       })
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           if (data?.ok && typeof global.inSeasonManager?.fetchLeagues === 'function') {
             global.inSeasonManager.fetchLeagues().then(() => {
-              if (
-                (s.platform === 'sleeper' || s.platform === 'espn') &&
-                s.platformLeagueId &&
-                typeof global.inSeasonManager?.syncLeague === 'function'
-              ) {
-                global.inSeasonManager.syncLeague(inSeasonId).then(async (res) => {
-                  if (res?.ok && typeof global.inSeasonManager?.refreshCurrentView === 'function') {
-                    await global.inSeasonManager.refreshCurrentView();
-                  }
-                });
-              } else if (typeof global.inSeasonManager?.refreshCurrentView === 'function') {
+              if (typeof global.inSeasonManager?.refreshCurrentView === 'function') {
                 global.inSeasonManager.refreshCurrentView();
               }
             });

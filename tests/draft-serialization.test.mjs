@@ -52,6 +52,7 @@ const sampleState = {
   watchlist: [5, 12, 18],
   queue: [3, 10, 25],
   tradedPicks: { 7: 4, 1: 2 },
+  playerSnapshots: { 0: { name: "Ja'Marr Chase", pos: 'WR', team: 'CIN', bye: 12 } },
   syncSettings: { sleeperDraftId: '12345678', espnAutoSync: true },
 };
 
@@ -63,7 +64,11 @@ eq(serialized.draftLog.length, 3, 'Preserves draftLog entries');
 eq(serialized.watchlist, [5, 12, 18], 'Preserves watchlist');
 eq(serialized.queue, [3, 10, 25], 'Preserves queue');
 eq(serialized.tradedPicks, { 7: 4, 1: 2 }, 'Preserves tradedPicks');
-
+eq(
+  serialized.playerSnapshots[0]?.name,
+  "Ja'Marr Chase",
+  'Preserves playerSnapshots in serializeDraftState',
+);
 // 3. deserializeDraftState (V2 payload)
 const jsonStr = JSON.stringify(serialized);
 const desRes = L.deserializeDraftState(jsonStr);
@@ -78,7 +83,11 @@ eq(desRes.state.draftLog[2].customPos, 'DB', 'Deserialized unlisted pick custom 
 eq(desRes.state.watchlist, [5, 12, 18], 'Deserialized watchlist');
 eq(desRes.state.queue, [3, 10, 25], 'Deserialized queue');
 eq(desRes.state.tradedPicks, { 7: 4, 1: 2 }, 'Deserialized tradedPicks');
-
+eq(
+  desRes.state.playerSnapshots[0]?.name,
+  "Ja'Marr Chase",
+  'Deserialized playerSnapshots in deserializeDraftState',
+);
 // 4. deserializeDraftState (Legacy V1 payload migration)
 const legacyV1Payload = {
   settings: { teams: 10, mySlot: 1, mode: 'snake' },
@@ -100,6 +109,51 @@ eq(L.deserializeDraftState(null).ok, false, 'Rejects null payload');
 eq(L.deserializeDraftState('not json').ok, false, 'Rejects invalid JSON syntax');
 eq(L.deserializeDraftState(12345).ok, false, 'Rejects primitive number payload');
 
+// 6. Multi-league backup serialization & deserialization with playerSnapshots
+const manifestFixture = {
+  version: 1,
+  activeLeagueId: 'league_1',
+  leagues: [{ id: 'league_1', name: 'Dynasty 2026' }],
+};
+const leaguesFixture = {
+  league_1: {
+    settings: { leagueName: 'Dynasty 2026', teams: 12 },
+    log: [{ overall: 1, playerId: 5, mine: false }],
+    playerSnapshots: { 5: { name: 'Player Five', pos: 'RB', team: 'KC' } },
+  },
+};
+const multiBackup = L.serializeLeagueBackup(manifestFixture, leaguesFixture);
+eq(
+  multiBackup.backupType,
+  'fantasy_drafter_multi_league_backup',
+  'serializeLeagueBackup has correct backupType',
+);
+eq(multiBackup.manifest.activeLeagueId, 'league_1', 'serializeLeagueBackup stores manifest');
+eq(
+  multiBackup.leagues.league_1.settings.leagueName,
+  'Dynasty 2026',
+  'serializeLeagueBackup stores leagues',
+);
+
+const desMulti = L.deserializeLeagueBackup(multiBackup);
+eq(desMulti.ok, true, 'deserializeLeagueBackup succeeds for multi-league');
+eq(desMulti.type, 'multi', 'Reports multi type');
+eq(desMulti.manifest.activeLeagueId, 'league_1', 'Restores manifest');
+eq(
+  desMulti.leagues.league_1.playerSnapshots[5]?.name,
+  'Player Five',
+  'Preserves playerSnapshots in multi-league',
+);
+
+// 7. Single-league draft state passed to deserializeLeagueBackup preserves playerSnapshots
+const desSingle = L.deserializeLeagueBackup(serialized);
+eq(desSingle.ok, true, 'deserializeLeagueBackup succeeds for single-league serialized draft');
+eq(desSingle.type, 'single', 'Reports single type');
+eq(
+  desSingle.league.state.playerSnapshots[0]?.name,
+  "Ja'Marr Chase",
+  'deserializeLeagueBackup preserves playerSnapshots for single-league backup',
+);
 const success = finishSuite('Draft State Serialization & Schema Versioning');
 if (!success) {
   process.exit(1);

@@ -18,6 +18,22 @@
   let serverRelaySource = null;
   let serverPollTimer = null;
   let lastSyncTimestamp = 0;
+  // Sync ownership generation tracking to invalidate stale in-flight continuations across context switches
+  let syncGeneration = 0;
+
+  function invalidateSyncContext() {
+    syncGeneration++;
+  }
+
+  function isSyncContextValid(generation, leagueId, draftId) {
+    if (generation !== syncGeneration) return false;
+    const currentLeagueId =
+      typeof global.getActiveLeagueId === 'function' ? global.getActiveLeagueId() : null;
+    if (currentLeagueId !== leagueId) return false;
+    const currentDraftId = global.state?.settings?.sleeperDraftId;
+    if (!currentDraftId || currentDraftId !== draftId) return false;
+    return true;
+  }
 
   function getServerHost() {
     try {
@@ -520,10 +536,14 @@
     if (!global.state.settings) global.state.settings = {};
 
     const prevId = global.state.settings.sleeperDraftId || '';
+    if (prevId !== draftId) {
+      invalidateSyncContext();
+    }
     global.state.settings.sleeperDraftId = draftId;
     global.state.settings.sleeperUsername = username;
 
     if (!draftId) {
+      invalidateSyncContext();
       if (syncState.sleeperTimer) {
         clearInterval(syncState.sleeperTimer);
         syncState.sleeperTimer = null;
@@ -535,6 +555,7 @@
       updateSyncBadge();
       updateSleeperStatusBox();
     } else if (prevId !== draftId && syncState.sleeperTimer) {
+      invalidateSyncContext();
       clearInterval(syncState.sleeperTimer);
       pollSleeperPicks();
       syncState.sleeperTimer = setInterval(pollSleeperPicks, 2000);
@@ -560,6 +581,7 @@
   }
 
   function disconnectSleeperDraft() {
+    invalidateSyncContext();
     const draftIdInput = document.getElementById('sync_sleeper_draft_id');
     const userInput = document.getElementById('sync_sleeper_username');
     if (draftIdInput) draftIdInput.value = '';
@@ -592,8 +614,13 @@
   }
 
   async function pollSleeperPicks() {
+    const activeLeagueId =
+      typeof global.getActiveLeagueId === 'function' ? global.getActiveLeagueId() : null;
     const draftId = global.state?.settings?.sleeperDraftId;
+    const dispatchGeneration = syncGeneration;
+
     if (!draftId) {
+      invalidateSyncContext();
       if (syncState.sleeperTimer) {
         clearInterval(syncState.sleeperTimer);
         syncState.sleeperTimer = null;
@@ -609,9 +636,15 @@
       const res = await fetch(
         `https://api.sleeper.app/v1/draft/${encodeURIComponent(draftId)}/picks`,
       );
+      if (!isSyncContextValid(dispatchGeneration, activeLeagueId, draftId)) {
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const picks = await res.json();
 
+      if (!isSyncContextValid(dispatchGeneration, activeLeagueId, draftId)) {
+        return;
+      }
       if (Array.isArray(picks)) {
         syncState.sleeperPicksCount = picks.length;
         syncState.sleeperLastPoll = new Date().toLocaleTimeString();
@@ -659,12 +692,16 @@
       updateSyncBadge();
       updateSleeperStatusBox();
     } catch (err) {
+      if (!isSyncContextValid(dispatchGeneration, activeLeagueId, draftId)) {
+        return;
+      }
       syncState.sleeperStatus = `Polling error: ${err.message}`;
       updateSleeperStatusBox();
     }
   }
 
   function toggleSleeperSync() {
+    invalidateSyncContext();
     const draftIdInput = document.getElementById('sync_sleeper_draft_id');
     const userInput = document.getElementById('sync_sleeper_username');
     const rawId = draftIdInput ? draftIdInput.value : global.state?.settings?.sleeperDraftId;
@@ -699,6 +736,7 @@
   }
 
   function switchSyncContext() {
+    invalidateSyncContext();
     if (syncState.sleeperTimer) {
       clearInterval(syncState.sleeperTimer);
       syncState.sleeperTimer = null;

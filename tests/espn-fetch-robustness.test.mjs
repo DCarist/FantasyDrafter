@@ -226,6 +226,23 @@ def refresh_response(result):
 refresh_ok, refresh_success_body, update_command = refresh_response(SimpleNamespace(returncode=0, stdout='', stderr=''))
 refresh_failed, refresh_failure_body, _ = refresh_response(SimpleNamespace(returncode=1, stdout='', stderr='fixture error'))
 
+# TLS verification failure fails closed without unverified retry
+import ssl
+tls_calls = []
+def cert_failed_transport(req, **kwargs):
+    ctx = kwargs.get("context")
+    tls_calls.append({
+        "cookie": req.get_header("Cookie"),
+        "verify_mode": ctx.verify_mode if ctx else None,
+        "check_hostname": getattr(ctx, "check_hostname", None) if ctx else None,
+    })
+    raise client.urllib.error.URLError("CERTIFICATE_VERIFY_FAILED: certificate verify failed")
+
+with patch.object(client.urllib.request, "urlopen", side_effect=cert_failed_transport):
+    tls_text, tls_error = client.fetch_with_urllib(
+        "https://fantasy.espn.com/apis/v3/games/ffl/seasons/2026/segments/0/leagues/12345",
+        cookie="espn_s2=SUPER_SECRET_COOKIE",
+    )
 print(json.dumps({
     'gzip': gzip_result, 'deflate': deflate_result, 'raw_deflate': raw_deflate_result,
     'curl_unavailable': curl_unavailable, 'forbidden_text': forbidden_text,
@@ -256,6 +273,7 @@ print(json.dumps({
     'all32_order_matches': all32_order_matches,
     'kc_retained': kc_retained,
     'det_empty_fallback': det_empty_fallback,
+    'tls_text': tls_text, 'tls_error': tls_error, 'tls_calls': tls_calls,
 }))
 `;
 
@@ -442,6 +460,20 @@ if (run.status === 0) {
   assert(
     result.update_command.at(-1).endsWith('update_rankings.py'),
     'Refresh endpoint invokes the rankings updater',
+  );
+  eq(result.tls_text, null, 'TLS verification failure returns null text');
+  assert(
+    Boolean(result.tls_error?.includes('CERTIFICATE_VERIFY_FAILED')),
+    'TLS verification failure returns actionable URLError reason',
+  );
+  eq(result.tls_calls.length, 1, 'TLS verification failure does not issue an unverified retry');
+  assert(
+    result.tls_calls.every((c) => c.verify_mode !== 0),
+    'Credentialed request never reaches an unverified (CERT_NONE) context',
+  );
+  assert(
+    result.tls_calls[0].check_hostname === true,
+    'Standard verified TLS context retains hostname checks',
   );
 }
 

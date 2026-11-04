@@ -2254,6 +2254,370 @@ assert(
   lc5.modalBox.innerHTML.includes('Current Player'),
   'Current-generation dossier is rendered rather than reported missing',
 );
+// ============================================================================
+// 31. Phase 1 Priority Remediation: B6 Provider Save-Only & Config Reuse
+// ============================================================================
+
+// --- B6: openLeagueSetupForManager reuses provider config for newly created workspace ---
+const b6Lc = createLifecycleSandbox();
+b6Lc.sb.inSeasonState.leagues = [
+  {
+    id: 'lg_espn_new',
+    platform: 'espn',
+    name: 'New ESPN League',
+    season: '2026',
+    team_count: 12,
+    remote_id: 'remote_123456',
+    settings: {
+      scoring: 'std',
+      qbFormat: '1qb',
+      leagueType: 'dynasty',
+      teams: 12,
+      rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 2, superflex: 0 },
+      platformLeagueId: 'remote_123456',
+    },
+  },
+];
+b6Lc.sb.inSeasonState.activeLeagueId = 'lg_espn_new';
+
+let b6CreatedLeague = null;
+b6Lc.sb.createNewLeague = (name) => {
+  b6CreatedLeague = name;
+  return { ok: true, id: 'draft_new' };
+};
+b6Lc.sb.state = {
+  settings: {
+    scoring: 'half',
+    qbFormat: 'sf',
+    teams: 10,
+    rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 2, superflex: 1 },
+    platformLeagueId: '',
+    espnSwid: '',
+    espnS2: '',
+  },
+};
+let b6SetupOpened = false;
+b6Lc.sb.openLeagueSetup = () => {
+  b6SetupOpened = true;
+};
+
+b6Lc.sb.openLeagueSetupForManager('lg_espn_new');
+eq(b6CreatedLeague, 'New ESPN League', 'createNewLeague called with in-season league name');
+assert(b6SetupOpened, 'openLeagueSetup modal opened for newly created league');
+eq(
+  b6Lc.sb.state.settings.platformLeagueId,
+  'remote_123456',
+  'Newly created workspace reuses provider remote league ID',
+);
+eq(
+  b6Lc.sb.state.settings.scoring,
+  'std',
+  'Newly created workspace reuses saved standard scoring (not defaulting to half)',
+);
+eq(
+  b6Lc.sb.state.settings.qbFormat,
+  '1qb',
+  'Newly created workspace reuses saved 1QB format (not defaulting to superflex)',
+);
+eq(
+  b6Lc.sb.state.settings.rosterSlots?.superflex,
+  0,
+  'Newly created workspace reuses saved rosterSlots (superflex 0)',
+);
+eq(b6Lc.sb.state.settings.teams, 12, 'Newly created workspace reuses saved team count');
+eq(b6Lc.sb.state.settings.espnSwid, '', 'Newly created workspace does not copy secrets from HTTP');
+
+// --- B6: openLeagueSetupForManager updates preexisting stale-linked draft workspace ---
+const staleLinkedDraft = {
+  id: 'draft_stale_linked',
+  settings: {
+    platform: 'espn',
+    platformLeagueId: '', // Stale missing remote ID
+    leagueName: 'Stale ESPN Draft',
+    season: '2025',
+    teams: 10, // Stale default team count
+    scoring: 'half', // Stale broken default
+    qbFormat: 'sf', // Stale broken default
+    rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 2, superflex: 1 }, // Stale superflex 1
+    inSeasonLeagueId: 'lg_espn_stale',
+    inSeasonConnected: true,
+    espnSwid: '{LOCAL-SAVED-SWID}',
+    espnS2: 'LOCAL-SAVED-S2',
+  },
+  log: [],
+  keepers: [],
+};
+b6Lc.sb.localStorage.setItem(
+  'fantasy_drafter_league_draft_stale_linked',
+  JSON.stringify(staleLinkedDraft),
+);
+b6Lc.sb.getLeagueList = () => [{ id: 'draft_stale_linked', name: 'Stale ESPN Draft' }];
+b6Lc.sb.switchLeague = (id) => {
+  if (id === 'draft_stale_linked') {
+    b6Lc.sb.state = JSON.parse(JSON.stringify(staleLinkedDraft));
+  }
+};
+b6Lc.sb.inSeasonState.leagues.push({
+  id: 'lg_espn_stale',
+  platform: 'espn',
+  name: 'Authoritative ESPN League',
+  season: '2026',
+  team_count: 14,
+  remote_id: 'remote_789012',
+  settings: {
+    scoring: 'std',
+    qbFormat: '1qb',
+    leagueType: 'dynasty',
+    teams: 14,
+    rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 2, superflex: 0 },
+    platformLeagueId: 'remote_789012',
+  },
+});
+b6SetupOpened = false;
+
+b6Lc.sb.openLeagueSetupForManager('lg_espn_stale');
+assert(b6SetupOpened, 'openLeagueSetup modal opened for existing stale-linked league');
+eq(
+  b6Lc.sb.state.settings.platformLeagueId,
+  'remote_789012',
+  'Preexisting linked draft workspace receives remote league ID from stored config',
+);
+eq(
+  b6Lc.sb.state.settings.scoring,
+  'std',
+  'Preexisting linked draft workspace receives standard scoring (replaces stale half)',
+);
+eq(
+  b6Lc.sb.state.settings.qbFormat,
+  '1qb',
+  'Preexisting linked draft workspace receives 1QB format (replaces stale superflex)',
+);
+eq(
+  b6Lc.sb.state.settings.rosterSlots?.superflex,
+  0,
+  'Preexisting linked draft workspace updates rosterSlots (superflex 0 replaces stale 1)',
+);
+eq(
+  b6Lc.sb.state.settings.teams,
+  14,
+  'Preexisting linked draft workspace updates team count to stored 14',
+);
+eq(
+  b6Lc.sb.state.settings.espnSwid,
+  '{LOCAL-SAVED-SWID}',
+  'Preexisting draft local credentials are not wiped by config reuse',
+);
+
+// --- B6: saveLeagueSetup saves provider settings without draft_state or online resync ---
+const b6Elements = new Map();
+function getB6Element(id) {
+  if (!b6Elements.has(id)) {
+    b6Elements.set(id, {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      style: {},
+      classList: { add() {}, remove() {}, contains: () => false },
+      children: [],
+      addEventListener: () => {},
+    });
+  }
+  return b6Elements.get(id);
+}
+
+const b6Store = new Map([
+  [
+    'fantasy_drafter_leagues_manifest',
+    JSON.stringify({
+      activeLeagueId: 'draft_b6',
+      leagues: [{ id: 'draft_b6', name: 'Renamed ESPN League' }],
+    }),
+  ],
+  [
+    'fantasy_drafter_league_draft_b6',
+    JSON.stringify({
+      settings: {
+        platform: 'espn',
+        platformLeagueId: 'remote_123456',
+        leagueName: 'Renamed ESPN League',
+        season: '2026',
+        teams: 12,
+        mode: 'snake',
+        scoring: 'std',
+        qbFormat: '1qb',
+        leagueType: 'dynasty',
+        teamNames: Array.from({ length: 12 }, (_, i) => `Team ${i + 1}`),
+        rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 2, superflex: 0, k: 0, dst: 0, bench: 7 },
+        inSeasonLeagueId: 'lg_espn_b6',
+        inSeasonConnected: true,
+        espnSwid: '{SAVED-SWID-123}',
+        espnS2: 'SAVED_S2_COOKIE',
+      },
+      log: [{ overall: 1, playerId: 10 }],
+      keepers: [],
+    }),
+  ],
+]);
+
+let b6PostedAddPayload = null;
+let b6SyncCalled = false;
+const b6Ui = {
+  document: {
+    readyState: 'loading',
+    title: '',
+    getElementById: getB6Element,
+    addEventListener: () => {},
+  },
+  localStorage: {
+    getItem: (key) => b6Store.get(key) ?? null,
+    setItem: (key, value) => b6Store.set(key, String(value)),
+    removeItem: (key) => b6Store.delete(key),
+  },
+  inSeasonManager: {
+    fetchLeagues: async () => ({ ok: true }),
+    refreshCurrentView: () => {},
+    syncLeague: async () => {
+      b6SyncCalled = true;
+      throw new Error('syncLeague must not be called on settings save');
+    },
+  },
+  fetch: async (url, opts) => {
+    if (url === '/api/manager/leagues/add') {
+      b6PostedAddPayload = JSON.parse(opts.body);
+      return { ok: true, json: async () => ({ ok: true, league: { id: 'lg_espn_b6' } }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  },
+};
+b6Ui.window = b6Ui;
+b6Ui.globalThis = b6Ui;
+
+vm.createContext(b6Ui);
+for (const script of ['draft-logic.js', 'js/draft-state.js', 'js/draft-ui.js']) {
+  vm.runInContext(readFileSync(script, 'utf8'), b6Ui);
+}
+
+for (const [id, value] of Object.entries({
+  setup_league_name: 'Renamed ESPN League',
+  setup_team_count: '12',
+  setup_mode_select: 'snake',
+  setup_leaguetype_select: 'dynasty',
+  setup_scoring_select: 'std',
+  setup_qb_select: '1qb',
+  setup_platform_select: 'espn',
+  setup_platform_league_id: 'remote_123456',
+  setup_platform_user_id: 'owner_1',
+  setup_season: '2026',
+  setup_espn_swid: '', // Blank input preserves stored SWID
+  setup_espn_s2: '', // Blank input preserves stored s2
+  setup_max_keepers: '2',
+  setup_roster_qb: '1',
+  setup_roster_rb: '2',
+  setup_roster_wr: '2',
+  setup_roster_te: '1',
+  setup_roster_flex: '2',
+  setup_roster_superflex: '0',
+  setup_roster_k: '0',
+  setup_roster_dst: '0',
+  setup_roster_bench: '7',
+})) {
+  getB6Element(id).value = value;
+}
+
+b6Ui.saveLeagueSetup();
+
+assert(b6PostedAddPayload != null, 'saveLeagueSetup posted to /api/manager/leagues/add');
+eq(
+  b6PostedAddPayload.id,
+  'lg_espn_b6',
+  'Provider settings save targets correct in-season league ID',
+);
+eq(
+  b6PostedAddPayload.settings.platformLeagueId,
+  'remote_123456',
+  'Provider settings save preserves platformLeagueId',
+);
+eq(b6PostedAddPayload.settings.scoring, 'std', 'Provider settings save preserves scoring format');
+eq(b6PostedAddPayload.settings.qbFormat, '1qb', 'Provider settings save preserves QB format');
+eq(
+  b6PostedAddPayload.draft_state,
+  undefined,
+  'draft_state is omitted from provider league settings save (no roster overwrite)',
+);
+eq(b6SyncCalled, false, 'syncLeague was not called during settings save');
+eq(
+  b6Ui.state.settings.espnSwid,
+  '{SAVED-SWID-123}',
+  'Blank credential inputs in setup modal preserve existing stored espnSwid',
+);
+eq(
+  b6Ui.state.settings.espnS2,
+  'SAVED_S2_COOKIE',
+  'Blank credential inputs in setup modal preserve existing stored espnS2',
+);
+assert(
+  !Object.hasOwn(b6PostedAddPayload.settings, 'espnSwid') &&
+    !Object.hasOwn(b6PostedAddPayload.settings, 'espnS2'),
+  'Blank credential inputs cannot replace newer server credentials with stale local values',
+);
+
+// --- B6: pullDraftLeagues omits draft_state for provider leagues ---
+b6Lc.sb.localStorage.setItem(
+  'fantasy_drafter_leagues_manifest',
+  JSON.stringify({
+    activeLeagueId: 'draft_sleeper_prov',
+    leagues: [
+      { id: 'draft_sleeper_prov', name: 'Sleeper Provider League' },
+      { id: 'draft_manual_full', name: 'Manual League' },
+    ],
+  }),
+);
+b6Lc.sb.localStorage.setItem(
+  'fantasy_drafter_league_draft_sleeper_prov',
+  JSON.stringify({
+    settings: { platform: 'sleeper', leagueName: 'Sleeper Provider League' },
+    log: [{ overall: 1, playerId: 50 }],
+  }),
+);
+b6Lc.sb.localStorage.setItem(
+  'fantasy_drafter_league_draft_manual_full',
+  JSON.stringify({
+    settings: { platform: 'manual', leagueName: 'Manual League' },
+    log: [{ overall: 1, playerId: 60 }],
+  }),
+);
+b6Lc.sb.state = JSON.parse(
+  b6Lc.sb.localStorage.getItem('fantasy_drafter_league_draft_sleeper_prov'),
+);
+let b6BatchPayload = null;
+b6Lc.sb.fetch = async (url, opts) => {
+  if (url === '/api/manager/leagues/batch-add') {
+    b6BatchPayload = JSON.parse(opts.body);
+    return { ok: true, json: async () => ({ ok: true, leagues: [] }) };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+await b6Lc.sb.inSeasonManager.pullDraftLeagues();
+assert(
+  b6BatchPayload != null && Array.isArray(b6BatchPayload.leagues),
+  'pullDraftLeagues sends batch payload',
+);
+const sleeperBatchItem = b6BatchPayload.leagues.find((l) => l.id === 'draft_sleeper_prov');
+eq(sleeperBatchItem.platform, 'sleeper', 'Batch fixture exercises the active Sleeper workspace');
+const manualBatchItem = b6BatchPayload.leagues.find((l) => l.id === 'draft_manual_full');
+assert(sleeperBatchItem != null, 'Found sleeper league in batch');
+eq(
+  sleeperBatchItem.draft_state,
+  undefined,
+  'pullDraftLeagues omits draft_state for sleeper provider league',
+);
+assert(manualBatchItem != null, 'Found manual league in batch');
+assert(
+  manualBatchItem.draft_state != null,
+  'pullDraftLeagues includes draft_state for manual league',
+);
 const success = finishSuite('Draft League Setup & In-Season Manager Connection');
 if (!success) {
   process.exit(1);

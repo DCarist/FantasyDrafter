@@ -133,7 +133,7 @@ with tempfile.TemporaryDirectory(prefix="startup-nfl-") as directory:
         patch.object(server.subprocess, "run", side_effect=AssertionError("fresh rankings must not update")),
         patch.object(mgr, "refresh_nfl_data", functools.partial(real_refresh, db_path=db)),
         patch.object(mgr, "_fetch_nfl_state", return_value={"status": "ready", "season": 2026, "week": 2}),
-        patch.object(mgr, "load_sleeper_players_cache", return_value={
+        patch.object(mgr, "load_sleeper_players", return_value={
             "fixture": {"full_name": "Startup Runner", "position": "RB", "team": "MIN"}
         }),
         patch.object(espn_client, "fetch_espn_json", return_value=scoreboard),
@@ -141,23 +141,29 @@ with tempfile.TemporaryDirectory(prefix="startup-nfl-") as directory:
         contextlib.redirect_stdout(io.StringIO()) as output,
     ):
         mgr.init_db(db)
-        server.ensure_player_data_fresh()
+        def complete_startup(**kwargs):
+            worker = server.ensure_player_data_fresh(**kwargs)
+            if worker is not None:
+                worker.join(timeout=5.0)
+                assert not worker.is_alive(), "Startup fixture worker did not complete"
+            return worker
+        complete_startup()
         fresh = persisted()
         points = 24
         with (
             patch.object(server, "get_player_data_age", return_value=(10, "2026-10-08")),
             patch.object(server.subprocess, "run", return_value=type("Result", (), {"returncode": 1})()),
         ):
-            server.ensure_player_data_fresh()
+            complete_startup()
         rankings_failed = persisted()
         points = 36
-        server.ensure_player_data_fresh(skip=True, force=True)
+        complete_startup(skip=True, force=True)
         skipped = persisted()
         offline = True
-        server.ensure_player_data_fresh()
+        complete_startup()
         retained = persisted()
         with patch.object(mgr, "refresh_nfl_data", side_effect=RuntimeError("fixture database unavailable")):
-            server.ensure_player_data_fresh()
+            complete_startup()
         warnings = output.getvalue()
     print(json.dumps({
         "fresh": fresh, "rankings_failed": rankings_failed,
@@ -188,15 +194,15 @@ if (startupRefreshResult.status === 0) {
   eq(
     result.rankings_failed,
     [
-      [1, 24],
+      [1, 12],
       [2, 24],
     ],
-    'Rankings failure does not block NFL corrections',
+    'Rankings failure does not block NFL current-week updates while preserving fresh historical weeks',
   );
   eq(
     result.skipped,
     [
-      [1, 24],
+      [1, 12],
       [2, 24],
     ],
     '--skip-update preserves logs even with --update',
@@ -204,7 +210,7 @@ if (startupRefreshResult.status === 0) {
   eq(
     result.retained,
     [
-      [1, 24],
+      [1, 12],
       [2, 24],
     ],
     'Startup feed outage retains last-good logs',
@@ -215,15 +221,20 @@ if (startupRefreshResult.status === 0) {
 
 // --- Test 8: Player News & Manager Route Protections & Dispatch ---
 const newsRoutesScript = `
-import io, json
+import contextlib, functools, http.server, io, json, os, tempfile, threading, urllib.error, urllib.request
 from unittest.mock import patch, MagicMock
 from server import SyncRelayHandler
 import scripts.in_season_manager as mgr
+import server
 
 def request(path, method, body=b'', client_ip='127.0.0.1', headers=None, capture_logs=False):
     handler = SyncRelayHandler.__new__(SyncRelayHandler)
     handler.path = path
     handler.client_address = (client_ip, 54321)
+    handler.command = method.replace("do_", "")
+    handler.request_version = "HTTP/1.1"
+    handler.extra_response_headers = []
+    handler.directory = server.DIRECTORY
     handler.wfile = io.BytesIO()
     handler.rfile = io.BytesIO(body)
     hdrs = {'Content-Length': str(len(body)), 'Host': 'localhost:8517', 'Origin': 'http://localhost:8517'}
@@ -231,9 +242,10 @@ def request(path, method, body=b'', client_ip='127.0.0.1', headers=None, capture
         hdrs.update(headers)
     handler.headers = hdrs
     statuses, res_headers = [], {}
-    handler.send_response = lambda status: statuses.append(status)
+    handler.send_response = lambda status, *args: statuses.append(status)
     handler.send_header = lambda name, value: res_headers.__setitem__(name, value)
     handler.end_headers = lambda: None
+    handler.send_error = lambda code, *args: (statuses.append(code), handler.end_headers())
     captured_logs = []
     if capture_logs:
         with patch('server.log_event', side_effect=lambda msg, **kw: captured_logs.append(msg)):
@@ -512,6 +524,282 @@ with patch.object(mgr, 'get_leagues', mock_get_leagues), \
         ),
     }
 
+# 12. Static private path protections (GET & HEAD) and public asset preservation
+with tempfile.TemporaryDirectory(prefix="test-static-") as s_dir:
+    os.mkdir(os.path.join(s_dir, "data"))
+    os.mkdir(os.path.join(s_dir, ".git"))
+    with open(os.path.join(s_dir, "data", "in_season_store.db"), "w", encoding="utf-8") as f:
+        f.write("SECRET_DB_BYTES")
+    with open(os.path.join(s_dir, "data", "in_season_store.db-wal"), "w", encoding="utf-8") as f:
+        f.write("SECRET_WAL_BYTES")
+    with open(os.path.join(s_dir, ".git", "config"), "w", encoding="utf-8") as f:
+        f.write("SECRET_GIT_CONFIG")
+    with open(os.path.join(s_dir, "data", "players-data.js"), "w", encoding="utf-8") as f:
+        f.write("window.DRAFT_DATA = {};")
+
+    s_http = server.ThreadedHTTPServer(
+        ("127.0.0.1", 0), functools.partial(server.SyncRelayHandler, directory=s_dir)
+    )
+    s_thread = threading.Thread(target=s_http.serve_forever, daemon=True)
+    s_thread.start()
+    s_base = f"http://127.0.0.1:{s_http.server_port}"
+
+    def real_static_req(path, method="GET"):
+        req = urllib.request.Request(s_base + path, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as err:
+            return err.code, err.read().decode("utf-8")
+
+    try:
+        st_db_get, _ = real_static_req('/data/in_season_store.db', 'GET')
+        st_db_head, _ = real_static_req('/data/in_season_store.db', 'HEAD')
+        st_wal_get, _ = real_static_req('/data/in_season_store.db-wal', 'GET')
+        st_git_get, _ = real_static_req('/.git/config', 'GET')
+        st_enc_git, _ = real_static_req('/%2egit/config', 'GET')
+        st_dir_get, _ = real_static_req('/data/', 'GET')
+        st_pub_get, d_pub = real_static_req('/data/players-data.js', 'GET')
+
+        results['b1_static'] = {
+            'db_get_status': st_db_get,
+            'db_head_status': st_db_head,
+            'wal_get_status': st_wal_get,
+            'git_get_status': st_git_get,
+            'enc_git_status': st_enc_git,
+            'dir_get_status': st_dir_get,
+            'pub_get_status': st_pub_get,
+            'pub_loaded': 'window.DRAFT_DATA' in d_pub,
+        }
+    finally:
+        s_http.shutdown()
+        s_thread.join()
+        s_http.server_close()
+
+# 13. Manager read redaction, status without db_path, and hostile origin protections
+secret_leagues = [
+    {
+        "id": "lg_espn_secret",
+        "platform": "espn",
+        "name": "Secret League",
+        "season": "2026",
+        "settings": {
+            "remote_league_id": "123456",
+            "espnS2": "SUPER_SECRET_S2_TOKEN",
+            "espnSwid": "{SUPER_SECRET_SWID}",
+            "scoring": "std"
+        },
+        "settings_json": json.dumps({
+            "remote_league_id": "123456",
+            "espnS2": "SUPER_SECRET_S2_TOKEN",
+            "espnSwid": "{SUPER_SECRET_SWID}",
+            "scoring": "std"
+        }),
+        "my_team_id": "3"
+    }
+]
+with patch.object(mgr, 'get_leagues', MagicMock(return_value=secret_leagues)):
+    st_hostile_get, _, _ = request('/api/manager/leagues', 'do_GET', headers={'Origin': 'http://evil.com'})
+    st_loopback_get, _, d_leagues = request('/api/manager/leagues', 'do_GET')
+
+    results['b1_redaction'] = {
+        'hostile_get_status': st_hostile_get,
+        'loopback_get_status': st_loopback_get,
+        's2_not_in_settings': 'espnS2' not in (d_leagues.get('leagues', [{}])[0].get('settings', {}) if isinstance(d_leagues, dict) else {}),
+        'swid_not_in_settings': 'espnSwid' not in (d_leagues.get('leagues', [{}])[0].get('settings', {}) if isinstance(d_leagues, dict) else {}),
+        'no_s2_in_raw_json': 'SUPER_SECRET_S2_TOKEN' not in json.dumps(d_leagues),
+        'no_swid_in_raw_json': 'SUPER_SECRET_SWID' not in json.dumps(d_leagues),
+    }
+
+st_hostile_status, _, d_hostile_status = request('/api/manager/status', 'do_GET', headers={'Origin': 'http://evil.com'})
+results['b1_status_safe'] = {
+    'status': st_hostile_status,
+    'ok': d_hostile_status.get('ok') is True if isinstance(d_hostile_status, dict) else False,
+    'has_api_version': 'manager_api_version' in d_hostile_status if isinstance(d_hostile_status, dict) else False,
+    'db_path_omitted': 'db_path' not in d_hostile_status if isinstance(d_hostile_status, dict) else False,
+}
+
+mock_del_league = MagicMock(return_value=True)
+mock_save_league = MagicMock(return_value={"id": "lg_new"})
+with patch.object(mgr, 'delete_league', mock_del_league), patch.object(mgr, 'save_league', mock_save_league):
+    st_hostile_del, _, _ = request('/api/manager/leagues/delete', 'do_POST', json.dumps({"id": "lg1"}).encode(), headers={'Origin': 'http://evil.com'})
+    st_hostile_add, _, _ = request('/api/manager/leagues/add', 'do_POST', json.dumps({"name": "Evil"}).encode(), headers={'Origin': 'http://evil.com'})
+    st_hostile_sync, _, _ = request('/api/manager/sync', 'do_POST', json.dumps({"platform": "espn"}).encode(), headers={'Origin': 'http://evil.com'})
+
+    results['b2_hostile_mutations'] = {
+        'del_status': st_hostile_del,
+        'del_called': mock_del_league.call_count,
+        'add_status': st_hostile_add,
+        'add_called': mock_save_league.call_count,
+        'sync_status': st_hostile_sync,
+    }
+
+# 14. Fresh ESPN sync initializes existing=None and reaches provider adapter
+mock_espn_sync = MagicMock(return_value={"ok": True, "league_id": "fresh_espn"})
+with patch.object(mgr, 'sync_espn_league', mock_espn_sync):
+    st_fresh_espn, _, d_fresh_espn = request(
+        '/api/manager/sync', 'do_POST',
+        json.dumps({
+            "platform": "espn",
+            "remote_league_id": "123456",
+            "season": "2026",
+            "espn_s2": "NEW_S2",
+            "espn_swid": "NEW_SWID"
+        }).encode()
+    )
+    st_invalid_espn, _, d_invalid_espn = request(
+        '/api/manager/sync', 'do_POST',
+        json.dumps({
+            "platform": "espn",
+            "remote_league_id": "non_numeric_id"
+        }).encode()
+    )
+    results['b4_fresh_espn'] = {
+        'status': st_fresh_espn,
+        'ok': d_fresh_espn.get('ok') if isinstance(d_fresh_espn, dict) else False,
+        'adapter_called': mock_espn_sync.call_count,
+        'adapter_clean_id': mock_espn_sync.call_args[0][0] if mock_espn_sync.call_count else None,
+        'adapter_s2': mock_espn_sync.call_args[1].get('espn_s2') if mock_espn_sync.call_count else None,
+        'invalid_status': st_invalid_espn,
+    }
+
+# 15. Provider settings save preserves stored credentials, team selection, and omits draft_state roster ingestion
+stored_provider_league = {
+    "id": "lg_provider_b6",
+    "platform": "espn",
+    "name": "Original Name",
+    "season": "2026",
+    "settings": {
+        "platformLeagueId": "999888",
+        "espnS2": "PRESERVED_SECRET_S2",
+        "espnSwid": "{PRESERVED_SECRET_SWID}",
+        "scoring": "ppr",
+    },
+    "my_team_id": "4",
+    "my_team_source": "user"
+}
+saved_capture = []
+def mock_save_capture(lid, platform, name, season, settings, my_team_id, **kw):
+    saved_obj = {
+        "id": lid, "platform": platform, "name": name, "season": season,
+        "settings": settings, "my_team_id": my_team_id
+    }
+    saved_capture.append(saved_obj)
+    return saved_obj
+
+mock_ingest = MagicMock()
+with patch.object(mgr, 'get_leagues', MagicMock(return_value=[stored_provider_league])), \
+     patch.object(mgr, 'save_league', side_effect=mock_save_capture), \
+     patch.object(mgr, 'ingest_draft_board_rosters', mock_ingest):
+    st_b6, _, d_b6 = request(
+        '/api/manager/leagues/add', 'do_POST',
+        json.dumps({
+            "id": "lg_provider_b6",
+            "platform": "espn",
+            "name": "Renamed Provider League",
+            "settings": {
+                "scoring": "half_ppr",
+                "espnS2": "",
+                "espnSwid": ""
+            },
+            "draft_state": {"settings": {"teams": 10}, "log": []}
+        }).encode()
+    )
+
+    results['b6_provider_save'] = {
+        'status': st_b6,
+        'saved_count': len(saved_capture),
+        'saved_name': saved_capture[0]['name'] if saved_capture else None,
+        's2_preserved': saved_capture[0]['settings'].get('espnS2') == 'PRESERVED_SECRET_S2' if saved_capture else False,
+        'swid_preserved': saved_capture[0]['settings'].get('espnSwid') == '{PRESERVED_SECRET_SWID}' if saved_capture else False,
+        'platform_id_preserved': saved_capture[0]['settings'].get('platformLeagueId') == '999888' if saved_capture else False,
+        'team_preserved': saved_capture[0]['my_team_id'] == '4' if saved_capture else False,
+        'ingest_called': mock_ingest.call_count,
+        'no_secrets_in_response': 'PRESERVED_SECRET_S2' not in json.dumps(d_b6),
+    }
+
+with patch.object(mgr, 'get_leagues', MagicMock(return_value=[])), \
+     patch.object(mgr, 'save_league', side_effect=mock_save_capture), \
+     patch.object(mgr, 'ingest_draft_board_rosters', mock_ingest):
+    st_manual, _, _ = request(
+        '/api/manager/leagues/add', 'do_POST',
+        json.dumps({
+            "id": "lg_manual_1",
+            "platform": "manual",
+            "name": "Manual Board",
+            "draft_state": {"settings": {"teams": 12}, "log": []}
+        }).encode()
+    )
+    results['b6_manual_save'] = {
+        'status': st_manual,
+        'ingest_called': mock_ingest.call_count > 0,
+    }
+
+# Exercise credential aliases and repeated batch registrations against real persistence.
+with tempfile.TemporaryDirectory(prefix="registration-merge-") as merge_dir:
+    merge_db = os.path.join(merge_dir, "manager.db")
+    real_save = functools.partial(mgr.save_league, db_path=merge_db)
+    real_leagues = functools.partial(mgr.get_leagues, db_path=merge_db)
+    real_save("alias", "espn", "Alias League", "2026", {"espnSwid": "OLD"}, "2")
+    with patch.object(mgr, "get_leagues", real_leagues), patch.object(mgr, "save_league", real_save):
+        alias_status, _, _ = request(
+            "/api/manager/leagues/add", "do_POST",
+            json.dumps({"id": "alias", "settings": {"swid": "NEW", "espn_s_2": "NEW_S2"}}).encode()
+        )
+        alias_saved = next(league for league in real_leagues() if league["id"] == "alias")
+        batch_status, _, _ = request(
+            "/api/manager/leagues/batch-add", "do_POST",
+            json.dumps({"leagues": [
+                {"id": "duplicate", "platform": "espn", "name": "Initial", "my_team_id": "3",
+                 "settings": {"platformLeagueId": "123456", "espnS2": "FIRST_SECRET"}},
+                {"id": "duplicate", "name": "Renamed"},
+                {"id": "alias", "settings": {"swid": "LATEST"}},
+                {"id": "alias", "name": "Latest Name"}
+            ]}).encode()
+        )
+        latest = {league["id"]: league for league in real_leagues()}
+    results["registration_merge"] = {
+        "alias_status": alias_status,
+        "alias_credentials": alias_saved["settings"],
+        "batch_status": batch_status,
+        "new_settings": latest["duplicate"]["settings"],
+        "new_team": latest["duplicate"]["my_team_id"],
+        "new_name": latest["duplicate"]["name"],
+        "existing_credentials": latest["alias"]["settings"],
+    }
+
+# Startup may return while a provider is held, but the fixture retains ownership
+# of transport and logging until that worker has completed.
+slow_worker_event = threading.Event()
+worker_entered = threading.Event()
+def slow_refresh(**kwargs):
+    worker_entered.set()
+    if not slow_worker_event.wait(timeout=10.0):
+        raise TimeoutError("Fixture provider was never released")
+    return {"ok": True, "logs_synced": 5}
+
+captured_startup_logs = []
+with (
+    contextlib.redirect_stdout(io.StringIO()),
+    patch.object(server, "get_player_data_age", return_value=(0, "2026-11-01")),
+    patch.object(mgr, "refresh_nfl_data", side_effect=slow_refresh),
+    patch("server.log_event", side_effect=lambda msg, **kw: captured_startup_logs.append(msg)),
+):
+    worker_skip = server.ensure_player_data_fresh(skip=True)
+    running_worker = server.ensure_player_data_fresh()
+    try:
+        assert worker_entered.wait(timeout=5.0)
+        assert running_worker.is_alive()
+        has_bg_log = any("background" in message.lower() for message in captured_startup_logs)
+    finally:
+        slow_worker_event.set()
+        running_worker.join(timeout=5.0)
+    assert not running_worker.is_alive()
+results["o1_worker"] = {
+    "skip_returns_none": worker_skip is None,
+    "has_background_log": has_bg_log,
+}
+
 print(json.dumps(results))
 `;
 const newsRoutesResult = spawnSync('python', ['-c', newsRoutesScript], { encoding: 'utf-8' });
@@ -734,6 +1022,98 @@ if (newsRoutesResult.status === 0) {
     r.news_logging.no_secrets_in_logs,
     true,
     'No embedded secret tokens or cookies appear in server logs',
+  );
+
+  // Static private path protections (GET & HEAD) and public asset preservation
+  eq(r.b1_static.db_get_status, 403, 'GET /data/in_season_store.db returns 403');
+  eq(r.b1_static.db_head_status, 403, 'HEAD /data/in_season_store.db returns 403');
+  eq(r.b1_static.wal_get_status, 403, 'GET /data/in_season_store.db-wal returns 403');
+  eq(r.b1_static.git_get_status, 403, 'GET /.git/config returns 403');
+  eq(r.b1_static.enc_git_status, 403, 'GET /%2egit/config returns 403');
+  eq(r.b1_static.dir_get_status, 403, 'GET /data/ directory listing returns 403');
+  eq(r.b1_static.pub_get_status, 200, 'GET /data/players-data.js returns 200');
+  eq(r.b1_static.pub_loaded, true, 'GET /data/players-data.js serves public script');
+
+  // Manager read redaction, status without db_path, hostile origin protections
+  eq(r.b1_redaction.hostile_get_status, 403, 'Hostile origin GET /api/manager/leagues returns 403');
+  eq(r.b1_redaction.loopback_get_status, 200, 'Loopback GET /api/manager/leagues returns 200');
+  eq(r.b1_redaction.s2_not_in_settings, true, 'espnS2 omitted from settings');
+  eq(r.b1_redaction.swid_not_in_settings, true, 'espnSwid omitted from settings');
+  eq(r.b1_redaction.no_s2_in_raw_json, true, 'Raw secret token not in serialized settings_json');
+  eq(r.b1_redaction.no_swid_in_raw_json, true, 'Raw swid token not in serialized settings_json');
+
+  eq(r.b1_status_safe.status, 200, 'Public GET /api/manager/status returns 200');
+  eq(r.b1_status_safe.ok, true, 'Status returns ok: true');
+  eq(r.b1_status_safe.db_path_omitted, true, 'Status response omits private db_path');
+
+  eq(
+    r.b2_hostile_mutations.del_status,
+    403,
+    'Hostile POST /api/manager/leagues/delete returns 403',
+  );
+  eq(r.b2_hostile_mutations.del_called, 0, 'Hostile delete does not invoke manager delete_league');
+  eq(r.b2_hostile_mutations.add_status, 403, 'Hostile POST /api/manager/leagues/add returns 403');
+  eq(r.b2_hostile_mutations.add_called, 0, 'Hostile add does not invoke manager save_league');
+  eq(r.b2_hostile_mutations.sync_status, 403, 'Hostile POST /api/manager/sync returns 403');
+
+  // Fresh ESPN sync initializes existing=None and calls provider adapter
+  eq(r.b4_fresh_espn.status, 200, 'Fresh ESPN sync returns 200 without UnboundLocalError');
+  eq(r.b4_fresh_espn.ok, true, 'Fresh ESPN sync returns ok: true');
+  eq(r.b4_fresh_espn.adapter_called, 1, 'Fresh ESPN sync reaches sync_espn_league adapter');
+  eq(r.b4_fresh_espn.adapter_clean_id, '123456', 'Fresh ESPN sync passes clean remote_league_id');
+  eq(r.b4_fresh_espn.adapter_s2, 'NEW_S2', 'Fresh ESPN sync passes credentials');
+  eq(r.b4_fresh_espn.invalid_status, 400, 'Non-numeric ESPN remote_league_id returns 400');
+
+  // Provider settings save preserves stored credentials, team selection, and omits draft_state roster ingestion
+  eq(r.b6_provider_save.status, 200, 'Provider league settings save returns 200');
+  eq(r.b6_provider_save.saved_count, 1, 'Provider league save called once');
+  eq(r.b6_provider_save.saved_name, 'Renamed Provider League', 'League name updated');
+  eq(r.b6_provider_save.s2_preserved, true, 'Stored espnS2 preserved on blank input');
+  eq(r.b6_provider_save.swid_preserved, true, 'Stored espnSwid preserved on blank input');
+  eq(
+    r.b6_provider_save.platform_id_preserved,
+    true,
+    'Omitted platformLeagueId preserved from stored settings',
+  );
+  eq(
+    r.b6_provider_save.team_preserved,
+    true,
+    'Stored team selection preserved when omitted in payload',
+  );
+  eq(
+    r.b6_provider_save.ingest_called,
+    0,
+    'Provider league save never ingests draft_state into rosters',
+  );
+  eq(r.b6_provider_save.no_secrets_in_response, true, 'Save response redacts stored secrets');
+  eq(r.b6_manual_save.status, 200, 'Manual league save returns 200');
+  eq(r.b6_manual_save.ingest_called, true, 'Manual league save ingests draft_state');
+  eq(r.registration_merge.alias_status, 200, 'Credential alias replacement succeeds');
+  eq(
+    r.registration_merge.alias_credentials,
+    { espnSwid: 'NEW', espnS2: 'NEW_S2' },
+    'Replacement aliases supersede the old canonical credentials in SQLite',
+  );
+  eq(r.registration_merge.batch_status, 200, 'Repeated batch IDs update successfully');
+  eq(
+    r.registration_merge.new_settings,
+    { platformLeagueId: '123456', espnS2: 'FIRST_SECRET' },
+    'A name-only duplicate retains the first registration configuration',
+  );
+  eq(r.registration_merge.new_team, '3', 'Duplicate registration preserves the selected team');
+  eq(r.registration_merge.new_name, 'Renamed', 'Later registration applies the name change');
+  eq(
+    r.registration_merge.existing_credentials,
+    { espnSwid: 'LATEST', espnS2: 'NEW_S2' },
+    'Later name-only registration cannot restore superseded credentials',
+  );
+
+  // NFL startup daemon worker
+  eq(r.o1_worker.skip_returns_none, true, '--skip-update starts no worker and returns None');
+  eq(
+    r.o1_worker.has_background_log,
+    true,
+    'Slow startup worker logs ongoing background update after join timeout',
   );
 }
 
@@ -1688,8 +2068,8 @@ with tempfile.TemporaryDirectory(prefix="dossier-http-") as directory:
         try:
             base = f"http://127.0.0.1:{http.server_port}/api/manager/player/details"
             requests = [
-                urllib.request.Request(base + "?name=Portfolio%20Runner"),
-                urllib.request.Request(base, data=json.dumps({"name": "Portfolio Runner"}).encode(), headers={"Content-Type": "application/json"}),
+                urllib.request.Request(base + "?name=Portfolio%20Runner", headers={"Host": f"127.0.0.1:{http.server_port}", "Origin": f"http://127.0.0.1:{http.server_port}"}),
+                urllib.request.Request(base, data=json.dumps({"name": "Portfolio Runner"}).encode(), headers={"Content-Type": "application/json", "Host": f"127.0.0.1:{http.server_port}", "Origin": f"http://127.0.0.1:{http.server_port}"}),
             ]
             responses = []
             for request in requests:

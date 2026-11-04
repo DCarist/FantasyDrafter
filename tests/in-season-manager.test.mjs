@@ -1376,7 +1376,7 @@ print(json.dumps({
     "eligible_teams_count": len(next((l["eligible_teams"] for l in index_res["excluded_leagues"] if l["id"] == "test_unverified_lg"), [])),
     "cmc_present": cmc is not None,
     "cmc_leagues_count": len(cmc["leagues"]) if cmc else 0,
-    "local_guy_present": "local:loc_123" in index_res["players"],
+    "local_player_leagues": [league["id"] for player in index_res["players"].values() if player["name"] == "Unique Local Guy" for league in player["leagues"]],
     "opponent_mahomes_absent": "Patrick Mahomes" not in [p["name"] for p in index_res["players"].values()],
     "alpha_key_distinct": "sleeper:999" in index_res["players"],
     "beta_key_distinct": "espn:999" in index_res["players"],
@@ -1423,9 +1423,10 @@ print(json.dumps({
     3,
     'Shared player across 3 leagues (Sleeper, ESPN, Manual) retains all league chips',
   );
-  assert(
-    res8.local_guy_present,
-    'Manual local draft board player preserved with stable local: key',
+  eq(
+    res8.local_player_leagues,
+    ['test_manual_lg'],
+    'The local player retains ownership in the verified manual league',
   );
   assert(
     res8.opponent_mahomes_absent,
@@ -3569,6 +3570,12 @@ server.log_event = lambda *args, **kwargs: None
 
 def invoke_refresh(method="POST"):
     handler = server.SyncRelayHandler.__new__(server.SyncRelayHandler)
+    handler.client_address = ("127.0.0.1", 54321)
+    from email.message import EmailMessage
+    req_headers = EmailMessage()
+    req_headers["Host"] = "127.0.0.1:8000"
+    req_headers["Origin"] = "http://127.0.0.1:8000"
+    handler.headers = req_headers
     handler.path = "/api/data/refresh"
     handler.command = method
     handler.wfile = io.BytesIO()
@@ -3922,6 +3929,416 @@ eq(
   'Shared partial response preserves rankings.ok: true',
 );
 
+// 17. B7/O3: Cold Identity Bootstrap, Thread-Safe Single Flight, and Unavailable Source Failure
+// 18. B8: Authoritative Scoreboards vs Partial Unavailable Schedule Preservation
+// 19. O1: NFL Refresh Cadence and Persistent Freshness State
+const { dir: remTempDir, cleanup: cleanupRemTempDir } = createTempFixture(
+  'fantasy-manager-remediation-',
+);
+try {
+  const remediationScript = `
+import json, sys, os, tempfile, threading, time
+from unittest.mock import patch
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+from scripts import espn_client as ec
+
+base_temp = os.environ.get("TEST_REM_DIR") or tempfile.mkdtemp(prefix="mgr_rem_fallback_")
+isolated_data = os.path.join(base_temp, "isolated_data")
+os.makedirs(isolated_data, exist_ok=True)
+
+orig_cache = mgr._SLEEPER_PLAYERS_CACHE
+orig_cache_id = mgr._SLEEPER_CACHE_ID
+orig_data_dir = mgr.DATA_DIR
+mgr.DATA_DIR = isolated_data
+out = {}
+
+try:
+    # Single-flight cold identity download via active load_sleeper_players
+    cold_dir = os.path.join(base_temp, "cold_cache")
+    mgr._SLEEPER_PLAYERS_CACHE = None
+    mgr._SLEEPER_CACHE_ID = 0
+
+    download_counts = [0]
+    mock_players_payload = {
+        "4984": {"full_name": "Josh Allen", "position": "QB", "team": "BUF"},
+        "BAL": {"first_name": "Baltimore", "last_name": "Ravens", "position": "DEF", "team": "BAL"},
+        "10222": {"full_name": "Jaxon Smith-Njigba", "position": "WR", "team": "SEA"},
+    }
+
+    class MockHttpRes:
+        def __init__(self, data):
+            self._data = data
+        def read(self):
+            return self._data
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+
+    download_started = threading.Event()
+    download_release = threading.Event()
+    callers_ready = threading.Barrier(4)
+    def mock_cold_urlopen(req, timeout=15):
+        download_counts[0] += 1
+        download_started.set()
+        assert download_release.wait(5), "Dictionary fixture was never released"
+        return MockHttpRes(json.dumps(mock_players_payload).encode("utf-8"))
+
+    results_threads = [None] * 4
+    def thread_worker(idx):
+        callers_ready.wait(timeout=5)
+        res = mgr.load_sleeper_players(cache_dir=cold_dir)
+        results_threads[idx] = res
+
+    with patch.object(mgr.urllib.request, "urlopen", side_effect=mock_cold_urlopen):
+        threads = [threading.Thread(target=thread_worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        try:
+            assert download_started.wait(5), "Dictionary request was never dispatched"
+        finally:
+            download_release.set()
+        for t in threads:
+            t.join(timeout=5)
+            assert not t.is_alive(), "Dictionary fixture thread did not complete"
+
+    out["single_download"] = download_counts[0]
+    out["all_threads_matched"] = all(r == results_threads[0] and len(r) == 3 for r in results_threads)
+    out["disk_file_exists"] = os.path.exists(os.path.join(cold_dir, "sleeper_players_cache.json"))
+    out["bal_mapped_dst"] = mgr._SLEEPER_IDS_BY_NAME_POS_TEAM.get(("baltimore ravens", "DST", "BAL")) == ["BAL"]
+
+    # Unavailable/unusable metadata source yields structured failure without erasing logs
+    mgr._SLEEPER_PLAYERS_CACHE = None
+    mgr._SLEEPER_CACHE_ID = 0
+    db_b7 = os.path.join(base_temp, "b7.db")
+    mgr.init_db(db_b7)
+    with mgr.get_db_connection(db_b7) as conn:
+        conn.execute(
+            """INSERT INTO player_game_logs (season, week, player_id, player_name, pos, team, opp, home_away, game_result, stats_json, fantasy_pts_ppr, off_snp, tm_off_snp, snap_pct, updated_at)
+               VALUES (2026, 1, '4984', 'Josh Allen', 'QB', 'BUF', 'MIA', 'home', 'W 24-20', '{}', 22.0, 60.0, 60.0, 100.0, '2026-09-01T00:00:00Z')"""
+        )
+
+    def mock_offline_urlopen(req, timeout=15):
+        raise OSError("Sleeper API offline")
+
+    with patch.object(mgr.urllib.request, "urlopen", side_effect=mock_offline_urlopen):
+        sync_fail_res = mgr.sync_nfl_weekly_stats(season=2026, weeks=[1], db_path=db_b7)
+
+    with mgr.get_db_connection(db_b7) as conn:
+        retained_log_cnt = conn.execute("SELECT count(*) as cnt FROM player_game_logs WHERE season=2026 AND week=1").fetchone()["cnt"]
+
+    out["sync_fail_ok"] = sync_fail_res.get("ok")
+    out["sync_fail_weeks"] = sync_fail_res.get("failed_weeks")
+    out["retained_logs"] = retained_log_cnt
+
+    # Unrelated or unnamed identity maps cannot erase data or grant historical freshness.
+    bad_maps = [
+        {"other": {"full_name": "Unrelated Player", "position": "QB", "team": "MIN"}},
+        {"4984": {"full_name": None, "first_name": None, "last_name": None, "position": "QB", "team": "BUF"}},
+    ]
+    identity_failures = []
+    for metadata in bad_maps:
+        with (
+            patch.object(mgr, "load_sleeper_players", return_value=metadata),
+            patch.object(mgr, "_fetch_nfl_state", return_value={"status": "ready", "season": 2026, "week": 2}),
+            patch.object(mgr, "sync_nfl_schedules", return_value={"ok": True}),
+            patch.object(mgr.urllib.request, "urlopen", side_effect=lambda *args, **kwargs: MockHttpRes(json.dumps({"4984": {"gp": 1, "pts_ppr": 30.0}}).encode())),
+        ):
+            failed = mgr.refresh_nfl_data(season=2026, db_path=db_b7)
+        with mgr.get_db_connection(db_b7) as conn:
+            rows = [list(row) for row in conn.execute(
+                "SELECT player_name, fantasy_pts_ppr FROM player_game_logs ORDER BY week"
+            )]
+            history = conn.execute(
+                "SELECT source FROM nfl_refresh_state WHERE source LIKE 'historical_week:%'"
+            ).fetchall()
+        identity_failures.append({
+            "ok": failed["ok"], "failed_weeks": failed["failed_weeks"],
+            "refreshed_weeks": failed["refreshed_weeks"], "rows": rows,
+            "historical_sources": [row["source"] for row in history],
+        })
+    out["identity_failures"] = identity_failures
+
+    # Partial scoreboard retrieval preserves cached schedule weeks without inventing BYEs
+    db_b8 = os.path.join(base_temp, "b8.db")
+    mgr.init_db(db_b8)
+    with mgr.get_db_connection(db_b8) as conn:
+        min_sched = [
+            {"week": 1, "opponent": "GB", "home_away": "away", "status": "Final", "is_final": True, "result": "W 23-7"},
+            {"week": 2, "opponent": "SF", "home_away": "home", "status": "Upcoming", "is_final": False, "result": None},
+        ] + [{"week": w, "opponent": "TBD", "home_away": None, "status": "Upcoming", "is_final": False, "result": None} for w in range(3, 19)]
+        conn.execute(
+            "INSERT INTO nfl_team_schedules (season, team, schedule_json, updated_at) VALUES (2026, 'MIN', ?, '2026-09-01T00:00:00Z')",
+            (json.dumps(min_sched),)
+        )
+
+    # Week 1 has 1 game (MIN vs GB), weeks 2-18 return None
+    single_game_w1 = [{
+        "status": {"type": {"completed": True, "detail": "Final"}},
+        "competitions": [{
+            "competitors": [
+                {"homeAway": "home", "team": {"abbreviation": "MIN"}, "score": "24", "winner": True},
+                {"homeAway": "away", "team": {"abbreviation": "GB"}, "score": "17", "winner": False},
+            ],
+            "venue": {"fullName": "Stadium", "surface": "Grass"},
+            "broadcasts": [{"names": ["FOX"]}],
+            "odds": [{"details": "MIN -3.5", "overUnder": 44.5}],
+        }],
+        "date": "2026-09-10T20:00:00Z",
+    }]
+
+    def mock_partial_scoreboard(url):
+        if "week=1&" in url:
+            return {"events": single_game_w1}
+        return None
+
+    with patch.object(ec, "fetch_espn_json", side_effect=mock_partial_scoreboard):
+        sched_res = mgr.sync_nfl_schedules(season=2026, db_path=db_b8)
+
+    with mgr.get_db_connection(db_b8) as conn:
+        min_row = conn.execute("SELECT schedule_json FROM nfl_team_schedules WHERE season=2026 AND team='MIN'").fetchone()
+        min_parsed = json.loads(min_row["schedule_json"])
+        min_w1 = next(g for g in min_parsed if g["week"] == 1)
+        min_w2 = next(g for g in min_parsed if g["week"] == 2)
+        kc_row = conn.execute("SELECT schedule_json FROM nfl_team_schedules WHERE season=2026 AND team='KC'").fetchone()
+        kc_parsed = json.loads(kc_row["schedule_json"])
+        kc_w1 = next(g for g in kc_parsed if g["week"] == 1)
+
+    out["sched_ok"] = sched_res.get("ok")
+    out["sched_cached"] = sched_res.get("cached")
+    out["authoritative_weeks"] = sched_res.get("authoritative_weeks")
+    out["unavailable_count"] = len(sched_res.get("unavailable_weeks", []))
+    out["min_w1_updated"] = min_w1.get("result") == "W 24-17"
+    out["min_w2_preserved_sf"] = min_w2.get("opponent") == "SF"
+    out["kc_w1_no_invented_bye"] = kc_w1.get("opponent") == "TBD" and kc_w1.get("status") == "Unavailable"
+
+    # Cadence and persistent freshness state
+    db_o1 = os.path.join(base_temp, "o1.db")
+    mgr.init_db(db_o1)
+    # Reset in-memory cache to force isolated cold bootstrap from mock endpoint
+    mgr._SLEEPER_PLAYERS_CACHE = None
+    mgr._SLEEPER_CACHE_ID = 0
+
+    call_log = []
+    current_season_week = [6]
+    def tracked_fetch_state(*args, **kwargs):
+        call_log.append("state")
+        return {"status": "ready", "season": 2026, "week": current_season_week[0]}
+
+    def tracked_espn(url):
+        call_log.append("scoreboard")
+        return {"events": single_game_w1}
+
+    def tracked_stats_urlopen(req, timeout=10):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "/players/nfl" in url:
+            return MockHttpRes(json.dumps(mock_players_payload).encode("utf-8"))
+        if "/stats/nfl" in url:
+            call_log.append("stats")
+            return MockHttpRes(json.dumps({"4984": {"gp": 1, "pts_ppr": 20.0, "off_snp": 50.0, "tm_off_snp": 50.0}}).encode("utf-8"))
+        raise OSError(f"Unexpected transport URL: {url}")
+
+    with (
+        patch.object(mgr, "_fetch_nfl_state", side_effect=tracked_fetch_state),
+        patch.object(ec, "fetch_espn_json", side_effect=tracked_espn),
+        patch.object(mgr.urllib.request, "urlopen", side_effect=tracked_stats_urlopen),
+    ):
+        res_cold = mgr.refresh_nfl_data(season=2026, db_path=db_o1, startup=True)
+
+    out["cold_ok"] = res_cold.get("ok")
+    out["cold_state_calls"] = call_log.count("state")
+    out["cold_sb_calls"] = call_log.count("scoreboard")
+    out["cold_stats_calls"] = call_log.count("stats")
+
+    # Check SQLite refresh state: historical_week 1-5 recorded, current week 6 NEVER has historical timestamp
+    with mgr.get_db_connection(db_o1) as conn:
+        hw_rows = {r["source"] for r in conn.execute("SELECT source FROM nfl_refresh_state WHERE season=2026").fetchall()}
+    out["w5_historical_persisted"] = "historical_week:5" in hw_rows
+    out["w6_current_not_historical"] = "historical_week:6" not in hw_rows
+
+    call_log.clear()
+
+    # Immediate second startup at Week 6 against same DB
+    with (
+        patch.object(mgr, "_fetch_nfl_state", side_effect=tracked_fetch_state),
+        patch.object(ec, "fetch_espn_json", side_effect=tracked_espn),
+        patch.object(mgr.urllib.request, "urlopen", side_effect=tracked_stats_urlopen),
+    ):
+        res_second = mgr.refresh_nfl_data(season=2026, db_path=db_o1, startup=True)
+
+    out["second_ok"] = res_second.get("ok")
+    out["second_state_calls"] = call_log.count("state")
+    out["second_sb_calls"] = call_log.count("scoreboard")
+    out["second_stats_calls"] = call_log.count("stats")
+
+    call_log.clear()
+
+    # Rollover to Week 7: Week 6 is now historical (w < 7) and must be fetched completedly
+    current_season_week[0] = 7
+    with (
+        patch.object(mgr, "_fetch_nfl_state", side_effect=tracked_fetch_state),
+        patch.object(ec, "fetch_espn_json", side_effect=tracked_espn),
+        patch.object(mgr.urllib.request, "urlopen", side_effect=tracked_stats_urlopen),
+    ):
+        res_rollover = mgr.refresh_nfl_data(season=2026, db_path=db_o1, startup=True)
+
+    out["rollover_stats_calls"] = call_log.count("stats")
+    with mgr.get_db_connection(db_o1) as conn:
+        hw_after_rollover = {r["source"] for r in conn.execute("SELECT source FROM nfl_refresh_state WHERE season=2026").fetchall()}
+    out["w6_historical_persisted_after_rollover"] = "historical_week:6" in hw_after_rollover
+
+    call_log.clear()
+
+    # Manual call forces full refresh
+    with (
+        patch.object(mgr, "_fetch_nfl_state", side_effect=tracked_fetch_state),
+        patch.object(ec, "fetch_espn_json", side_effect=tracked_espn),
+        patch.object(mgr.urllib.request, "urlopen", side_effect=tracked_stats_urlopen),
+    ):
+        res_manual = mgr.refresh_nfl_data(season=2026, db_path=db_o1, startup=False)
+
+    out["manual_state_calls"] = call_log.count("state")
+    out["manual_sb_calls"] = call_log.count("scoreboard")
+    out["manual_stats_calls"] = call_log.count("stats")
+
+    call_log.clear()
+
+    # Future timestamp does not suppress refresh
+    with mgr.get_db_connection(db_o1) as conn:
+        conn.execute("UPDATE nfl_refresh_state SET updated_at='2035-01-01T00:00:00Z' WHERE source='schedule'")
+
+    with (
+        patch.object(mgr, "_fetch_nfl_state", side_effect=tracked_fetch_state),
+        patch.object(ec, "fetch_espn_json", side_effect=tracked_espn),
+        patch.object(mgr.urllib.request, "urlopen", side_effect=tracked_stats_urlopen),
+    ):
+        res_future = mgr.refresh_nfl_data(season=2026, db_path=db_o1, startup=True)
+
+    out["future_sb_calls"] = call_log.count("scoreboard")
+finally:
+    mgr._SLEEPER_PLAYERS_CACHE = orig_cache
+    mgr._SLEEPER_CACHE_ID = orig_cache_id
+    mgr.DATA_DIR = orig_data_dir
+
+print(json.dumps(out))
+`;
+
+  const resRemediation = runPythonJson(remediationScript, {
+    env: { TEST_REM_DIR: remTempDir },
+  });
+
+  // Assertions for active bootstrap & structured failure
+  eq(
+    resRemediation.single_download,
+    1,
+    '4 concurrent cold callers download identity cache exactly once',
+  );
+  eq(
+    resRemediation.all_threads_matched,
+    true,
+    'All concurrent callers receive identical published dictionary',
+  );
+  eq(
+    resRemediation.disk_file_exists,
+    true,
+    'Cold download writes sleeper_players_cache.json to disk',
+  );
+  eq(resRemediation.bal_mapped_dst, true, 'Native DEF first/last name maps correctly to DST');
+  eq(
+    resRemediation.sync_fail_ok,
+    false,
+    'Unavailable identity metadata fails structured weekly stats sync',
+  );
+  eq(
+    resRemediation.sync_fail_weeks,
+    [1],
+    'Requested weeks marked as failed weeks on missing metadata',
+  );
+  eq(resRemediation.retained_logs, 1, 'Structured failure retains existing logs without erasing');
+  for (const failure of resRemediation.identity_failures) {
+    eq(
+      failure,
+      {
+        ok: false,
+        failed_weeks: [1, 2],
+        refreshed_weeks: [],
+        rows: [['Josh Allen', 22]],
+        historical_sources: [],
+      },
+      'Unmapped or unnamed identities preserve last-good appearances without historical freshness',
+    );
+  }
+
+  // Assertions for schedule preservation & no fictional BYEs
+  eq(resRemediation.sched_ok, false, 'Incomplete schedule retrieval returns ok: false');
+  eq(resRemediation.sched_cached, true, 'Retains cached status on incomplete scoreboard');
+  eq(resRemediation.authoritative_weeks, [1], 'Structurally valid week 1 is marked as retrieved');
+  eq(resRemediation.unavailable_count, 17, 'Unavailable weeks 2-18 surfaced in result');
+  eq(
+    resRemediation.min_w1_updated,
+    true,
+    'MIN Week 1 participant game updated from received event',
+  );
+  eq(
+    resRemediation.min_w2_preserved_sf,
+    true,
+    'Seeded MIN Week 2 preserved as vs SF without becoming TBD',
+  );
+  eq(
+    resRemediation.kc_w1_no_invented_bye,
+    true,
+    'Non-participant team KC has honest unavailable entry, not invented BYE',
+  );
+
+  // Assertions for O1 cadence
+  eq(resRemediation.cold_ok, true, 'Cold startup refresh succeeds');
+  eq(resRemediation.cold_state_calls, 1, 'Cold startup resolves state once');
+  eq(resRemediation.cold_sb_calls, 18, 'Cold startup fetches all 18 scoreboards');
+  eq(resRemediation.cold_stats_calls, 6, 'Cold startup fetches all 6 weekly stats');
+  eq(
+    resRemediation.w5_historical_persisted,
+    true,
+    'Prior week 5 earns historical freshness timestamp',
+  );
+  eq(
+    resRemediation.w6_current_not_historical,
+    true,
+    'In-progress current week 6 does not earn historical freshness timestamp',
+  );
+  eq(resRemediation.second_ok, true, 'Second startup refresh succeeds');
+  eq(resRemediation.second_state_calls, 1, 'Second startup resolves state once');
+  eq(resRemediation.second_sb_calls, 0, 'Second startup skips fresh schedule (<24h)');
+  eq(
+    resRemediation.second_stats_calls,
+    1,
+    'Second startup only fetches current week 6 stats (<7d prior skipped)',
+  );
+  eq(
+    resRemediation.rollover_stats_calls,
+    2,
+    'Rollover to week 7 attempts un-timestamped week 6 and current week 7',
+  );
+  eq(
+    resRemediation.w6_historical_persisted_after_rollover,
+    true,
+    'Week 6 earns historical freshness timestamp after completed rollover fetch',
+  );
+  eq(resRemediation.manual_state_calls, 1, 'Manual refresh resolves state');
+  eq(resRemediation.manual_sb_calls, 18, 'Manual refresh forces all 18 scoreboards');
+  eq(
+    resRemediation.manual_stats_calls,
+    7,
+    'Manual refresh forces all 7 weekly stats after rollover',
+  );
+  eq(
+    resRemediation.future_sb_calls,
+    18,
+    'Inconsistent future timestamp does not suppress scoreboard refresh',
+  );
+} finally {
+  cleanupRemTempDir();
+}
 const success = finishSuite('In-Season Roster Management & Multi-League Engine');
 if (!success) {
   process.exit(1);

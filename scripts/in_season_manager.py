@@ -76,7 +76,7 @@ _DEPTH_CHARTS_CACHE: dict[str, Any] | None = None
 _INJURIES_UPDATED_DATE: str | None = None
 
 # Sleeper cache with generation lifecycle
-_SLEEPER_CACHE_LOCK = threading.Lock()
+_SLEEPER_CACHE_LOCK = threading.RLock()
 _SLEEPER_GENERATION: int = 0
 _SLEEPER_CACHE_ID: int = 0
 _SLEEPER_PLAYERS_CACHE: dict[str, dict[str, Any]] | None = None
@@ -268,6 +268,13 @@ def init_db(db_path: str = DB_PATH) -> None:
                     PRIMARY KEY (season, team, pos)
                 );
 
+                CREATE TABLE IF NOT EXISTS nfl_refresh_state (
+                    season INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (season, source)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_roster_date ON roster_snapshots(snapshot_date);
                 CREATE INDEX IF NOT EXISTS idx_roster_league ON roster_snapshots(league_id);
                 CREATE INDEX IF NOT EXISTS idx_news_player ON player_news(player_name);
@@ -432,8 +439,12 @@ def get_dataset_snapshot() -> _DatasetState:
         )
 
 
-def load_sleeper_players_cache() -> dict[str, dict[str, Any]]:
-    """Loads Sleeper player cache mapping player_id to metadata."""
+def load_sleeper_players_cache(cache_dir: str | None = None) -> dict[str, dict[str, Any]]:
+    """Loads Sleeper player cache mapping player_id to metadata.
+
+    Passive, indexed cache reader that honors externally published in-memory maps
+    and rebuilds secondary name/position indices lazily on generation changes.
+    """
     global \
         _SLEEPER_PLAYERS_CACHE, \
         _SLEEPER_BY_FULL_NAME, \
@@ -444,30 +455,33 @@ def load_sleeper_players_cache() -> dict[str, dict[str, Any]]:
         if _SLEEPER_PLAYERS_CACHE is not None and id(_SLEEPER_PLAYERS_CACHE) == _SLEEPER_CACHE_ID:
             return _SLEEPER_PLAYERS_CACHE
 
-        path = os.path.join(DATA_DIR, "sleeper_players_cache.json")
-        loaded_data = None
+        loaded_data: dict[str, dict[str, Any]] = {}
         if _SLEEPER_PLAYERS_CACHE is not None:
             loaded_data = _SLEEPER_PLAYERS_CACHE
-        elif os.path.exists(path):
-            try:
-                with open(path, encoding="utf-8") as f:
-                    loaded_data = json.load(f)
-            except Exception:
-                loaded_data = {}
         else:
-            loaded_data = {}
+            c_dir = cache_dir or DATA_DIR
+            cache_file = os.path.join(c_dir, "sleeper_players_cache.json")
+            if os.path.exists(cache_file):
+                try:
+                    with open(cache_file, encoding="utf-8") as f:
+                        data = json.load(f)
+                        if isinstance(data, dict):
+                            loaded_data = data
+                except Exception:
+                    loaded_data = {}
+            else:
+                loaded_data = {}
 
         sleeper_by_full_name: dict[str, tuple[str, dict[str, Any]]] = {}
         by_name_pos_team: dict[tuple[str, str, str], list[str]] = {}
         if isinstance(loaded_data, dict):
             for pid, pdata in loaded_data.items():
                 if isinstance(pdata, dict):
-                    # Purpose-correct first-match full_name-only Sleeper index for dossier
                     fn_exact = pdata.get("full_name", "")
                     norm_exact = normalize_name(fn_exact)
                     if norm_exact not in sleeper_by_full_name:
                         sleeper_by_full_name[norm_exact] = (str(pid), pdata)
-                    # Broader fallback name resolution for positional/team identity map
+
                     fn_broad = (
                         pdata.get("full_name")
                         or pdata.get("name")
@@ -487,7 +501,7 @@ def load_sleeper_players_cache() -> dict[str, dict[str, Any]]:
         _SLEEPER_IDS_BY_NAME_POS_TEAM = by_name_pos_team
         _SLEEPER_CACHE_ID = id(_SLEEPER_PLAYERS_CACHE)
         _SLEEPER_GENERATION += 1
-        return _SLEEPER_PLAYERS_CACHE
+        return loaded_data
 
 
 def get_sleeper_generation() -> int:
@@ -2031,6 +2045,48 @@ def _take_matching_starters(
     unassigned.extend(remaining_unassigned)
 
 
+def _round_is_forward(round_num: int, mode: str) -> bool:
+    if mode == "3rr":
+        return round_num == 1 or (round_num >= 4 and round_num % 2 == 0)
+    return round_num % 2 == 1
+
+
+def _slot_for_overall(overall: int, teams: int, mode: str) -> tuple[int, int]:
+    round_num = (overall - 1) // teams + 1
+    index_in_round = overall - (round_num - 1) * teams
+    slot = index_in_round if _round_is_forward(round_num, mode) else teams + 1 - index_in_round
+    return round_num, slot
+
+
+def _effective_slot_for_pick(
+    overall: int,
+    teams: int,
+    mode: str,
+    traded_picks: dict[Any, Any] | None,
+) -> int:
+    _, natural_slot = _slot_for_overall(overall, teams, mode)
+    if isinstance(traded_picks, dict) and traded_picks:
+        traded = traded_picks.get(overall)
+        if traded is None:
+            traded = traded_picks.get(str(overall))
+        if traded is not None:
+            try:
+                return int(traded)
+            except (ValueError, TypeError):
+                pass
+    return natural_slot
+
+
+def _parse_numeric_slot(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        n = int(val)
+        return n if 1 <= n <= 32 else None
+    except (ValueError, TypeError):
+        return None
+
+
 def ingest_draft_board_rosters(
     league_id: str,
     draft_state: dict[str, Any],
@@ -2043,13 +2099,23 @@ def ingest_draft_board_rosters(
     Team View, Waivers matrix, and Power Rankings.
     """
     init_db(db_path)
-    load_players_data()
+    all_consensus = load_players_data()
+    consensus_by_id: dict[Any, dict[str, Any]] = {}
+    for p in all_consensus:
+        pid_val = p.get("id")
+        if pid_val is not None:
+            consensus_by_id[pid_val] = p
+            consensus_by_id[str(pid_val)] = p
 
     raw_settings = draft_state.get("settings")
     settings = dict(raw_settings) if isinstance(raw_settings, dict) else {}
 
     teams_count = int(settings.get("teams") or draft_state.get("teams") or 12)
     teams_count = max(2, min(32, teams_count))
+
+    mode = str(settings.get("mode") or draft_state.get("mode") or "snake").lower()
+    traded_picks = draft_state.get("tradedPicks") or settings.get("tradedPicks") or {}
+    player_snapshots = draft_state.get("playerSnapshots") or settings.get("playerSnapshots") or {}
 
     team_names_raw = settings.get("teamNames") or draft_state.get("teamNames") or []
     team_names = list(team_names_raw) if isinstance(team_names_raw, list) else []
@@ -2102,31 +2168,104 @@ def ingest_draft_board_rosters(
     def add_player_to_team(t_slot: int, player_data: Any) -> None:
         if not (1 <= t_slot <= teams_count):
             return
+
         p_name = ""
         p_pos = ""
         p_team = ""
+        p_id = None
+        custom_bye = None
+        is_custom = False
+
         if isinstance(player_data, dict):
-            p_name = str(player_data.get("name") or player_data.get("player_name") or "")
-            p_pos = str(player_data.get("pos") or player_data.get("position") or "")
-            p_team = str(player_data.get("team") or "")
+            nested = (
+                player_data.get("player") if isinstance(player_data.get("player"), dict) else {}
+            )
+
+            p_id = player_data.get("playerId")
+            if p_id is None:
+                p_id = player_data.get("id")
+            if p_id is None and nested:
+                p_id = (
+                    nested.get("playerId")
+                    if nested.get("playerId") is not None
+                    else nested.get("id")
+                )
+
+            custom_name = player_data.get("customName")
+            custom_pos = player_data.get("customPos")
+            custom_team = player_data.get("customTeam")
+            custom_bye = player_data.get("customBye")
+            if custom_name or custom_pos or custom_team:
+                is_custom = True
+
+            p_name = str(
+                custom_name
+                or player_data.get("playerName")
+                or nested.get("name")
+                or player_data.get("name")
+                or player_data.get("player_name")
+                or ""
+            )
+            p_pos = str(
+                custom_pos
+                or player_data.get("playerPos")
+                or nested.get("pos")
+                or player_data.get("pos")
+                or player_data.get("position")
+                or ""
+            )
+            p_team = str(
+                custom_team
+                or player_data.get("playerTeam")
+                or nested.get("team")
+                or player_data.get("team")
+                or ""
+            )
         elif isinstance(player_data, str):
             p_name = player_data
+
+        # Resolve available playerSnapshots by ID before current pool as needed
+        if p_id is not None and isinstance(player_snapshots, dict):
+            snap = player_snapshots.get(p_id)
+            if snap is None:
+                snap = player_snapshots.get(str(p_id))
+            if isinstance(snap, dict):
+                if not is_custom:
+                    if snap.get("name"):
+                        p_name = str(snap["name"])
+                    if snap.get("pos"):
+                        p_pos = str(snap["pos"])
+                    if snap.get("team"):
+                        p_team = str(snap["team"])
+                if custom_bye is None and snap.get("bye") is not None:
+                    custom_bye = snap.get("bye")
 
         if not p_name.strip():
             return
 
         norm = normalize_name(p_name)
-        if any(
-            normalize_name(existing.get("name", "")) == norm for existing in team_players[t_slot]
-        ):
-            return
+        # Deduplicate by canonical name on the team
+        for existing in team_players[t_slot]:
+            if normalize_name(existing.get("name", "")) == norm:
+                return
 
-        base = get_player_by_name(p_name)
+        base = None
+        if not is_custom:
+            if p_name:
+                base = get_player_by_name(p_name)
+            if not base and p_id is not None:
+                candidate = consensus_by_id.get(p_id) or consensus_by_id.get(str(p_id))
+                if candidate:
+                    cand_name = candidate.get("name") or candidate.get("player_name") or ""
+                    if not p_name or normalize_name(cand_name) == norm:
+                        base = candidate
+
         if base:
             p_obj = dict(base)
             p_obj["name"] = base.get("name", p_name)
             p_obj["pos"] = base.get("pos", p_pos)
             p_obj["team"] = base.get("team", p_team)
+            p_obj["id"] = base.get("id") if base.get("id") is not None else p_id
         else:
             p_obj = {
                 "name": p_name,
@@ -2135,19 +2274,47 @@ def ingest_draft_board_rosters(
                 "rank": 999,
                 "score": 50.0,
             }
+            if p_id is not None:
+                p_obj["id"] = p_id
+            if custom_bye is not None:
+                p_obj["bye"] = custom_bye
+            if is_custom:
+                p_obj["isCustom"] = True
 
         team_players[t_slot].append(p_obj)
         rostered_names_norm.add(norm)
 
     for k in keepers:
         if isinstance(k, dict):
-            t_slot = int(k.get("team") or k.get("slot") or 1)
+            ovr = k.get("overall")
+            if ovr is not None:
+                try:
+                    t_slot = _effective_slot_for_pick(int(ovr), teams_count, mode, traded_picks)
+                except (ValueError, TypeError):
+                    t_slot = 1
+            else:
+                t_slot = (
+                    _parse_numeric_slot(k.get("slot")) or _parse_numeric_slot(k.get("team")) or 1
+                )
             p_data = k.get("player") if isinstance(k.get("player"), dict) else k
             add_player_to_team(t_slot, p_data)
 
-    for pick in log:
+    for idx, pick in enumerate(log):
         if isinstance(pick, dict):
-            t_slot = int(pick.get("slot") or 1)
+            ovr = pick.get("overall")
+            if ovr is not None:
+                try:
+                    t_slot = _effective_slot_for_pick(int(ovr), teams_count, mode, traded_picks)
+                except (ValueError, TypeError):
+                    t_slot = _parse_numeric_slot(pick.get("slot")) or _effective_slot_for_pick(
+                        idx + 1, teams_count, mode, traded_picks
+                    )
+            else:
+                legacy_slot = _parse_numeric_slot(pick.get("slot"))
+                if legacy_slot is not None:
+                    t_slot = legacy_slot
+                else:
+                    t_slot = _effective_slot_for_pick(idx + 1, teams_count, mode, traded_picks)
             p_data = pick.get("player") if isinstance(pick.get("player"), dict) else pick
             add_player_to_team(t_slot, p_data)
 
@@ -2218,7 +2385,6 @@ def ingest_draft_board_rosters(
 
     save_roster_snapshots(league_id, roster_rows, snapshot_date=snapshot_date, db_path=db_path)
 
-    all_consensus = load_players_data()
     available_waivers: list[dict[str, Any] | str] = []
     for p in all_consensus:
         p_name = p.get("name") or ""
@@ -2623,8 +2789,6 @@ def get_owned_player_index(season: str | None = None, db_path: str = DB_PATH) ->
                 )
                 if s_id:
                     canonical_key = f"sleeper:{s_id}"
-                elif raw_id and raw_id not in ("", "0", "None"):
-                    canonical_key = f"local:{raw_id}"
                 else:
                     canonical_key = f"local:{norm_name.replace(' ', '_')}_{norm_pos}_{norm_team}"
 
@@ -5346,46 +5510,74 @@ def align_starters_to_slots(
     return assigned
 
 
+def _sleeper_player_name(player: dict[str, Any]) -> str:
+    return str(
+        player.get("full_name")
+        or f"{player.get('first_name') or ''} {player.get('last_name') or ''}".strip()
+        or player.get("name")
+        or ""
+    ).strip()
+
+
+def _is_usable_sleeper_dict(data: Any) -> bool:
+    if not isinstance(data, dict) or len(data) == 0:
+        return False
+    supported_pos = {"QB", "RB", "WR", "TE", "K", "DEF", "D/ST", "DST", "FLEX"}
+    for v in data.values():
+        if not isinstance(v, dict):
+            continue
+        name = _sleeper_player_name(v)
+        pos = str(v.get("position") or "").upper()
+        if name and pos in supported_pos:
+            return True
+    return False
+
+
 def load_sleeper_players(cache_dir: str | None = None) -> dict[str, dict[str, Any]]:
-    """Loads or fetches Sleeper NFL player database mapping sleeper_id -> player info."""
+    """Loads or fetches Sleeper NFL player database mapping sleeper_id -> player info.
+
+    Active single-flight bootstrap entry point for weekly stats ingest and provider sync.
+    Downloads from Sleeper API only when cache is cold or missing.
+    """
     global _SLEEPER_PLAYERS_CACHE
-    if _SLEEPER_PLAYERS_CACHE is not None and len(_SLEEPER_PLAYERS_CACHE) > 0:
-        return _SLEEPER_PLAYERS_CACHE
 
-    c_dir = cache_dir or os.path.join(PROJECT_ROOT, "data")
-    cache_file = os.path.join(c_dir, "sleeper_players_cache.json")
+    with _SLEEPER_CACHE_LOCK:
+        if _SLEEPER_PLAYERS_CACHE is not None and _is_usable_sleeper_dict(_SLEEPER_PLAYERS_CACHE):
+            return load_sleeper_players_cache(cache_dir=cache_dir)
 
-    # 1. Try loading from local cache file if available
-    if os.path.exists(cache_file):
+        c_dir = cache_dir or DATA_DIR
+        cache_file = os.path.join(c_dir, "sleeper_players_cache.json")
+
+        if os.path.exists(cache_file):
+            try:
+                with open(cache_file, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if _is_usable_sleeper_dict(loaded):
+                        _SLEEPER_PLAYERS_CACHE = loaded
+                        return load_sleeper_players_cache(cache_dir=cache_dir)
+            except Exception:
+                pass
+
+        url = "https://api.sleeper.app/v1/players/nfl"
+        req = urllib.request.Request(url, headers={"User-Agent": "FantasyDrafter/1.1"})
         try:
-            with open(cache_file, encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict) and len(loaded) > 0:
-                    _SLEEPER_PLAYERS_CACHE = loaded
-                    return _SLEEPER_PLAYERS_CACHE
+            with urllib.request.urlopen(req, timeout=15) as res:
+                raw = json.loads(res.read().decode("utf-8"))
+                if _is_usable_sleeper_dict(raw):
+                    try:
+                        os.makedirs(c_dir, exist_ok=True)
+                        temp_path = f"{cache_file}.tmp.{os.getpid()}.{threading.get_ident()}"
+                        with open(temp_path, "w", encoding="utf-8") as f:
+                            json.dump(raw, f)
+                        os.replace(temp_path, cache_file)
+                    except Exception:
+                        pass
+                    _SLEEPER_PLAYERS_CACHE = raw
+                    return load_sleeper_players_cache(cache_dir=cache_dir)
         except Exception:
             pass
 
-    # 2. Fetch from Sleeper API
-    try:
-        url = "https://api.sleeper.app/v1/players/nfl"
-        req = urllib.request.Request(url, headers={"User-Agent": "FantasyDrafter/1.1"})
-        with urllib.request.urlopen(req, timeout=15) as res:
-            raw = json.loads(res.read().decode("utf-8"))
-            if isinstance(raw, dict):
-                _SLEEPER_PLAYERS_CACHE = raw
-                try:
-                    os.makedirs(c_dir, exist_ok=True)
-                    with open(cache_file, "w", encoding="utf-8") as f:
-                        json.dump(raw, f)
-                except Exception:
-                    pass
-                return _SLEEPER_PLAYERS_CACHE
-    except Exception as e:
-        print(f"Warning: Could not fetch Sleeper player dictionary: {e}")
-
-    _SLEEPER_PLAYERS_CACHE = {}
-    return _SLEEPER_PLAYERS_CACHE
+        return {}
 
 
 def discover_sleeper_leagues(
@@ -6741,38 +6933,90 @@ def sync_nfl_schedules(season: int = 2026, db_path: str = DB_PATH) -> dict[str, 
     except ImportError:
         import espn_client as ec  # type: ignore[no-redef]
 
-    team_schedules: dict[str, dict[int, dict[str, Any]]] = {t: {} for t in NFL_ALL_TEAMS}
-    fetch_success = False
-
+    existing_schedules: dict[str, dict[int, dict[str, Any]]] = {}
     try:
-        for w in range(1, 19):
-            url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?week={w}&year={season}"
+        rows = conn.execute(
+            "SELECT team, schedule_json FROM nfl_team_schedules WHERE season=?", (season,)
+        ).fetchall()
+        for r in rows:
+            tm = str(r["team"])
+            try:
+                s_list = json.loads(r["schedule_json"])
+                if isinstance(s_list, list):
+                    existing_schedules[tm] = {
+                        g["week"]: g for g in s_list if isinstance(g, dict) and "week" in g
+                    }
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    updated_team_games: dict[str, dict[int, dict[str, Any]]] = {t: {} for t in NFL_ALL_TEAMS}
+    authoritative_weeks: list[int] = []
+    unavailable_weeks: list[int] = []
+
+    for w in range(1, 19):
+        url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?week={w}&year={season}"
+        try:
             sb = ec.fetch_espn_json(url)
-            events = sb.get("events", []) if sb else []
-            if not events:
+            events = sb.get("events") if isinstance(sb, dict) else None
+            if not isinstance(events, list) or len(events) == 0:
+                unavailable_weeks.append(w)
                 continue
-            fetch_success = True
-            playing_teams: set[str] = set()
+
+            parsed_week_games: dict[str, dict[str, Any]] = {}
+            is_malformed = False
 
             for ev in events:
-                comps = ev.get("competitions", [{}])[0]
-                competitors = comps.get("competitors", [])
-                if len(competitors) < 2:
-                    continue
-                home = next((c for c in competitors if c.get("homeAway") == "home"), {})
-                away = next((c for c in competitors if c.get("homeAway") == "away"), {})
-                h_team = home.get("team", {}).get("abbreviation")
-                a_team = away.get("team", {}).get("abbreviation")
-                if not h_team or not a_team:
-                    continue
+                if not isinstance(ev, dict):
+                    is_malformed = True
+                    break
+                comps = ev.get("competitions")
+                if not isinstance(comps, list) or len(comps) == 0 or not isinstance(comps[0], dict):
+                    is_malformed = True
+                    break
+                comp = comps[0]
+                competitors = comp.get("competitors")
+                if not isinstance(competitors, list) or len(competitors) < 2:
+                    is_malformed = True
+                    break
+                home = next(
+                    (c for c in competitors if isinstance(c, dict) and c.get("homeAway") == "home"),
+                    None,
+                )
+                away = next(
+                    (c for c in competitors if isinstance(c, dict) and c.get("homeAway") == "away"),
+                    None,
+                )
+                if not home or not away:
+                    is_malformed = True
+                    break
+                h_team_obj = home.get("team")
+                a_team_obj = away.get("team")
+                if not isinstance(h_team_obj, dict) or not isinstance(a_team_obj, dict):
+                    is_malformed = True
+                    break
+                h_team = h_team_obj.get("abbreviation")
+                a_team = a_team_obj.get("abbreviation")
+                if (
+                    not h_team
+                    or not a_team
+                    or h_team not in NFL_ALL_TEAMS
+                    or a_team not in NFL_ALL_TEAMS
+                ):
+                    is_malformed = True
+                    break
 
-                playing_teams.add(h_team)
-                playing_teams.add(a_team)
-
-                status_type = ev.get("status", {}).get("type", {})
-                status_detail = status_type.get("detail", "")
+                status_obj = ev.get("status") if isinstance(ev.get("status"), dict) else {}
+                status_type = (
+                    status_obj.get("type") if isinstance(status_obj.get("type"), dict) else {}
+                )
+                status_detail = (
+                    status_type.get("detail", "") if isinstance(status_type, dict) else ""
+                )
                 is_final = bool(
-                    status_type.get("completed", False) or status_detail.startswith("Final")
+                    (isinstance(status_type, dict) and status_type.get("completed", False))
+                    or (isinstance(status_detail, str) and status_detail.startswith("Final"))
                 )
 
                 h_score = home.get("score")
@@ -6780,23 +7024,44 @@ def sync_nfl_schedules(season: int = 2026, db_path: str = DB_PATH) -> dict[str, 
                 h_win = bool(home.get("winner"))
                 a_win = bool(away.get("winner"))
 
-                venue_info = comps.get("venue", {})
+                venue_info = comp.get("venue") if isinstance(comp.get("venue"), dict) else {}
                 venue_name = venue_info.get("fullName", "")
                 venue_surface = venue_info.get("surface", "Grass")
 
-                broadcasts = comps.get("broadcasts", [])
-                network = broadcasts[0].get("names", [""])[0] if broadcasts else ""
+                broadcasts = comp.get("broadcasts")
+                network = ""
+                if (
+                    isinstance(broadcasts, list)
+                    and len(broadcasts) > 0
+                    and isinstance(broadcasts[0], dict)
+                ):
+                    b_names = broadcasts[0].get("names")
+                    if isinstance(b_names, list) and len(b_names) > 0:
+                        network = str(b_names[0])
 
-                odds_list = comps.get("odds", [])
-                spread = odds_list[0].get("details") if odds_list else None
-                ou = odds_list[0].get("overUnder") if odds_list else None
+                odds_list = comp.get("odds")
+                spread = None
+                ou = None
+                if (
+                    isinstance(odds_list, list)
+                    and len(odds_list) > 0
+                    and isinstance(odds_list[0], dict)
+                ):
+                    spread = odds_list[0].get("details")
+                    ou = odds_list[0].get("overUnder")
 
                 h_res = (
                     f"{'W' if h_win else 'L'} {h_score}-{a_score}"
-                    if is_final and h_score and a_score
+                    if is_final and h_score is not None and a_score is not None
                     else None
                 )
-                team_schedules.setdefault(h_team, {})[w] = {
+                a_res = (
+                    f"{'W' if a_win else 'L'} {a_score}-{h_score}"
+                    if is_final and a_score is not None and h_score is not None
+                    else None
+                )
+
+                parsed_week_games[h_team] = {
                     "week": w,
                     "opponent": a_team,
                     "home_away": "home",
@@ -6810,13 +7075,7 @@ def sync_nfl_schedules(season: int = 2026, db_path: str = DB_PATH) -> dict[str, 
                     "spread": spread,
                     "over_under": ou,
                 }
-
-                a_res = (
-                    f"{'W' if a_win else 'L'} {a_score}-{h_score}"
-                    if is_final and a_score and h_score
-                    else None
-                )
-                team_schedules.setdefault(a_team, {})[w] = {
+                parsed_week_games[a_team] = {
                     "week": w,
                     "opponent": h_team,
                     "home_away": "away",
@@ -6831,83 +7090,42 @@ def sync_nfl_schedules(season: int = 2026, db_path: str = DB_PATH) -> dict[str, 
                     "over_under": ou,
                 }
 
-            # Bye teams for this week
-            for t in NFL_ALL_TEAMS:
-                if t not in playing_teams and w not in team_schedules[t]:
-                    team_schedules[t][w] = {
-                        "week": w,
-                        "opponent": "BYE",
-                        "home_away": None,
-                        "game_date": "",
-                        "status": "BYE",
-                        "is_final": False,
-                        "result": None,
-                        "venue": "",
-                        "surface": "",
-                        "network": "",
-                        "spread": None,
-                        "over_under": None,
-                    }
-    except Exception:
-        fetch_success = False
+            if is_malformed or len(parsed_week_games) == 0:
+                unavailable_weeks.append(w)
+                continue
 
+            for t, g in parsed_week_games.items():
+                updated_team_games[t][w] = g
+            authoritative_weeks.append(w)
+        except Exception:
+            unavailable_weeks.append(w)
+            continue
     try:
         with conn:
-            # Check existing count
-            existing = conn.execute(
-                "SELECT count(*) as cnt FROM nfl_team_schedules WHERE season=?", (season,)
-            ).fetchone()
-            existing_cnt = int(existing["cnt"]) if existing else 0
-
-            if fetch_success:
-                for t, weeks_map in team_schedules.items():
-                    sched_list = [
-                        weeks_map.get(w, {"week": w, "opponent": "TBD"}) for w in range(1, 19)
-                    ]
-                    conn.execute(
-                        """
-                        INSERT INTO nfl_team_schedules (season, team, schedule_json, updated_at)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(season, team) DO UPDATE SET
-                            schedule_json = excluded.schedule_json,
-                            updated_at = excluded.updated_at
-                    """,
-                        (season, t, json.dumps(sched_list), now_iso),
-                    )
-                return {
-                    "ok": True,
-                    "cached": False,
-                    "fallback": False,
-                    "teams_synced": len(team_schedules),
-                }
-
-            if existing_cnt >= 32:
-                return {
-                    "ok": False,
-                    "cached": True,
-                    "fallback": False,
-                    "teams_synced": existing_cnt,
-                    "error": "Schedule scoreboard unavailable; cached schedules retained",
-                }
-
-            # Baseline deterministic fallback if offline/empty
             for t in NFL_ALL_TEAMS:
-                sched_list = [
-                    {
-                        "week": w,
-                        "opponent": "BYE" if w == 7 else "TBD",
-                        "home_away": "home" if w % 2 == 1 else "away",
-                        "status": "Final" if w <= 2 else "Upcoming",
-                        "is_final": w <= 2,
-                        "result": "W 24-20" if w <= 2 else None,
-                        "venue": "NFL Stadium",
-                        "surface": "Grass",
-                        "network": "CBS",
-                        "spread": f"{t} -2.5" if w == 3 else None,
-                        "over_under": 45.5 if w == 3 else None,
-                    }
-                    for w in range(1, 19)
-                ]
+                sched_list: list[dict[str, Any]] = []
+                for w in range(1, 19):
+                    if w in updated_team_games[t]:
+                        sched_list.append(updated_team_games[t][w])
+                    elif t in existing_schedules and w in existing_schedules[t]:
+                        sched_list.append(existing_schedules[t][w])
+                    else:
+                        sched_list.append(
+                            {
+                                "week": w,
+                                "opponent": "TBD",
+                                "home_away": None,
+                                "game_date": "",
+                                "status": "Unavailable",
+                                "is_final": False,
+                                "result": None,
+                                "venue": "",
+                                "surface": "",
+                                "network": "",
+                                "spread": None,
+                                "over_under": None,
+                            }
+                        )
                 conn.execute(
                     """
                     INSERT INTO nfl_team_schedules (season, team, schedule_json, updated_at)
@@ -6915,16 +7133,29 @@ def sync_nfl_schedules(season: int = 2026, db_path: str = DB_PATH) -> dict[str, 
                     ON CONFLICT(season, team) DO UPDATE SET
                         schedule_json = excluded.schedule_json,
                         updated_at = excluded.updated_at
-                """,
+                    """,
                     (season, t, json.dumps(sched_list), now_iso),
                 )
-            return {
-                "ok": False,
-                "cached": False,
-                "fallback": True,
-                "teams_synced": len(NFL_ALL_TEAMS),
-                "error": "Schedule scoreboard unavailable; seeded fallback schedules",
-            }
+
+        has_cached_prior = len(existing_schedules) > 0
+        all_authoritative = len(unavailable_weeks) == 0
+
+        err_msg = None
+        if not all_authoritative:
+            if has_cached_prior:
+                err_msg = f"Schedule scoreboard incomplete: weeks {unavailable_weeks} unavailable; preserved cached schedules"
+            else:
+                err_msg = f"Schedule scoreboard incomplete: weeks {unavailable_weeks} unavailable"
+
+        return {
+            "ok": all_authoritative,
+            "cached": has_cached_prior,
+            "fallback": False,
+            "teams_synced": len(NFL_ALL_TEAMS),
+            "authoritative_weeks": authoritative_weeks,
+            "unavailable_weeks": unavailable_weeks,
+            "error": err_msg,
+        }
     finally:
         conn.close()
 
@@ -6983,6 +7214,21 @@ _CONSUMED_RANK_FIELDS = (
 )
 
 
+def _resolve_sleeper_player_identity(
+    pinfo: dict[str, Any] | None, pid_str: str
+) -> tuple[str, str, str] | None:
+    if not isinstance(pinfo, dict):
+        return None
+    pname = _sleeper_player_name(pinfo)
+    pos = str(pinfo.get("position") or "").upper()
+    if pos in ("DEF", "D/ST"):
+        pos = "DST"
+    team = pinfo.get("team") or (pid_str if pos == "DST" else "")
+    if not pname or not pos:
+        return None
+    return pname, pos, team
+
+
 def sync_nfl_weekly_stats(
     season: int = 2026,
     weeks: list[int] | None = None,
@@ -6991,9 +7237,27 @@ def sync_nfl_weekly_stats(
 ) -> dict[str, Any]:
     """Fetches weekly player stats from Sleeper API and persists to player_game_logs in SQLite."""
     init_db(db_path)
-    sleeper_players = load_sleeper_players_cache()
+    sleeper_players = load_sleeper_players()
     conn = get_db_connection(db_path)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    if not sleeper_players or not _is_usable_sleeper_dict(sleeper_players):
+        cached_cnt = conn.execute(
+            "SELECT count(*) as cnt FROM player_game_logs WHERE season=?", (season,)
+        ).fetchone()["cnt"]
+        conn.close()
+        req_w = weeks if isinstance(weeks, list) else []
+        return {
+            "ok": False,
+            "season": season,
+            "requested_weeks": req_w,
+            "refreshed_weeks": [],
+            "empty_weeks": [],
+            "failed_weeks": req_w,
+            "cached": cached_cnt > 0,
+            "logs_synced": 0,
+            "error": "Player metadata dictionary unavailable or unusable",
+        }
 
     try:
         if weeks is None:
@@ -7168,6 +7432,7 @@ def sync_nfl_weekly_stats(
             # Parse eligible entries & track explicit nonparticipants
             eligible_rows = []
             explicit_nonparticipant_pids = set()
+            has_resolved_identity = False
 
             for pid, s in stats_data.items():
                 pid_str = str(pid)
@@ -7175,13 +7440,11 @@ def sync_nfl_weekly_stats(
                 if not pinfo:
                     continue
 
-                pname = pinfo.get("full_name")
-                pos = str(pinfo.get("position") or "").upper()
-                if pos in ("DEF", "D/ST"):
-                    pos = "DST"
-                team = pinfo.get("team")
-                if not pname or not pos:
+                resolved = _resolve_sleeper_player_identity(pinfo, pid_str)
+                if not resolved:
                     continue
+                pname, pos, team = resolved
+                has_resolved_identity = True
 
                 raw_gp = s.get("gp")
                 if raw_gp is not None and _is_finite_number(raw_gp):
@@ -7244,6 +7507,13 @@ def sync_nfl_weekly_stats(
                     # Absence of gp (or raw_gp is None): partial metadata, NOT explicit nonparticipation
                     pass
 
+            if not has_resolved_identity:
+                failed_weeks.append(w)
+                last_fetch_err = f"Player identities unavailable for weekly stats in week {w}"
+                if w_had_prior_rows:
+                    retained_last_good = True
+                continue
+
             # Atomic transaction per week
             with conn:
                 existing_rows = conn.execute(
@@ -7290,11 +7560,10 @@ def sync_nfl_weekly_stats(
                     if not pinfo:
                         # Unknown mapped identity must preserve cached unknown rows
                         continue
-                    pname = pinfo.get("full_name")
-                    pos = str(pinfo.get("position") or "").upper()
-                    if not pname or not pos:
-                        # Unknown identity with pinfo missing full_name/position should preserve existing row too
+                    resolved = _resolve_sleeper_player_identity(pinfo, ex_pid)
+                    if not resolved:
                         continue
+                    pname, pos, team = resolved
 
                     try:
                         ex_s = json.loads(ex_row["stats_json"] or "{}")
@@ -7360,9 +7629,53 @@ def sync_nfl_weekly_stats(
         conn.close()
 
 
+def _get_refresh_state(conn: sqlite3.Connection, season: int, source: str) -> str | None:
+    row = conn.execute(
+        "SELECT updated_at FROM nfl_refresh_state WHERE season=? AND source=?",
+        (season, source),
+    ).fetchone()
+    return str(row["updated_at"]) if row else None
+
+
+def _set_refresh_state(conn: sqlite3.Connection, season: int, source: str, updated_at: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO nfl_refresh_state (season, source, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(season, source) DO UPDATE SET updated_at = excluded.updated_at
+    """,
+        (season, source, updated_at),
+    )
+
+
+def _is_source_fresh(
+    conn: sqlite3.Connection,
+    season: int,
+    source: str,
+    max_age_seconds: float,
+    now: datetime.datetime,
+) -> bool:
+    raw_ts = _get_refresh_state(conn, season, source)
+    if not raw_ts:
+        return False
+    try:
+        clean_ts = raw_ts.replace("Z", "+00:00")
+        dt = datetime.datetime.fromisoformat(clean_ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        age = (now - dt).total_seconds()
+        if age < 0:
+            return False
+        return age < max_age_seconds
+    except Exception:
+        return False
+
+
 def refresh_nfl_data(
     season: int = 2026,
     db_path: str = DB_PATH,
+    *,
+    startup: bool = False,
 ) -> dict[str, Any]:
     """Coordinates full NFL refresh: resolves current regular season weeks, syncs schedules and weekly stats."""
     init_db(db_path)
@@ -7402,16 +7715,51 @@ def refresh_nfl_data(
             "schedules": {"ok": False, "error": "STATE_RESOLUTION_FAILED"},
         }
 
-    resolved_weeks = list(range(1, cur_week + 1))
-    schedules_res = sync_nfl_schedules(season=season, db_path=db_path)
-    weekly_res = sync_nfl_weekly_stats(
-        season=season,
-        weeks=resolved_weeks,
-        db_path=db_path,
-        current_week=cur_week,
-    )
+    now = datetime.datetime.now(datetime.timezone.utc)
+    now_iso = now.isoformat()
+    conn = get_db_connection(db_path)
+    try:
+        schedules_res: dict[str, Any]
+        is_schedule_fresh = _is_source_fresh(conn, season, "schedule", 24 * 3600, now)
+        if startup and is_schedule_fresh:
+            schedules_res = {"ok": True, "cached": True, "skipped": True}
+            schedules_ok = True
+        else:
+            schedules_res = sync_nfl_schedules(season=season, db_path=db_path)
+            schedules_ok = (
+                bool(schedules_res.get("ok"))
+                and not schedules_res.get("fallback")
+                and len(schedules_res.get("unavailable_weeks", [])) == 0
+            )
+            if schedules_ok:
+                with conn:
+                    _set_refresh_state(conn, season, "schedule", now_iso)
 
-    schedules_ok = bool(schedules_res.get("ok")) and not schedules_res.get("fallback")
+        if startup:
+            weeks_to_fetch = []
+            for w in range(1, cur_week):
+                if not _is_source_fresh(conn, season, f"historical_week:{w}", 7 * 86400, now):
+                    weeks_to_fetch.append(w)
+            weeks_to_fetch.append(cur_week)
+        else:
+            weeks_to_fetch = list(range(1, cur_week + 1))
+
+        weekly_res = sync_nfl_weekly_stats(
+            season=season,
+            weeks=weeks_to_fetch,
+            db_path=db_path,
+            current_week=cur_week,
+        )
+
+        refreshed_weeks = weekly_res.get("refreshed_weeks", [])
+        if refreshed_weeks:
+            with conn:
+                for w in refreshed_weeks:
+                    if w < cur_week:
+                        _set_refresh_state(conn, season, f"historical_week:{w}", now_iso)
+    finally:
+        conn.close()
+
     schedules_err = schedules_res.get("error")
     weekly_ok = bool(weekly_res.get("ok"))
     weekly_err = weekly_res.get("error")
@@ -7430,12 +7778,12 @@ def refresh_nfl_data(
     return {
         "ok": overall_ok,
         "season": season,
-        "requested_weeks": weekly_res.get("requested_weeks", resolved_weeks),
+        "requested_weeks": weekly_res.get("requested_weeks", weeks_to_fetch),
         "refreshed_weeks": weekly_res.get("refreshed_weeks", []),
         "empty_weeks": weekly_res.get("empty_weeks", []),
         "failed_weeks": weekly_res.get("failed_weeks", []),
         "cached": bool(weekly_res.get("cached")),
-        "logs_synced": weekly_res["logs_synced"],
+        "logs_synced": weekly_res.get("logs_synced", 0),
         "error": err_msg,
         "schedules": schedules_res,
     }

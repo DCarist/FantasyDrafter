@@ -14,6 +14,7 @@ import http.server
 import ipaddress
 import json
 import os
+import posixpath
 import socket
 import socketserver
 import subprocess
@@ -169,13 +170,111 @@ last_news_refresh_time = 0.0
 NEWS_REFRESH_MIN_INTERVAL = 2.0  # seconds between manual refresh triggers
 ALLOWED_AI_MODELS = {"qwen3:1.7b", "gemma3:1b"}
 DEFAULT_AI_MODEL = "qwen3:1.7b"
-LOCAL_MANAGER_POST_PATHS = {
-    "/api/manager/news/refresh",
-    "/api/manager/leagues/team",
-    "/api/manager/news/summary",
-    "/api/manager/news/summaries/clear",
-    "/api/manager/news/clear",
+
+CREDENTIAL_KEY_NAMES = {
+    "espns2",
+    "espnswid",
+    "swid",
 }
+
+
+def is_credential_key(key: str) -> bool:
+    """Returns True if the key represents a sensitive provider credential."""
+    norm = str(key).lower().replace("_", "").replace("-", "")
+    return norm in CREDENTIAL_KEY_NAMES
+
+
+def redact_credentials(obj):
+    """Recursively redacts credential keys and raw serialized credential JSON."""
+    if isinstance(obj, dict):
+        cleaned = {}
+        for k, v in obj.items():
+            if is_credential_key(k):
+                continue
+            if k == "settings_json" and isinstance(v, str):
+                try:
+                    parsed_settings = json.loads(v)
+                    cleaned_settings = redact_credentials(parsed_settings)
+                    cleaned[k] = json.dumps(cleaned_settings)
+                    continue
+                except Exception:
+                    cleaned[k] = "{}"
+                    continue
+            cleaned[k] = redact_credentials(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [redact_credentials(item) for item in obj]
+    return obj
+
+
+PERMITTED_ROOT_FILES = {
+    "draft-board.html",
+    "draft-logic.js",
+    "players-data.js",
+    "players-data.json",
+    "favicon.ico",
+    "favicon.svg",
+    "espn_cookies.md",
+}
+
+PERMITTED_DATA_FILES = {
+    "data/players-data.js",
+    "data/players-data.json",
+}
+
+
+def is_permitted_public_relative_path(rel_path: str) -> bool:
+    """Checks whether a normalized relative path matches the narrow public asset allowlist."""
+    norm = posixpath.normpath(rel_path)
+    if norm in PERMITTED_ROOT_FILES or norm in PERMITTED_DATA_FILES:
+        return True
+    if norm.startswith("js/") and norm.count("/") == 1 and norm.endswith(".js"):
+        return True
+    return norm.startswith("css/") and norm.count("/") == 1 and norm.endswith(".css")
+
+
+def merge_league_registration(
+    existing: dict | None,
+    incoming_platform: str | None,
+    name: str | None,
+    season: str | None,
+    incoming_settings: dict | None,
+    my_team_id: str | None,
+    default_name: str = "New League",
+) -> tuple[str, str, str, dict, str | None]:
+    """Merges incoming league attributes and settings with existing stored league configuration.
+    Preserves stored credentials when incoming credentials are blank, omitted, or redacted.
+    Preserves stored my_team_id, platform, name, and settings when omitted in incoming payload.
+    """
+    previous = existing or {}
+    platform = incoming_platform or previous.get("platform") or "manual"
+    league_name = (
+        str(name).strip()
+        if name is not None and str(name).strip()
+        else previous.get("name", default_name)
+    )
+    league_season = str(season or previous.get("season") or "2026")
+    effective_team = (
+        str(my_team_id)
+        if my_team_id is not None and str(my_team_id).strip()
+        else previous.get("my_team_id")
+    )
+    merged_settings = dict(previous.get("settings") or {})
+    if isinstance(incoming_settings, dict):
+        for key, value in incoming_settings.items():
+            if not is_credential_key(key):
+                merged_settings[key] = value
+                continue
+            if value is None or str(value).strip() in ("", "[REDACTED]"):
+                continue
+            normalized = str(key).lower().replace("_", "").replace("-", "")
+            aliases = {"espns2"} if normalized == "espns2" else {"espnswid", "swid"}
+            canonical = "espnS2" if normalized == "espns2" else "espnSwid"
+            for stored_key in tuple(merged_settings):
+                if str(stored_key).lower().replace("_", "").replace("-", "") in aliases:
+                    del merged_settings[stored_key]
+            merged_settings[canonical] = value
+    return platform, league_name, league_season, merged_settings, effective_team
 
 
 def is_safe_player_name(name: str) -> bool:
@@ -400,9 +499,85 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
         # 7. No Origin and no Referer from a loopback client allows direct CLI/curl access
         return True
 
+    def translate_path(self, path):
+        if not hasattr(self, "directory") or self.directory is None:
+            self.directory = DIRECTORY
+        return super().translate_path(path)
+
+    def send_head(self):
+        root_dir = os.path.abspath(getattr(self, "directory", None) or DIRECTORY)
+        clean_path = self.path.split("?", 1)[0].split("#", 1)[0]
+        if clean_path.endswith("/") or clean_path == "":
+            self.send_error(403, "Directory listing is forbidden")
+            return None
+
+        translated = self.translate_path(self.path)
+        if os.path.isdir(translated):
+            self.send_error(403, "Directory listing is forbidden")
+            return None
+
+        canonical_path = os.path.realpath(translated)
+        canonical_root = os.path.realpath(root_dir)
+
+        try:
+            if os.path.commonpath([canonical_path, canonical_root]) != canonical_root:
+                self.send_error(403, "Access to this resource is forbidden")
+                return None
+            rel_translated = os.path.relpath(os.path.abspath(translated), root_dir).replace(
+                "\\", "/"
+            )
+            rel_canonical = os.path.relpath(canonical_path, canonical_root).replace("\\", "/")
+        except Exception:
+            self.send_error(403, "Access to this resource is forbidden")
+            return None
+
+        if (
+            os.path.isdir(canonical_path)
+            or not is_permitted_public_relative_path(rel_translated)
+            or not is_permitted_public_relative_path(rel_canonical)
+        ):
+            self.send_error(403, "Access to this resource is forbidden")
+            return None
+
+        return super().send_head()
+
+    def list_directory(self, path):
+        self.send_error(403, "Directory listing is forbidden")
+        return None
+
+    def do_HEAD(self):
+        if self.path == "/" or self.path == "":
+            self.send_response(302)
+            self.send_header("Location", "/draft-board.html")
+            self.end_headers()
+            return
+        if self.path in ("/favicon.ico", "/favicon.svg"):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.end_headers()
+            return
+        if self.path.startswith("/api/manager/"):
+            if self.path != "/api/manager/status" and not self.is_same_origin_loopback():
+                self.send_error(403, "Forbidden")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            return
+        if self.path.startswith("/api/"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            return
+        super().do_HEAD()
+
     def do_OPTIONS(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path in LOCAL_MANAGER_POST_PATHS and not self.is_same_origin_loopback():
+        if (
+            parsed.path.startswith("/api/manager/")
+            and parsed.path != "/api/manager/status"
+            and not self.is_same_origin_loopback()
+        ):
             self.send_response(403)
             self.end_headers()
             return
@@ -1015,16 +1190,15 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
         self.send_response(op.status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(op.body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(op.body)
 
     def send_json(self, data, status=200):
-        body = json.dumps(data).encode("utf-8")
+        sanitized = redact_credentials(data)
+        body = json.dumps(sanitized).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
 
@@ -1045,6 +1219,17 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
         params = urllib.parse.parse_qs(parsed.query)
         req_id = generate_request_id("mgr")
 
+        # Status is public but omits private filesystem path.
+        # All other private manager reads require same-origin loopback access.
+        if path != "/api/manager/status" and not self.is_same_origin_loopback():
+            log_event(f"[{req_id}] ⚠️ 403 Forbidden: GET {path}")
+            self.send_manager_error(
+                403,
+                "Forbidden: private manager access requires same-origin loopback access",
+                req_id,
+            )
+            return
+
         try:
             import scripts.in_season_manager as mgr
 
@@ -1056,7 +1241,6 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                         "status": "online",
                         "manager_api_version": MANAGER_API_VERSION,
                         "leagues_count": leagues_count,
-                        "db_path": mgr.DB_PATH,
                     }
                 )
                 return
@@ -1170,7 +1354,7 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         req_id = generate_request_id("news" if path == "/api/manager/news/refresh" else "mgr")
-        if path in LOCAL_MANAGER_POST_PATHS and not self.is_same_origin_loopback():
+        if not self.is_same_origin_loopback():
             log_event(f"[{req_id}] ⚠️ 403 Forbidden: POST {path}")
             self.send_manager_error(
                 403,
@@ -1197,15 +1381,32 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
 
             if path == "/api/manager/leagues/add":
                 lid = body.get("id") or f"league_{int(time.time() * 1000)}"
-                platform = body.get("platform", "manual")
-                name = body.get("name", "New League")
-                season = body.get("season", "2026")
-                settings = body.get("settings", {})
-                my_team_id = body.get("my_team_id")
-                saved = mgr.save_league(lid, platform, name, season, settings, my_team_id)
-                draft_state = body.get("draft_state") or body.get("state")
-                if draft_state and isinstance(draft_state, dict):
-                    mgr.ingest_draft_board_rosters(lid, draft_state)
+                existing_leagues = mgr.get_leagues()
+                existing = next((lg for lg in existing_leagues if lg.get("id") == lid), None)
+
+                platform, name, season, settings, my_team = merge_league_registration(
+                    existing=existing,
+                    incoming_platform=body.get("platform"),
+                    name=body.get("name"),
+                    season=body.get("season"),
+                    incoming_settings=body.get("settings"),
+                    my_team_id=body.get("my_team_id"),
+                    default_name="New League",
+                )
+                saved = mgr.save_league(
+                    lid,
+                    platform,
+                    name,
+                    season,
+                    settings,
+                    my_team,
+                )
+
+                if platform == "manual":
+                    draft_state = body.get("draft_state") or body.get("state")
+                    if draft_state and isinstance(draft_state, dict):
+                        mgr.ingest_draft_board_rosters(lid, draft_state)
+
                 self.send_json({"ok": True, "league": saved})
                 return
 
@@ -1214,25 +1415,70 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                 if not isinstance(incoming_leagues, list):
                     self.send_json({"ok": False, "error": "leagues must be a list"}, status=400)
                     return
+                existing_by_id = {league["id"]: league for league in mgr.get_leagues()}
                 saved_leagues = []
                 for item in incoming_leagues:
                     if not isinstance(item, dict):
                         continue
                     lid = item.get("id") or f"league_{int(time.time() * 1000)}"
-                    name = item.get("name") or "Imported League"
-                    settings = item.get("settings") or {}
-                    platform = item.get("platform") or settings.get("platform") or "manual"
-                    season = str(item.get("season") or settings.get("season") or "2026")
-                    my_team = str(
-                        item.get("my_team_id")
-                        or settings.get("platformUserId")
-                        or settings.get("slot")
-                        or "1"
+                    existing = existing_by_id.get(lid)
+                    incoming_settings = item.get("settings")
+                    incoming_platform = item.get("platform") or (
+                        incoming_settings.get("platform")
+                        if isinstance(incoming_settings, dict)
+                        else None
                     )
-                    saved = mgr.save_league(lid, platform, name, season, settings, my_team)
-                    draft_state = item.get("draft_state") or item.get("state")
-                    if draft_state and isinstance(draft_state, dict):
-                        mgr.ingest_draft_board_rosters(lid, draft_state)
+                    incoming_season = item.get("season") or (
+                        incoming_settings.get("season")
+                        if isinstance(incoming_settings, dict)
+                        else None
+                    )
+                    my_team = (
+                        item.get("my_team_id")
+                        or (
+                            incoming_settings.get("platformUserId")
+                            if isinstance(incoming_settings, dict)
+                            else None
+                        )
+                        or (
+                            incoming_settings.get("slot")
+                            if isinstance(incoming_settings, dict)
+                            else None
+                        )
+                    )
+
+                    platform, name, season, settings, team = merge_league_registration(
+                        existing=existing,
+                        incoming_platform=incoming_platform,
+                        name=item.get("name"),
+                        season=incoming_season,
+                        incoming_settings=incoming_settings,
+                        my_team_id=my_team,
+                        default_name="Imported League",
+                    )
+                    saved = mgr.save_league(
+                        lid,
+                        platform,
+                        name,
+                        season,
+                        settings,
+                        team or "1",
+                    )
+                    existing_by_id[lid] = {
+                        **(existing or {}),
+                        **saved,
+                        "id": lid,
+                        "platform": platform,
+                        "name": name,
+                        "season": season,
+                        "settings": settings,
+                        "my_team_id": team or "1",
+                    }
+
+                    if platform == "manual":
+                        draft_state = item.get("draft_state") or item.get("state")
+                        if draft_state and isinstance(draft_state, dict):
+                            mgr.ingest_draft_board_rosters(lid, draft_state)
                     saved_leagues.append(saved)
                 log_event(f"📥 Batch-registered {len(saved_leagues)} leagues in In-Season Manager")
                 self.send_json({"ok": True, "count": len(saved_leagues), "leagues": saved_leagues})
@@ -1260,6 +1506,7 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                 remote_id = str(body.get("remote_league_id") or "")
                 platform = body.get("platform")
 
+                existing = None
                 # If league_id is provided, resolve from stored settings in SQLite
                 if target_league_id:
                     existing_leagues = mgr.get_leagues()
@@ -1295,7 +1542,7 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                     return
 
                 # Handle manual or draft board state sync
-                if platform == "manual" or body.get("draft_state"):
+                if platform == "manual":
                     draft_state = body.get("draft_state")
                     if draft_state and isinstance(draft_state, dict):
                         res = mgr.ingest_draft_board_rosters(
@@ -1703,11 +1950,11 @@ def get_player_data_age():
     return age_days, gen_date_str
 
 
-def ensure_player_data_fresh(max_days=2, force=False, skip=False):
+def ensure_player_data_fresh(max_days=2, force=False, skip=False, db_path=None):
     """Age-check rankings and refresh NFL schedules/logs before serving requests."""
     if skip:
         safe_print("⏭️  Skipping player data update check (--skip-update).\n")
-        return
+        return None
 
     age_days, gen_date = get_player_data_age()
 
@@ -1744,27 +1991,47 @@ def ensure_player_data_fresh(max_days=2, force=False, skip=False):
         safe_print(f"📊 Player data is up to date (generated: {gen_date}, {day_label}).\n")
 
     # NFL publication cadence is independent of the rankings generation date.
-    # Attempt it even when rankings are fresh or their updater failed.
-    try:
-        import scripts.in_season_manager as mgr
+    # Launch NFL startup refresh in a daemon worker, joining at most 2 seconds before serving.
+    safe_print("🔄 Refreshing NFL schedules and player game logs...")
 
-        safe_print("🔄 Refreshing NFL schedules and player game logs...")
-        result = mgr.refresh_nfl_data(season=2026)
-        if result.get("ok"):
-            safe_print(f"✅ NFL data refreshed ({result.get('logs_synced', 0)} game logs).\n")
-            if result.get("empty_weeks"):
-                safe_print(f"Week(s) {result['empty_weeks']} stats awaiting publication.\n")
-        else:
-            details = result.get("error") or f"failed weeks: {result.get('failed_weeks', [])}"
-            safe_print(
-                f"⚠️  NFL refresh incomplete ({details}). Continuing with available cached data. "
-                "Retry with League Setup → Refresh Data Now.\n"
-            )
-    except Exception as e:
-        safe_print(
-            f"⚠️  Could not refresh NFL data ({e}). Continuing with available cached data. "
-            "Retry with League Setup → Refresh Data Now.\n"
-        )
+    def _nfl_worker():
+        try:
+            import scripts.in_season_manager as mgr
+
+            if db_path is None:
+                result = mgr.refresh_nfl_data(season=2026, startup=True)
+            else:
+                result = mgr.refresh_nfl_data(season=2026, db_path=db_path, startup=True)
+            if isinstance(result, dict) and result.get("ok"):
+                logs_synced = result.get("logs_synced", 0)
+                msg = f"✅ NFL data refreshed ({logs_synced} game logs)."
+                if result.get("empty_weeks"):
+                    msg += f" Week(s) {result['empty_weeks']} stats awaiting publication."
+                safe_print(f"{msg}\n")
+                log_event(msg)
+            else:
+                details = ""
+                if isinstance(result, dict):
+                    details = (
+                        result.get("error") or f"failed weeks: {result.get('failed_weeks', [])}"
+                    )
+                msg = f"⚠️  NFL refresh incomplete ({details}). Continuing with available cached data. Retry with League Setup → Refresh Data Now."
+                safe_print(f"{msg}\n")
+                log_event(msg)
+        except Exception as e:
+            msg = f"⚠️  Could not refresh NFL data ({e}). Continuing with available cached data. Retry with League Setup → Refresh Data Now."
+            safe_print(f"{msg}\n")
+            log_event(msg)
+
+    worker = threading.Thread(target=_nfl_worker, daemon=True, name="nfl-startup-refresh")
+    worker.start()
+    worker.join(timeout=2.0)
+
+    if worker.is_alive():
+        safe_print("⏳ NFL data update is continuing in the background...\n")
+        log_event("⏳ NFL data update is continuing in the background")
+
+    return worker
 
 
 def broadcast_sse(event_data):

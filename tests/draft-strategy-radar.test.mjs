@@ -340,6 +340,101 @@ const customTarget = wrTargets.find((t) => t.name === 'Custom Unranked WR');
 assert(customTarget != null, 'Custom unranked player included in targets');
 eq(customTarget.score, 75.0, 'Custom unranked player preserves legitimate explicit score fallback');
 
+// --- 8. Canonical Recommendation Scores, Format Precedence, and Stable Tie-Breaking ---
+const candidateWr1 = Object.freeze({
+  id: 401,
+  name: 'Candidate Top WR',
+  pos: 'WR',
+  team: 'DET',
+  bye: 5,
+  dyn_sf: 1,
+  red_sf_half: 1,
+  adp: 3,
+  score: 10.0, // Stale supplied score; format calculation must take precedence
+});
+
+const candidateWr4Injured = Object.freeze({
+  id: 404,
+  name: 'Candidate Injured WR',
+  pos: 'WR',
+  team: 'CIN',
+  bye: 12,
+  dyn_sf: 1,
+  red_sf_half: 1,
+  adp: 5,
+  injury: { status: 'OUT', returnDate: '2026-10-29' },
+});
+
+const candidateWr2TiedA = Object.freeze({
+  id: 402,
+  name: 'Candidate Tied WR A',
+  pos: 'WR',
+  team: 'PHI',
+  bye: 6,
+  dyn_sf: null,
+  red_sf_half: null,
+  adp: 40,
+  score: 80.0, // Unranked format fallback to explicit score
+});
+
+const candidateWr3TiedB = Object.freeze({
+  id: 403,
+  name: 'Candidate Tied WR B',
+  pos: 'WR',
+  team: 'DAL',
+  bye: 7,
+  dyn_sf: null,
+  red_sf_half: null,
+  adp: 40,
+  score: 80.0, // Identical score to WR A, but appears later in input list
+});
+
+const canonicalStrategyRes = L.analyzeLiveDraftStrategy({
+  teams: 4,
+  rounds: 3,
+  mode: 'snake',
+  log: [],
+  keepers: [],
+  tradedPicks: {},
+  mySlot: 1,
+  currentPickNum: 1,
+  teamNames: ['Alpha', 'Bravo', 'Charlie', 'Delta'],
+  playersLookup: byIdLookup,
+  rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 1, superflex: 0, k: 0, dst: 0, bench: 3 },
+  availablePlayers: [candidateWr1, candidateWr4Injured, candidateWr2TiedA, candidateWr3TiedB],
+  scoringSettings: { qbFormat: 'sf', scoring: 'half', blend: 0.5, asOf: '2026-10-15' },
+});
+
+const wrTargetsOrdered = canonicalStrategyRes.targetsByPosition.WR;
+const recTargetsOrdered = canonicalStrategyRes.recommendedTargets;
+
+// Exact ordered candidate IDs in positional targets: Top WR (100.0) -> Injured WR (93.8) -> Tied WR A (80.0) -> Tied WR B (80.0)
+eq(
+  wrTargetsOrdered.map((p) => p.id),
+  [401, 404, 402, 403],
+  'Positional targets preserve exact ranking order and stable tie precedence (A before B)',
+);
+
+// Exact scores in positional targets reflecting format precedence (100.0 vs stale 10.0) and calendar injury discount
+eq(
+  wrTargetsOrdered.map((p) => p.score),
+  [100.0, 93.8, 80.0, 80.0],
+  'Positional targets yield exact canonical scores under controlled scoring and injury asOf date',
+);
+
+// Exact ordered candidate IDs in recommended targets
+eq(
+  recTargetsOrdered.map((p) => p.id),
+  [401, 404, 402, 403],
+  'Recommended targets preserve exact ranking order and stable tie precedence matching positional targets',
+);
+
+// Exact scores in recommended targets verifying canonical score reuse without recomputation drift
+eq(
+  recTargetsOrdered.map((p) => p.score),
+  [100.0, 93.8, 80.0, 80.0],
+  'Recommended targets yield identical exact scores reused from canonical candidate valuation',
+);
 const success = finishSuite('Live Draft Strategy Radar & Opponent Threat Analysis');
 if (!success) {
   process.exit(1);

@@ -153,7 +153,7 @@ def fetch_with_urllib(url, timeout=15, profile=None, cookie=None, extra_headers=
         headers.update(extra_headers)
     req = urllib.request.Request(url, headers=headers)
 
-    # Standard TLS context with fallback if corporate captive portal issues self-signed cert
+    # Standard verified TLS context; fail closed on verification failure
     try:
         ctx = ssl.create_default_context()
     except Exception:
@@ -168,17 +168,6 @@ def fetch_with_urllib(url, timeout=15, profile=None, cookie=None, extra_headers=
     except urllib.error.HTTPError as e:
         return None, f"HTTP Error {e.code}: {e.reason}"
     except urllib.error.URLError as e:
-        # If certificate verification failed, attempt with unverified context as last resort
-        if "CERTIFICATE_VERIFY_FAILED" in str(e):
-            try:
-                unverified_ctx = ssl._create_unverified_context()
-                with urllib.request.urlopen(req, timeout=timeout, context=unverified_ctx) as res:
-                    raw = res.read()
-                    encoding = res.info().get("Content-Encoding", "")
-                    data_bytes = _decompress_response(raw, encoding)
-                    return data_bytes.decode("utf-8", errors="replace"), None
-            except Exception as retry_err:
-                return None, f"URLError (TLS fallback): {retry_err}"
         return None, f"URLError: {e.reason}"
     except Exception as e:
         return None, f"Exception: {e}"

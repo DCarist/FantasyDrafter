@@ -1357,15 +1357,23 @@ if (typeof window !== 'undefined' && !window.global) {
         const s = st.settings || {};
         const defSeason =
           typeof global.getDefaultSeason === 'function' ? global.getDefaultSeason() : '2026';
-        batchPayload.push({
+        const isManual = !s.platform || s.platform === 'manual';
+        const leagueItem = {
           id: dl.id,
           name: s.leagueName || dl.name || 'Draft League',
           platform: s.platform || 'manual',
           season: s.season || defSeason,
           my_team_id: s.platformUserId || String(s.slot || 1),
           settings: s,
-          draft_state: st,
-        });
+        };
+        if (isManual) {
+          leagueItem.draft_state = {
+            ...st,
+            tradedPicks: st.tradedPicks || s.tradedPicks || {},
+            playerSnapshots: st.playerSnapshots || {},
+          };
+        }
+        batchPayload.push(leagueItem);
       }
     }
 

@@ -975,15 +975,18 @@ if (typeof window !== 'undefined' && !window.global) {
     return manifest?.activeLeagueId || 'league_default';
   }
 
-  function switchLeague(leagueId) {
+  function switchLeague(leagueId, options) {
     if (!leagueId) return { ok: false, error: 'Invalid league ID' };
     if (!manifest || !Array.isArray(manifest.leagues))
       return { ok: false, error: 'No leagues available' };
     const target = manifest.leagues.find((l) => l.id === leagueId);
     if (!target) return { ok: false, error: `League not found: ${leagueId}` };
 
-    // Save active state before switching
-    save();
+    const opts = options || {};
+    // Save active state before switching unless caller requests skipSave (e.g. during backup activation)
+    if (!opts.skipSave) {
+      save();
+    }
 
     manifest.activeLeagueId = leagueId;
     saveManifest();
@@ -1242,6 +1245,7 @@ if (typeof window !== 'undefined' && !window.global) {
           watchlist: state.watchlist,
           queue: state.queue,
           tradedPicks: state.tradedPicks,
+          playerSnapshots: state.playerSnapshots || {},
         };
       }
       filename = `draft-board-${safeName}-${dateStr}.json`;
@@ -1299,6 +1303,8 @@ if (typeof window !== 'undefined' && !window.global) {
     if (!parsed?.ok) {
       return { ok: false, error: parsed?.error || 'Unrecognized backup format' };
     }
+    // Save current active workspace before installing/importing backup leagues
+    save();
 
     if (parsed.type === 'multi') {
       const incomingManifest = parsed.manifest;
@@ -1323,14 +1329,13 @@ if (typeof window !== 'undefined' && !window.global) {
           manifest.leagues[idx] = item;
         }
       }
-      if (
+      const targetActiveId =
         incomingManifest.activeLeagueId &&
         manifest.leagues.some((l) => l.id === incomingManifest.activeLeagueId)
-      ) {
-        manifest.activeLeagueId = incomingManifest.activeLeagueId;
-      }
+          ? incomingManifest.activeLeagueId
+          : manifest.activeLeagueId;
       saveManifest();
-      switchLeague(manifest.activeLeagueId);
+      switchLeague(targetActiveId, { skipSave: true });
 
       // Asynchronously sync all imported leagues to In-Season Manager
       const batchPayload = [];
@@ -1339,15 +1344,19 @@ if (typeof window !== 'undefined' && !window.global) {
         if (statePayload) {
           const s = statePayload.settings || {};
           const defSeason = typeof getDefaultSeason === 'function' ? getDefaultSeason() : '2026';
-          batchPayload.push({
+          const platform = s.platform || 'manual';
+          const entry = {
             id: item.id,
             name: item.name || s.leagueName || 'Imported League',
-            platform: s.platform || 'manual',
+            platform: platform,
             season: s.season || defSeason,
             my_team_id: s.platformUserId || String(s.slot || 1),
             settings: s,
-            draft_state: statePayload,
-          });
+          };
+          if (platform === 'manual') {
+            entry.draft_state = statePayload;
+          }
+          batchPayload.push(entry);
         }
       }
       if (batchPayload.length > 0 && typeof fetch !== 'undefined') {
@@ -1387,25 +1396,28 @@ if (typeof window !== 'undefined' && !window.global) {
       });
       manifest.activeLeagueId = newId;
       saveManifest();
-
       applyLoadedState(normalizedState);
       save();
 
       if (typeof fetch !== 'undefined') {
         const s = normalizedState.settings || {};
         const defSeason = typeof getDefaultSeason === 'function' ? getDefaultSeason() : '2026';
+        const platform = s.platform || 'manual';
+        const addPayload = {
+          id: newId,
+          name: name,
+          platform: platform,
+          season: s.season || defSeason,
+          my_team_id: s.platformUserId || String(s.slot || 1),
+          settings: s,
+        };
+        if (platform === 'manual') {
+          addPayload.draft_state = normalizedState;
+        }
         fetch('/api/manager/leagues/add', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            id: newId,
-            name: name,
-            platform: s.platform || 'manual',
-            season: s.season || defSeason,
-            my_team_id: s.platformUserId || String(s.slot || 1),
-            settings: s,
-            draft_state: normalizedState,
-          }),
+          body: JSON.stringify(addPayload),
         })
           .then((res) => (res.ok ? res.json() : null))
           .then((_data) => {
@@ -1451,15 +1463,19 @@ if (typeof window !== 'undefined' && !window.global) {
       if (st) {
         const s = st.settings || {};
         const defSeason = typeof getDefaultSeason === 'function' ? getDefaultSeason() : '2026';
-        batchPayload.push({
+        const platform = s.platform || 'manual';
+        const entry = {
           id: item.id,
           name: item.name || s.leagueName || 'Draft League',
-          platform: s.platform || 'manual',
+          platform: platform,
           season: s.season || defSeason,
           my_team_id: s.platformUserId || String(s.slot || 1),
           settings: s,
-          draft_state: st,
-        });
+        };
+        if (platform === 'manual') {
+          entry.draft_state = st;
+        }
+        batchPayload.push(entry);
       }
     }
     if (batchPayload.length === 0) return { ok: true, count: 0 };

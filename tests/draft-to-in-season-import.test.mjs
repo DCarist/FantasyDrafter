@@ -22,6 +22,7 @@ try {
   // 1. Ingest Draft Board Rosters Engine Test (Starters, Bench, Roster Slots, Waivers)
   const ingestRostersScript = `
 import json, sys, os
+from unittest.mock import patch
 sys.path.insert(0, os.path.abspath('.'))
 from scripts import in_season_manager as mgr
 
@@ -34,6 +35,7 @@ draft_state = {
         "teams": 12,
         "teamNames": ["Dan's Dynasty", "Team Bravo", "Team Charlie", "Team Delta"],
         "slot": 1,
+        "mode": "snake",
         "rosterSlots": {
             "qb": 1, "rb": 2, "wr": 3, "te": 1, "flex": 1, "superflex": 1, "k": 0, "dst": 0, "bench": 10
         },
@@ -42,40 +44,162 @@ draft_state = {
         "leagueType": "dynasty"
     },
     "keepers": [
-        {"team": 1, "name": "C.J. Stroud", "player": {"name": "C.J. Stroud", "pos": "QB", "team": "HOU"}}
+        {"slot": 1, "round": 1, "playerName": "C.J. Stroud", "playerPos": "QB", "playerTeam": "HOU"}
     ],
+    "playerSnapshots": {
+        "0": {"name": "Zero ID Rookie", "pos": "RB", "team": "DET", "bye": 5}
+    },
     "log": [
-        {"slot": 1, "round": 1, "overall": 1, "team": "Dan's Dynasty", "player": {"name": "Justin Jefferson", "pos": "WR", "team": "MIN"}},
-        {"slot": 1, "round": 2, "overall": 24, "team": "Dan's Dynasty", "player": {"name": "Breece Hall", "pos": "RB", "team": "NYJ"}},
-        {"slot": 1, "round": 3, "overall": 25, "team": "Dan's Dynasty", "player": {"name": "Bijan Robinson", "pos": "RB", "team": "ATL"}},
-        {"slot": 1, "round": 4, "overall": 48, "team": "Dan's Dynasty", "player": {"name": "Ja'Marr Chase", "pos": "WR", "team": "CIN"}},
-        {"slot": 1, "round": 5, "overall": 49, "team": "Dan's Dynasty", "player": {"name": "Amon-Ra St. Brown", "pos": "WR", "team": "DET"}},
-        {"slot": 1, "round": 6, "overall": 72, "team": "Dan's Dynasty", "player": {"name": "Trey McBride", "pos": "TE", "team": "ARI"}},
-        {"slot": 1, "round": 7, "overall": 73, "team": "Dan's Dynasty", "player": {"name": "Jahmyr Gibbs", "pos": "RB", "team": "DET"}},
-        {"slot": 1, "round": 8, "overall": 96, "team": "Dan's Dynasty", "player": {"name": "Lamar Jackson", "pos": "QB", "team": "BAL"}},
-        {"slot": 1, "round": 9, "overall": 97, "team": "Dan's Dynasty", "player": {"name": "Drake London", "pos": "WR", "team": "ATL"}},
-        {"slot": 1, "round": 10, "overall": 120, "team": "Dan's Dynasty", "player": {"name": "Jayden Daniels", "pos": "QB", "team": "WAS"}},
-        {"slot": 2, "round": 1, "overall": 2, "team": "Team Bravo", "player": {"name": "Patrick Mahomes", "pos": "QB", "team": "KC"}},
-        {"slot": 2, "round": 2, "overall": 23, "team": "Team Bravo", "player": {"name": "Josh Allen", "pos": "QB", "team": "BUF"}}
+        {"overall": 1, "playerId": 101, "name": "Justin Jefferson", "pos": "WR", "team": "MIN", "mine": True},
+        {"overall": 2, "playerId": 102, "name": "Patrick Mahomes", "pos": "QB", "team": "KC", "mine": False},
+        {"overall": 23, "playerId": 103, "name": "Josh Allen", "pos": "QB", "team": "BUF", "mine": False},
+        {"overall": 24, "playerId": 104, "name": "Breece Hall", "pos": "RB", "team": "NYJ", "mine": True},
+        {"overall": 25, "playerId": 105, "name": "Bijan Robinson", "pos": "RB", "team": "ATL", "mine": True},
+        {"overall": 48, "playerId": 106, "name": "Ja'Marr Chase", "pos": "WR", "team": "CIN", "mine": True},
+        {"overall": 49, "playerId": 107, "name": "Amon-Ra St. Brown", "pos": "WR", "team": "DET", "mine": True},
+        {"overall": 72, "playerId": 108, "name": "Trey McBride", "pos": "TE", "team": "ARI", "mine": True},
+        {"overall": 73, "playerId": 109, "name": "Jahmyr Gibbs", "pos": "RB", "team": "DET", "mine": True},
+        {"overall": 96, "playerId": 110, "name": "Lamar Jackson", "pos": "QB", "team": "BAL", "mine": True},
+        {"overall": 97, "playerId": 111, "name": "Drake London", "pos": "WR", "team": "ATL", "mine": True},
+        {"overall": 120, "playerId": 112, "name": "Jayden Daniels", "pos": "QB", "team": "WAS", "mine": True},
+        {"overall": 121, "playerId": None, "customName": "Custom Star", "customPos": "WR", "customTeam": "FA", "mine": True},
+        {"overall": 122, "playerId": 0, "name": "Zero ID Rookie", "pos": "RB", "team": "DET", "mine": False}
     ]
 }
 
+# Publish an isolated consensus snapshot through the real dataset loader.
+controlled_players = [
+    {**pick, "id": pick["playerId"], "rank": index + 1, "score": 50.0}
+    for index, pick in enumerate(draft_state["log"])
+    if pick.get("playerId") is not None and pick.get("name")
+]
+controlled_players.extend([
+    {"id": 999, "name": "C.J. Stroud", "pos": "QB", "team": "HOU", "rank": 1, "score": 50.0},
+    {"id": 2000, "name": "Unsigned Runner", "pos": "RB", "team": "GB", "rank": 150, "score": 30.0},
+])
+mgr.PLAYERS_JSON = os.path.join(os.path.dirname(db_path), "players.json")
+def publish_players(players):
+    with open(mgr.PLAYERS_JSON, "w", encoding="utf-8") as output:
+        json.dump({"players": players}, output)
+    mgr.invalidate_player_dataset()
+publish_players(controlled_players)
+mgr._SLEEPER_PLAYERS_CACHE = {}
+def offline_provider(*args, **kwargs):
+    raise OSError("Provider transport disabled in draft import fixture")
+mgr.urllib.request.urlopen = offline_provider
+from scripts import espn_client
+espn_client.fetch_with_curl = lambda *args, **kwargs: (None, "Offline fixture")
+
 res = mgr.ingest_draft_board_rosters("league_apex_dynasty", draft_state, db_path=db_path)
 rosters = mgr.get_roster_snapshots("league_apex_dynasty", db_path=db_path)
-team_view = mgr.get_team_view_data("league_apex_dynasty", team_id="1", db_path=db_path)
+team_1_view = mgr.get_team_view_data("league_apex_dynasty", team_id="1", db_path=db_path)
+team_2_view = mgr.get_team_view_data("league_apex_dynasty", team_id="2", db_path=db_path)
 waivers = mgr.get_waiver_matrix(league_id="league_apex_dynasty", db_path=db_path)
+
+# 2-team 3RR draft with traded pick override
+draft_3rr_state = {
+    "settings": {
+        "leagueName": "Two Team 3RR Showdown",
+        "teams": 2,
+        "teamNames": ["Alpha", "Beta"],
+        "slot": 1,
+        "mode": "3rr",
+        "rosterSlots": {"qb": 1, "rb": 1, "wr": 1, "te": 0, "flex": 1, "superflex": 0, "k": 0, "dst": 0, "bench": 2},
+        "platform": "manual",
+        "season": "2026",
+    },
+    "tradedPicks": {"1": 2},
+    "keepers": [],
+    "log": [
+        {"overall": 1, "playerId": 201, "name": "Pick One Traded To Two", "pos": "WR", "team": "DAL"},
+        {"overall": 2, "playerId": 202, "name": "Pick Two Natural Two", "pos": "RB", "team": "SF"},
+        {"overall": 3, "playerId": 203, "name": "Pick Three Round Two To Two", "pos": "QB", "team": "KC"},
+        {"overall": 4, "playerId": 204, "name": "Pick Four Round Two To One", "pos": "WR", "team": "CIN"},
+        {"overall": 5, "playerId": 205, "name": "Pick Five Round Three 3RR Reversal To Two", "pos": "TE", "team": "KC"},
+        {"overall": 6, "playerId": 206, "name": "Pick Six Round Three 3RR Reversal To One", "pos": "RB", "team": "BAL"}
+    ]
+}
+
+res_3rr = mgr.ingest_draft_board_rosters("league_two_team_3rr", draft_3rr_state, db_path=db_path)
+team_3rr_1 = mgr.get_team_view_data("league_two_team_3rr", team_id="1", db_path=db_path)
+team_3rr_2 = mgr.get_team_view_data("league_two_team_3rr", team_id="2", db_path=db_path)
+
+team_1_all_3rr = [p["name"] for p in (team_3rr_1.get("starters", []) + team_3rr_1.get("bench", []))]
+team_2_all_3rr = [p["name"] for p in (team_3rr_2.get("starters", []) + team_3rr_2.get("bench", []))]
+
+
+# Reordered pool zero-ID regression:
+# Numeric ID 0 in consensus pool belongs to a completely different player ("Veteran In Pool"),
+# but draft has snapshot for ID 0 ("Zero ID Rookie"). Snapshot name & ID 0 must be preserved.
+draft_reordered_state = {
+    "settings": {
+        "leagueName": "Reordered Pool League",
+        "teams": 2,
+        "teamNames": ["Team 1", "Team 2"],
+        "slot": 1,
+        "mode": "snake",
+        "platform": "manual",
+        "season": "2026",
+    },
+    "playerSnapshots": {
+        "0": {"name": "Zero ID Rookie", "pos": "RB", "team": "DET", "bye": 5}
+    },
+    "log": [
+        {"overall": 1, "playerId": 0, "name": "Zero ID Rookie", "pos": "RB", "team": "DET"}
+    ]
+}
+
+mock_reordered_pool = [{"id": 0, "name": "Veteran In Pool", "pos": "QB", "team": "GB"}]
+publish_players(mock_reordered_pool)
+res_reordered = mgr.ingest_draft_board_rosters("league_reordered", draft_reordered_state, db_path=db_path)
+team_reordered = mgr.get_team_view_data("league_reordered", team_id="1", db_path=db_path)
+rostered_reordered = (team_reordered.get("starters", []) + team_reordered.get("bench", []))[0]
+publish_players(controlled_players)
+
+# Legacy absent-overall log with NFL team string ('MIN', 'KC') and keeper team ('HOU')
+legacy_log_state = {
+    "settings": {
+        "leagueName": "Legacy String Team League",
+        "teams": 2,
+        "slot": 1,
+        "mode": "snake",
+        "platform": "manual",
+    },
+    "keepers": [
+        {"slot": 1, "name": "C.J. Stroud", "team": "HOU", "player": {"name": "C.J. Stroud", "pos": "QB", "team": "HOU"}}
+    ],
+    "log": [
+        {"team": "MIN", "player": {"name": "Justin Jefferson", "pos": "WR", "team": "MIN"}},
+        {"team": "KC", "player": {"name": "Patrick Mahomes", "pos": "QB", "team": "KC"}},
+    ]
+}
+res_legacy_nfl = mgr.ingest_draft_board_rosters("league_legacy_nfl", legacy_log_state, db_path=db_path)
+team_legacy_1 = mgr.get_team_view_data("league_legacy_nfl", team_id="1", db_path=db_path)
+team_legacy_2 = mgr.get_team_view_data("league_legacy_nfl", team_id="2", db_path=db_path)
+team_legacy_1_names = [p["name"] for p in (team_legacy_1.get("starters", []) + team_legacy_1.get("bench", []))]
+team_legacy_2_names = [p["name"] for p in (team_legacy_2.get("starters", []) + team_legacy_2.get("bench", []))]
 
 print(json.dumps({
     "ingest_result": res,
     "rosters_count": len(rosters),
-    "my_team": team_view,
+    "my_team": team_1_view,
+    "team_2": team_2_view,
     "waivers_count": len(waivers),
-    "rostered_in_waivers": [w["name"] for w in waivers if w["name"] in {"Justin Jefferson", "C.J. Stroud", "Patrick Mahomes"}]
+    "rostered_in_waivers": [w["name"] for w in waivers if w["name"] in {"Justin Jefferson", "C.J. Stroud", "Patrick Mahomes", "Custom Star", "Zero ID Rookie"}],
+    "res_3rr_ok": res_3rr.get("ok"),
+    "team_1_3rr_players": team_1_all_3rr,
+    "team_2_3rr_players": team_2_all_3rr,
+    "reordered_name": rostered_reordered.get("name"),
+    "reordered_id": rostered_reordered.get("id"),
+    "reordered_pos": rostered_reordered.get("pos"),
+    "legacy_nfl_ok": res_legacy_nfl.get("ok"),
+    "legacy_team_1_names": team_legacy_1_names,
+    "legacy_team_2_names": team_legacy_2_names,
 }))
 `;
 
   const res1 = pyRunner(ingestRostersScript);
-  assert(res1.ingest_result?.ok, 'ingest_draft_board_rosters succeeds');
+  assert(res1.ingest_result?.ok, 'ingest_draft_board_rosters succeeds with production payload');
   eq(res1.rosters_count, 12, 'Ingests snapshots for all 12 teams');
   assert(
     res1.my_team?.starters?.length >= 9,
@@ -90,9 +214,60 @@ print(json.dumps({
   eq(
     res1.rostered_in_waivers,
     [],
-    'Drafted players and keepers are excluded from available waivers',
+    'Drafted players, keepers, custom picks, and zero-ID snapshots are excluded from available waivers',
   );
-
+  assert(
+    [...res1.team_2.starters, ...res1.team_2.bench].some((p) => p.name === 'Patrick Mahomes'),
+    'Team 2 is allocated pick 2 (Patrick Mahomes)',
+  );
+  assert(
+    res1.team_2?.starters?.some((p) => p.name === 'Josh Allen') ||
+      res1.team_2?.bench?.some((p) => p.name === 'Josh Allen'),
+    'Team 2 is allocated pick 23 (Josh Allen)',
+  );
+  assert(
+    res1.team_2?.starters?.some((p) => p.name === 'Zero ID Rookie') ||
+      res1.team_2?.bench?.some((p) => p.name === 'Zero ID Rookie'),
+    'Team 2 retains zero-ID snapshot player (Zero ID Rookie)',
+  );
+  assert(
+    res1.my_team?.starters?.some((p) => p.name === 'Custom Star') ||
+      res1.my_team?.bench?.some((p) => p.name === 'Custom Star'),
+    'Team 1 retains custom unlisted draft pick (Custom Star)',
+  );
+  eq(res1.res_3rr_ok, true, 'Two-team 3RR draft ingest succeeds');
+  eq(
+    res1.team_2_3rr_players.slice().sort(),
+    [
+      'Pick One Traded To Two',
+      'Pick Two Natural Two',
+      'Pick Three Round Two To Two',
+      'Pick Five Round Three 3RR Reversal To Two',
+    ].sort(),
+    'Team 2 owns traded pick 1, pick 2, pick 3, and 3RR round 3 reversal pick 5',
+  );
+  eq(
+    res1.team_1_3rr_players.slice().sort(),
+    ['Pick Four Round Two To One', 'Pick Six Round Three 3RR Reversal To One'].sort(),
+    'Team 1 owns round 2 reverse pick 4 and round 3 3RR reverse pick 6',
+  );
+  eq(
+    res1.reordered_name,
+    'Zero ID Rookie',
+    'Snapshot name is preserved even when consensus pool has different player at numeric ID 0',
+  );
+  eq(res1.reordered_id, 0, 'Zero numeric ID is preserved from snapshot');
+  eq(res1.reordered_pos, 'RB', 'Snapshot position is preserved without consensus pool overwrite');
+  eq(res1.legacy_nfl_ok, true, 'Legacy log records with NFL team string do not raise ValueError');
+  assert(
+    res1.legacy_team_1_names.includes('Justin Jefferson') &&
+      res1.legacy_team_1_names.includes('C.J. Stroud'),
+    'Legacy pick 0 and keeper allocate to team 1 without NFL team coercion error',
+  );
+  assert(
+    res1.legacy_team_2_names.includes('Patrick Mahomes'),
+    'Legacy pick 1 allocates to team 2 without NFL team coercion error',
+  );
   // 2. Draft State Sandbox: Auto-Registration on Multi-League Import & syncAllDraftLeaguesToManager
   const stateSandbox = {
     window: {},
@@ -492,15 +667,25 @@ print(json.dumps({
     'Registration includes provider league identifier',
   );
   eq(
-    registration.draft_state.settings.leagueName,
-    'Apex Dynasty SF 6-Pack',
-    'Registration includes draft settings for roster ingestion',
+    registration.draft_state,
+    undefined,
+    'Provider draft setup registration omits draft_state to preserve provider snapshots per B6',
   );
-  eq(registration.draft_state.log, [], 'Registration includes draft picks for roster ingestion');
+  eq(syncTargets, [], 'Saving provider settings does not require an online roster resync');
+
+  // Manual draft setup registration includes draft_state with settings and log
+  setupElement('setup_platform_select').value = 'manual';
+  setupSandbox.saveLeagueSetup();
+  await new Promise((resolve) => setImmediate(resolve));
+  const manualReg = JSON.parse(registrationCalls[1]?.opts.body ?? '{}');
   eq(
-    syncTargets,
-    ['draft_apex'],
-    'Successful registration syncs the same in-season league identity',
+    manualReg.draft_state?.settings?.leagueName,
+    'Apex Dynasty SF 6-Pack',
+    'Manual registration includes draft settings for roster ingestion',
+  );
+  assert(
+    Array.isArray(manualReg.draft_state?.log),
+    'Manual registration includes draft log for roster ingestion',
   );
 } finally {
   rmSync(TEST_DIR, { recursive: true, force: true });

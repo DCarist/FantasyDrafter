@@ -9,7 +9,8 @@ if (typeof window !== 'undefined' && !window.global) {
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function escJs(str) {
@@ -17,9 +18,14 @@ if (typeof window !== 'undefined' && !window.global) {
     return String(str)
       .replace(/\\/g, '\\\\')
       .replace(/'/g, "\\'")
-      .replace(/"/g, '&quot;')
       .replace(/\n/g, '\\n')
-      .replace(/\r/g, '\\r');
+      .replace(/\r/g, '\\r')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029')
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
   }
 
   function isSafeUrl(url) {
@@ -160,8 +166,8 @@ if (typeof window !== 'undefined' && !window.global) {
               ${optionsHtml}
             </select>
           </label>
-          <span class="platform-badge ${platName.toLowerCase()}">${esc(platName)}</span>
-          <span class="platform-badge ${typeBadge.toLowerCase()}">${typeBadge}</span>
+          <span class="platform-badge ${esc(platName.toLowerCase())}">${esc(platName)}</span>
+          <span class="platform-badge ${esc(typeBadge.toLowerCase())}">${typeBadge}</span>
           <button type="button" class="act small league-setup-subhdr-btn" onclick="global.openLeagueSetupForManager(global.inSeasonState.activeLeagueId)" title="Open League Setup & Draft Rules for Active League">⚙️ League Setup</button>
           ${
             curLeague?.last_refreshed
@@ -565,7 +571,7 @@ if (typeof window !== 'undefined' && !window.global) {
       cardsHtml += `
         <div class="league-card ${isSel ? 'active-league-card' : ''}">
           <div class="league-card-header">
-            <span class="platform-badge ${plat.toLowerCase()}">${esc(plat)}</span>
+            <span class="platform-badge ${esc(plat.toLowerCase())}">${esc(plat)}</span>
             <span class="platform-badge ${lg.is_dynasty ? 'dynasty' : 'redraft'}">${lg.is_dynasty ? '👑 DYNASTY' : '🔄 REDRAFT'}</span>
             <span class="league-season-badge">${esc(lg.season || '2026')}</span>
           </div>
@@ -581,16 +587,16 @@ if (typeof window !== 'undefined' && !window.global) {
             </div>
           </div>
           <div class="league-card-actions">
-            <button type="button" class="act primary" onclick="global.inSeasonManager.selectLeague('${esc(lg.id)}'); global.inSeasonManager.setView('team');">
+            <button type="button" class="act primary" onclick="global.inSeasonManager.selectLeague('${escJs(lg.id)}'); global.inSeasonManager.setView('team');">
               ${isSel ? '⭐ View Roster' : 'Select League'}
             </button>
-            <button type="button" class="act" onclick="global.syncManagerLeague('${esc(lg.id)}', this)" title="Sync latest rosters from platform">
+            <button type="button" class="act" onclick="global.syncManagerLeague('${escJs(lg.id)}', this)" title="Sync latest rosters from platform">
               🔄 Sync
             </button>
-            <button type="button" class="act league-setup-btn" onclick="global.openLeagueSetupForManager('${esc(lg.id)}')" title="Configure rules, roster slots, and draft settings">
+            <button type="button" class="act league-setup-btn" onclick="global.openLeagueSetupForManager('${escJs(lg.id)}')" title="Configure rules, roster slots, and draft settings">
               ⚙️ League Setup
             </button>
-            <button type="button" class="small btn-delete" onclick="global.deleteManagerLeague('${esc(lg.id)}')">🗑️</button>
+            <button type="button" class="small btn-delete" onclick="global.deleteManagerLeague('${escJs(lg.id)}')">🗑️</button>
           </div>
         </div>
       `;
@@ -651,8 +657,8 @@ if (typeof window !== 'undefined' && !window.global) {
             <div>
               ${
                 isUnsynced
-                  ? `<button type="button" class="act primary small" onclick="global.pullSingleDraftLeague('${esc(dl.id)}', this)">📥 Pull into In-Season</button>`
-                  : `<button type="button" class="act small" onclick="global.syncDraftBoardRoster('${esc(dl.id)}', this)" title="Re-sync roster snapshot from draft board">🔄 Re-sync Roster</button>`
+                  ? `<button type="button" class="act primary small" onclick="global.pullSingleDraftLeague('${escJs(dl.id)}', this)">📥 Pull into In-Season</button>`
+                  : `<button type="button" class="act small" onclick="global.syncDraftBoardRoster('${escJs(dl.id)}', this)" title="Re-sync roster snapshot from draft board">🔄 Re-sync Roster</button>`
               }
             </div>
           </div>
@@ -2748,7 +2754,7 @@ if (typeof window !== 'undefined' && !window.global) {
                 <b>${esc(lg.name)}</b>
                 <div class="meta">${esc(lg.teams)} Teams · ${esc(lg.season)}</div>
               </div>
-              <button type="button" class="act primary small" onclick="global.importDiscoveredSleeperLeague('${esc(lg.remote_id)}', '${esc(username)}', this)">Import</button>
+              <button type="button" class="act primary small" onclick="global.importDiscoveredSleeperLeague('${escJs(lg.remote_id)}', '${escJs(username)}', this)">Import</button>
             </div>
           `;
         }
@@ -2955,13 +2961,20 @@ if (typeof window !== 'undefined' && !window.global) {
       if (leagueId === global.state?.activeLeagueId || (!st && global.state)) {
         st = global.state;
       }
+      const draftPayload = st
+        ? {
+            ...st,
+            tradedPicks: st.tradedPicks || st.settings?.tradedPicks || {},
+            playerSnapshots: st.playerSnapshots || {},
+          }
+        : {};
       const res = await fetch('/api/manager/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           league_id: leagueId,
           platform: 'manual',
-          draft_state: st || {},
+          draft_state: draftPayload,
         }),
       });
       const data = await res.json();
@@ -3021,41 +3034,70 @@ if (typeof window !== 'undefined' && !window.global) {
       }
     }
 
+    const remoteId =
+      inSeasonLeague?.remote_id ||
+      inSeasonLeague?.settings?.platformLeagueId ||
+      inSeasonLeague?.settings?.platform_league_id ||
+      inSeasonLeague?.platform_league_id ||
+      '';
+
+    const applyProviderConfig = (s) => {
+      if (!s || !inSeasonLeague) return;
+      s.platform = inSeasonLeague.platform || s.platform || 'manual';
+      const defSeason =
+        typeof global.getDefaultSeason === 'function'
+          ? global.getDefaultSeason()
+          : new Date().getMonth() === 0
+            ? String(new Date().getFullYear() - 1)
+            : String(new Date().getFullYear());
+      s.season = inSeasonLeague.season || s.season || defSeason;
+      s.inSeasonLeagueId = inSeasonLeague.id;
+      s.inSeasonConnected = true;
+      if (remoteId) {
+        s.platformLeagueId = remoteId;
+      }
+      const teamCountVal = inSeasonLeague.team_count || inSeasonLeague.settings?.teams;
+      if (teamCountVal) {
+        s.teams = Math.max(2, Math.min(32, parseInt(teamCountVal, 10) || 12));
+      }
+      const userIdVal = inSeasonLeague.my_team_id || inSeasonLeague.settings?.platformUserId;
+      if (userIdVal) {
+        s.platformUserId = userIdVal;
+      }
+      const st = inSeasonLeague.settings || {};
+      if (st.scoring) s.scoring = st.scoring;
+      if (st.qbFormat) s.qbFormat = st.qbFormat;
+      if (st.leagueType) s.leagueType = st.leagueType;
+      if (st.rosterSlots && typeof st.rosterSlots === 'object') {
+        s.rosterSlots = { ...s.rosterSlots, ...st.rosterSlots };
+      }
+      if (st.mode) s.mode = st.mode;
+      if (st.maxKeepers != null) s.maxKeepers = st.maxKeepers;
+      if (Array.isArray(st.teamNames)) {
+        s.teamNames = [...st.teamNames];
+      }
+      // Do NOT copy secrets (espnSwid, espnS2, swid, espn_s2) from HTTP
+      if (typeof global.save === 'function') {
+        global.save();
+      }
+    };
+
     if (matchingDraftId) {
       if (typeof global.switchLeague === 'function') {
         global.switchLeague(matchingDraftId);
+      }
+      if (inSeasonLeague && global.state?.settings) {
+        applyProviderConfig(global.state.settings);
       }
     } else if (inSeasonLeague) {
       // Create and link draft league from in-season league
       if (typeof global.createNewLeague === 'function') {
         const res = global.createNewLeague(inSeasonLeague.name);
         if (res?.ok && global.state?.settings) {
-          global.state.settings.platform = inSeasonLeague.platform || 'manual';
-          const defSeason =
-            typeof global.getDefaultSeason === 'function'
-              ? global.getDefaultSeason()
-              : new Date().getMonth() === 0
-                ? String(new Date().getFullYear() - 1)
-                : String(new Date().getFullYear());
-          global.state.settings.season = inSeasonLeague.season || defSeason;
-          global.state.settings.inSeasonLeagueId = inSeasonLeague.id;
-          global.state.settings.inSeasonConnected = true;
-          if (inSeasonLeague.team_count) {
-            global.state.settings.teams = Math.max(
-              2,
-              Math.min(32, parseInt(inSeasonLeague.team_count, 10) || 12),
-            );
-          }
-          if (inSeasonLeague.my_team_id) {
-            global.state.settings.platformUserId = inSeasonLeague.my_team_id;
-          }
-          if (typeof global.save === 'function') {
-            global.save();
-          }
+          applyProviderConfig(global.state.settings);
         }
       }
     }
-
     if (typeof global.openLeagueSetup === 'function') {
       global.openLeagueSetup();
     }

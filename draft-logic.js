@@ -2593,6 +2593,7 @@ function deserializeLeagueBackup(payload) {
             watchlist: singleState.watchlist || [],
             queue: singleState.queue || [],
             tradedPicks: singleState.tradedPicks || {},
+            playerSnapshots: singleState.playerSnapshots || {},
           },
         },
       };
@@ -2935,6 +2936,18 @@ function analyzeLiveDraftStrategy(options) {
   const targetsByPosition = {};
   const positionsToAnalyze = ['QB', 'RB', 'WR', 'TE', 'K', 'DST'];
   const isDst = (p) => ['DST', 'DEF', 'D/ST'].includes((p.pos || '').toUpperCase());
+  // Calculate canonical score once per eligible candidate per invocation; reuse across position/overall sorting & emitted output
+  const candidateScores = new Map();
+  function getCandidateScore(cand) {
+    if (!cand) return 0;
+    if (candidateScores.has(cand)) {
+      return candidateScores.get(cand);
+    }
+    const score =
+      computeFormatScore(cand, scoringSettings) ?? cand.score ?? 100 - (cand.rank || 200);
+    candidateScores.set(cand, score);
+    return score;
+  }
 
   for (const pos of positionsToAnalyze) {
     const candidates = availablePlayers.filter((p) => {
@@ -2944,14 +2957,13 @@ function analyzeLiveDraftStrategy(options) {
     });
 
     candidates.sort((a, b) => {
-      const scoreA = computeFormatScore(a, scoringSettings) ?? a.score ?? 100 - (a.rank || 200);
-      const scoreB = computeFormatScore(b, scoringSettings) ?? b.score ?? 100 - (b.rank || 200);
+      const scoreA = getCandidateScore(a);
+      const scoreB = getCandidateScore(b);
       return scoreB - scoreA;
     });
 
     targetsByPosition[pos] = candidates.slice(0, 5).map((cand) => {
-      const cScore =
-        computeFormatScore(cand, scoringSettings) ?? cand.score ?? 100 - (cand.rank || 200);
+      const cScore = getCandidateScore(cand);
       const valSurplus =
         cand.adp != null && nextUserPick != null ? Math.round(nextUserPick - cand.adp) : 0;
       const byeClash =
@@ -2987,15 +2999,14 @@ function analyzeLiveDraftStrategy(options) {
     });
 
     candidates.sort((a, b) => {
-      const scoreA = computeFormatScore(a, scoringSettings) ?? a.score ?? 100 - (a.rank || 200);
-      const scoreB = computeFormatScore(b, scoringSettings) ?? b.score ?? 100 - (b.rank || 200);
+      const scoreA = getCandidateScore(a);
+      const scoreB = getCandidateScore(b);
       return scoreB - scoreA;
     });
 
     for (let i = 0; i < Math.min(5, candidates.length); i++) {
       const cand = candidates[i];
-      const cScore =
-        computeFormatScore(cand, scoringSettings) ?? cand.score ?? 100 - (cand.rank || 200);
+      const cScore = getCandidateScore(cand);
       const valSurplus =
         cand.adp != null && nextUserPick != null ? Math.round(nextUserPick - cand.adp) : 0;
       const byeClash =
