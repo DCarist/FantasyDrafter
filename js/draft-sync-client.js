@@ -434,18 +434,28 @@
   async function importSleeperLeague() {
     const draftIdInput = document.getElementById('sync_sleeper_draft_id');
     const userInput = document.getElementById('sync_sleeper_username');
-    const rawId = draftIdInput ? draftIdInput.value : global.state.settings.sleeperDraftId;
+    const rawId = draftIdInput ? draftIdInput.value : global.state?.settings?.sleeperDraftId;
     const draftId = extractSleeperDraftId(rawId);
-    const username = userInput ? userInput.value.trim() : global.state.settings.sleeperUsername;
+    const username = userInput
+      ? userInput.value.trim()
+      : global.state?.settings?.sleeperUsername || '';
 
     if (!draftId) {
       alert('Please enter a Sleeper Draft ID or League URL.');
       return;
     }
 
+    if (!global.state) return;
+    if (!global.state.settings) global.state.settings = {};
+
     global.state.settings.sleeperDraftId = draftId;
     global.state.settings.sleeperUsername = username;
-    global.save();
+    if (typeof global.save === 'function') global.save();
+
+    invalidateSyncContext();
+    const dispatchGeneration = syncGeneration;
+    const activeLeagueId =
+      typeof global.getActiveLeagueId === 'function' ? global.getActiveLeagueId() : null;
 
     const statusEl = document.getElementById('sleeper_import_msg');
     if (statusEl)
@@ -456,8 +466,14 @@
       const draftRes = await fetch(
         `https://api.sleeper.app/v1/draft/${encodeURIComponent(draftId)}`,
       );
+      if (!isSyncContextValid(dispatchGeneration, activeLeagueId, draftId)) {
+        return;
+      }
       if (!draftRes.ok) throw new Error(`Sleeper draft not found (Status ${draftRes.status})`);
       const draftData = await draftRes.json();
+      if (!isSyncContextValid(dispatchGeneration, activeLeagueId, draftId)) {
+        return;
+      }
 
       let usersData = [];
       if (draftData.league_id) {
@@ -467,14 +483,29 @@
               encodeURIComponent(draftData.league_id) +
               '/users',
           );
-          if (usersRes.ok) usersData = await usersRes.json();
+          if (!isSyncContextValid(dispatchGeneration, activeLeagueId, draftId)) {
+            return;
+          }
+          if (usersRes.ok) {
+            usersData = await usersRes.json();
+            if (!isSyncContextValid(dispatchGeneration, activeLeagueId, draftId)) {
+              return;
+            }
+          }
         } catch (_uErr) {
-          /* users fetch optional */
+          /* users fetch optional only for current import */
+          if (!isSyncContextValid(dispatchGeneration, activeLeagueId, draftId)) {
+            return;
+          }
         }
       }
 
       const parsed = parseSleeperDraft(draftData, usersData, username);
       if (!parsed) throw new Error('Could not parse Sleeper draft configuration');
+
+      if (!isSyncContextValid(dispatchGeneration, activeLeagueId, draftId)) {
+        return;
+      }
 
       global.state.settings.leagueName = parsed.leagueName;
       global.state.settings.teams = parsed.teams;
@@ -487,8 +518,9 @@
       if (typeof global.bindHeaderControls === 'function') global.bindHeaderControls();
       if (typeof global.render === 'function') global.render();
 
-      if (statusEl) {
-        statusEl.innerHTML =
+      const currentStatusEl = document.getElementById('sleeper_import_msg');
+      if (currentStatusEl) {
+        currentStatusEl.innerHTML =
           '<span style="color:var(--good); font-weight:600">✅ Successfully imported ' +
           parsed.teams +
           '-team league: <b>' +
@@ -511,9 +543,13 @@
         'success',
       );
     } catch (err) {
+      if (!isSyncContextValid(dispatchGeneration, activeLeagueId, draftId)) {
+        return;
+      }
       console.error('Sleeper import error:', err);
-      if (statusEl) {
-        statusEl.innerHTML =
+      const currentStatusEl = document.getElementById('sleeper_import_msg');
+      if (currentStatusEl) {
+        currentStatusEl.innerHTML =
           '<span style="color:var(--bad)">❌ Failed to import from Sleeper: ' +
           err.message +
           '</span>';
@@ -536,7 +572,8 @@
     if (!global.state.settings) global.state.settings = {};
 
     const prevId = global.state.settings.sleeperDraftId || '';
-    if (prevId !== draftId) {
+    const prevUsername = global.state.settings.sleeperUsername || '';
+    if (prevId !== draftId || prevUsername !== username) {
       invalidateSyncContext();
     }
     global.state.settings.sleeperDraftId = draftId;

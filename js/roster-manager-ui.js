@@ -3018,88 +3018,326 @@ if (typeof window !== 'undefined' && !window.global) {
     }
   };
 
+  function normalizeProviderLeagueSettings(inSeasonLeague, currentSettings = {}) {
+    if (!inSeasonLeague) return {};
+    const st = inSeasonLeague.settings || {};
+    const platform = inSeasonLeague.platform || currentSettings.platform || 'manual';
+    const defSeason =
+      typeof global.getDefaultSeason === 'function'
+        ? global.getDefaultSeason()
+        : new Date().getMonth() === 0
+          ? String(new Date().getFullYear() - 1)
+          : String(new Date().getFullYear());
+    const season = inSeasonLeague.season || currentSettings.season || defSeason;
+    const inSeasonLeagueId = inSeasonLeague.id;
+    const inSeasonConnected = true;
+    const remoteId =
+      inSeasonLeague.remote_id ||
+      st.platformLeagueId ||
+      st.platform_league_id ||
+      inSeasonLeague.platform_league_id ||
+      '';
+    const platformLeagueId = remoteId || currentSettings.platformLeagueId || '';
+    const userIdVal = inSeasonLeague.my_team_id || st.platformUserId || st.platform_user_id || '';
+
+    // Team count: clamped 2..32
+    const rawTeams = inSeasonLeague.team_count || st.teams || st.total_rosters || st.total_teams;
+    const teams = rawTeams
+      ? Math.max(2, Math.min(32, parseInt(rawTeams, 10) || 12))
+      : currentSettings.teams || 12;
+
+    // Roster slots:
+    // Source A: Sleeper roster_positions (array of slot names)
+    // Source B: ESPN roster_settings.lineupSlotCounts (object mapping slot ID to count)
+    // Source C: Pre-normalized st.rosterSlots (object)
+    let derivedSlots = null;
+
+    if (Array.isArray(st.roster_positions)) {
+      derivedSlots = {
+        qb: 0,
+        rb: 0,
+        wr: 0,
+        te: 0,
+        flex: 0,
+        superflex: 0,
+        k: 0,
+        dst: 0,
+        bench: 0,
+      };
+      for (const rawPos of st.roster_positions) {
+        const p = String(rawPos || '')
+          .toUpperCase()
+          .trim();
+        if (p === 'QB') derivedSlots.qb++;
+        else if (p === 'RB') derivedSlots.rb++;
+        else if (p === 'WR') derivedSlots.wr++;
+        else if (p === 'TE') derivedSlots.te++;
+        else if (p === 'FLEX' || p === 'WRRB_FLEX') derivedSlots.flex++;
+        else if (p === 'SUPER_FLEX' || p === 'SUPERFLEX' || p === 'OP' || p === 'REC_FLEX')
+          derivedSlots.superflex++;
+        else if (p === 'K') derivedSlots.k++;
+        else if (p === 'DEF' || p === 'DST' || p === 'D/ST') derivedSlots.dst++;
+        else if (p === 'BN' || p === 'BENCH' || p === 'BE') derivedSlots.bench++;
+      }
+    } else if (
+      st.roster_settings?.lineupSlotCounts &&
+      typeof st.roster_settings.lineupSlotCounts === 'object'
+    ) {
+      const counts = st.roster_settings.lineupSlotCounts;
+      derivedSlots = {
+        qb: Number(counts[0] ?? 0),
+        rb: Number(counts[2] ?? 0),
+        wr: Number(counts[4] ?? 0),
+        te: Number(counts[6] ?? 0),
+        flex: Number(counts[23] ?? 0) + Number(counts[3] ?? 0) + Number(counts[5] ?? 0),
+        superflex: Number(counts[7] ?? 0),
+        dst: Number(counts[16] ?? 0),
+        k: Number(counts[17] ?? 0),
+        bench: Number(counts[20] ?? 0),
+      };
+    }
+
+    let finalRosterSlots;
+    if (st.rosterSlots && typeof st.rosterSlots === 'object') {
+      finalRosterSlots = {
+        ...(derivedSlots || currentSettings.rosterSlots || {}),
+        ...st.rosterSlots,
+      };
+    } else if (derivedSlots) {
+      finalRosterSlots = derivedSlots;
+    } else {
+      finalRosterSlots = currentSettings.rosterSlots ? { ...currentSettings.rosterSlots } : null;
+    }
+
+    // League type: 'dynasty' vs 'redraft'
+    let leagueType = st.leagueType;
+    if (!leagueType || (leagueType !== 'dynasty' && leagueType !== 'redraft')) {
+      const typeVal = st.type !== undefined ? st.type : st.sleeper_type;
+      const isTypeDynasty = typeVal === 2 || typeVal === '2';
+      const nameDynasty = Boolean(inSeasonLeague.name && /dynasty/i.test(inSeasonLeague.name));
+      const hasTaxiInSlots = Boolean(st.rosterSlots?.taxi || st.rosterSlots?.TAXI);
+      const hasTaxiInPositions =
+        Array.isArray(st.roster_positions) &&
+        st.roster_positions.some((p) => String(p).toUpperCase().trim() === 'TAXI');
+      if (isTypeDynasty || nameDynasty || hasTaxiInSlots || hasTaxiInPositions) {
+        leagueType = 'dynasty';
+      } else {
+        leagueType = 'redraft';
+      }
+    }
+
+    // Scoring: 'std', 'half', 'ppr'
+    let scoring = st.scoring;
+    if (!scoring || !['std', 'half', 'ppr'].includes(scoring)) {
+      scoring = null;
+      // Sleeper rec
+      if (st.scoring_settings?.rec !== undefined && st.scoring_settings?.rec !== null) {
+        const recVal = parseFloat(st.scoring_settings.rec);
+        if (!Number.isNaN(recVal)) {
+          if (recVal === 0.0) scoring = 'std';
+          else if (recVal >= 0.4 && recVal <= 0.6) scoring = 'half';
+          else if (recVal >= 0.9) scoring = 'ppr';
+        }
+      }
+      // ESPN statId 53 (reception points)
+      if (!scoring && Array.isArray(st.scoring_settings?.scoringItems)) {
+        const item53 = st.scoring_settings.scoringItems.find((it) => it?.statId === 53);
+        if (item53 && item53.points !== undefined && item53.points !== null) {
+          const pts = parseFloat(item53.points);
+          if (!Number.isNaN(pts)) {
+            if (pts === 0.0) scoring = 'std';
+            else if (pts >= 0.4 && pts <= 0.6) scoring = 'half';
+            else if (pts >= 0.9) scoring = 'ppr';
+          }
+        }
+      }
+      // ESPN playerRankType
+      if (!scoring && st.scoring_settings?.playerRankType) {
+        const pr = String(st.scoring_settings.playerRankType).toUpperCase();
+        if (pr.includes('STANDARD')) scoring = 'std';
+        else if (pr.includes('PPR')) scoring = 'ppr';
+      }
+      // format_key
+      if (!scoring && inSeasonLeague.format_key) {
+        if (inSeasonLeague.format_key.includes('std')) scoring = 'std';
+        else if (inSeasonLeague.format_key.includes('half')) scoring = 'half';
+        else if (inSeasonLeague.format_key.includes('ppr')) scoring = 'ppr';
+      }
+      if (!scoring) {
+        scoring = currentSettings.scoring || 'half';
+      }
+    }
+
+    // QB format: '1qb' vs 'sf'
+    let qbFormat = st.qbFormat;
+    if (!qbFormat || !['1qb', 'sf'].includes(qbFormat)) {
+      if (finalRosterSlots && finalRosterSlots.superflex !== undefined) {
+        qbFormat = finalRosterSlots.superflex > 0 ? 'sf' : '1qb';
+      } else if (inSeasonLeague.format_key) {
+        qbFormat = inSeasonLeague.format_key.includes('_sf') ? 'sf' : '1qb';
+      } else {
+        qbFormat = currentSettings.qbFormat || 'sf';
+      }
+    }
+
+    return {
+      platform,
+      season,
+      inSeasonLeagueId,
+      inSeasonConnected,
+      platformLeagueId,
+      platformUserId: userIdVal,
+      teams,
+      rosterSlots: finalRosterSlots,
+      leagueType,
+      scoring,
+      qbFormat,
+      mode: st.mode || currentSettings.mode || 'snake',
+      maxKeepers: st.maxKeepers != null ? st.maxKeepers : currentSettings.maxKeepers,
+      teamNames: Array.isArray(st.teamNames) ? [...st.teamNames] : currentSettings.teamNames,
+    };
+  }
+
   global.openLeagueSetupForManager = (inSeasonLeagueId) => {
     const targetId = inSeasonLeagueId || global.inSeasonState?.activeLeagueId;
     const inSeasonLeague = (global.inSeasonState?.leagues || []).find((l) => l.id === targetId);
 
-    // Look for matching draft league in manifest
     const draftLeagues = typeof global.getLeagueList === 'function' ? global.getLeagueList() : [];
     let matchingDraftId = null;
+    let isAlreadyLinked = false;
 
-    if (targetId) {
-      // 1. Direct ID match
-      if (draftLeagues.some((l) => l.id === targetId)) {
-        matchingDraftId = targetId;
-      }
-      // 2. Check stored settings for inSeasonLeagueId or platformLeagueId match
-      if (!matchingDraftId && typeof localStorage !== 'undefined') {
-        for (const dl of draftLeagues) {
+    if (targetId && inSeasonLeague) {
+      const normalizedTarget = normalizeProviderLeagueSettings(inSeasonLeague);
+      const targetPlatform = normalizedTarget.platform || '';
+      const targetRemoteId = normalizedTarget.platformLeagueId || '';
+      const targetName = (inSeasonLeague.name || '').trim().toLowerCase();
+
+      const getDraftSettings = (id) => {
+        if (
+          global.state?.settings &&
+          (typeof global.getActiveLeagueId === 'function'
+            ? global.getActiveLeagueId() === id
+            : global.state?.leagueId === id)
+        ) {
+          return global.state.settings;
+        }
+        const storage = typeof localStorage !== 'undefined' ? localStorage : global.localStorage;
+        if (storage) {
           try {
-            const raw = localStorage.getItem(`fantasy_drafter_league_${dl.id}`);
+            const raw = storage.getItem(`fantasy_drafter_league_${id}`);
             if (raw) {
               const parsed = JSON.parse(raw);
-              if (
-                parsed?.settings?.inSeasonLeagueId === targetId ||
-                parsed?.settings?.platformLeagueId === targetId ||
-                (inSeasonLeague &&
-                  parsed?.settings?.leagueName?.toLowerCase() ===
-                    inSeasonLeague.name?.toLowerCase())
-              ) {
-                matchingDraftId = dl.id;
-                break;
-              }
+              if (parsed?.settings) return parsed.settings;
             }
           } catch (_e) {}
+        }
+        return null;
+      };
+
+      // PASS 1: Explicit matches
+      // Priority 1a: inSeasonLeagueId matches targetId
+      for (const dl of draftLeagues) {
+        const s = getDraftSettings(dl.id);
+        if (s?.inSeasonLeagueId && s.inSeasonLeagueId === targetId) {
+          matchingDraftId = dl.id;
+          isAlreadyLinked = true;
+          break;
+        }
+      }
+
+      // Priority 1b: target remote ID and platform match
+      if (!matchingDraftId && targetPlatform && targetRemoteId) {
+        for (const dl of draftLeagues) {
+          const s = getDraftSettings(dl.id);
+          if (!s) continue;
+          const sRemote = s.platformLeagueId ? String(s.platformLeagueId) : '';
+          const sPlatform = s.platform || '';
+          if (
+            sPlatform === targetPlatform &&
+            sRemote === String(targetRemoteId) &&
+            (!s.inSeasonLeagueId || s.inSeasonLeagueId === targetId)
+          ) {
+            matchingDraftId = dl.id;
+            isAlreadyLinked = s.inSeasonLeagueId === targetId;
+            break;
+          }
+        }
+      }
+
+      // Priority 1c: direct ID match (dl.id === targetId) without contradictory explicit links
+      if (!matchingDraftId) {
+        for (const dl of draftLeagues) {
+          if (dl.id === targetId) {
+            const s = getDraftSettings(dl.id);
+            const hasConflictingManager = s?.inSeasonLeagueId && s.inSeasonLeagueId !== targetId;
+            const hasConflictingRemote =
+              s?.platformLeagueId &&
+              targetRemoteId &&
+              String(s.platformLeagueId) !== String(targetRemoteId);
+            const hasConflictingPlatform =
+              s?.platform &&
+              s.platform !== 'manual' &&
+              targetPlatform &&
+              targetPlatform !== 'manual' &&
+              s.platform !== targetPlatform;
+            if (!hasConflictingManager && !hasConflictingRemote && !hasConflictingPlatform) {
+              matchingDraftId = dl.id;
+              isAlreadyLinked = Boolean(s?.inSeasonConnected || s?.inSeasonLeagueId === targetId);
+              break;
+            }
+          }
+        }
+      }
+
+      // PASS 2: Name-only fallback
+      // Only for genuinely unlinked/unambiguous compatible workspace;
+      // Never reuse a same-name workspace with a conflicting inSeasonLeagueId or incompatible explicit provider identity/platform.
+      if (!matchingDraftId && targetName) {
+        const candidates = [];
+        for (const dl of draftLeagues) {
+          const s = getDraftSettings(dl.id) || {};
+          const dName = (s.leagueName || dl.name || '').trim().toLowerCase();
+          if (dName !== targetName) continue;
+
+          const hasConflictingManager = Boolean(s.inSeasonLeagueId);
+          const hasConflictingRemote = Boolean(s.platformLeagueId);
+          const hasConflictingPlatform =
+            s.platform &&
+            s.platform !== 'manual' &&
+            targetPlatform &&
+            targetPlatform !== 'manual' &&
+            s.platform !== targetPlatform;
+
+          if (!hasConflictingManager && !hasConflictingRemote && !hasConflictingPlatform) {
+            candidates.push(dl);
+          }
+        }
+
+        if (candidates.length === 1) {
+          matchingDraftId = candidates[0].id;
+          isAlreadyLinked = false;
         }
       }
     }
 
-    const remoteId =
-      inSeasonLeague?.remote_id ||
-      inSeasonLeague?.settings?.platformLeagueId ||
-      inSeasonLeague?.settings?.platform_league_id ||
-      inSeasonLeague?.platform_league_id ||
-      '';
-
-    const applyProviderConfig = (s) => {
+    const initializeProviderWorkspace = (s) => {
       if (!s || !inSeasonLeague) return;
-      s.platform = inSeasonLeague.platform || s.platform || 'manual';
-      const defSeason =
-        typeof global.getDefaultSeason === 'function'
-          ? global.getDefaultSeason()
-          : new Date().getMonth() === 0
-            ? String(new Date().getFullYear() - 1)
-            : String(new Date().getFullYear());
-      s.season = inSeasonLeague.season || s.season || defSeason;
-      s.inSeasonLeagueId = inSeasonLeague.id;
-      s.inSeasonConnected = true;
-      if (remoteId) {
-        s.platformLeagueId = remoteId;
-      }
-      const teamCountVal = inSeasonLeague.team_count || inSeasonLeague.settings?.teams;
-      if (teamCountVal) {
-        s.teams = Math.max(2, Math.min(32, parseInt(teamCountVal, 10) || 12));
-      }
-      const userIdVal = inSeasonLeague.my_team_id || inSeasonLeague.settings?.platformUserId;
-      if (userIdVal) {
-        s.platformUserId = userIdVal;
-      }
-      const st = inSeasonLeague.settings || {};
-      if (st.scoring) s.scoring = st.scoring;
-      if (st.qbFormat) s.qbFormat = st.qbFormat;
-      if (st.leagueType) s.leagueType = st.leagueType;
-      if (st.rosterSlots && typeof st.rosterSlots === 'object') {
-        s.rosterSlots = { ...s.rosterSlots, ...st.rosterSlots };
-      }
-      if (st.mode) s.mode = st.mode;
-      if (st.maxKeepers != null) s.maxKeepers = st.maxKeepers;
-      if (Array.isArray(st.teamNames)) {
-        s.teamNames = [...st.teamNames];
-      }
-      // Do NOT copy secrets (espnSwid, espnS2, swid, espn_s2) from HTTP
-      if (typeof global.save === 'function') {
-        global.save();
-      }
+      const normalized = normalizeProviderLeagueSettings(inSeasonLeague, s);
+      s.platform = normalized.platform;
+      s.season = normalized.season;
+      s.inSeasonLeagueId = normalized.inSeasonLeagueId;
+      s.inSeasonConnected = normalized.inSeasonConnected;
+      if (normalized.platformLeagueId) s.platformLeagueId = normalized.platformLeagueId;
+      if (normalized.platformUserId) s.platformUserId = normalized.platformUserId;
+      s.teams = normalized.teams;
+      if (normalized.rosterSlots) s.rosterSlots = normalized.rosterSlots;
+      s.leagueType = normalized.leagueType;
+      s.scoring = normalized.scoring;
+      s.qbFormat = normalized.qbFormat;
+      if (normalized.mode) s.mode = normalized.mode;
+      if (normalized.maxKeepers != null) s.maxKeepers = normalized.maxKeepers;
+      if (Array.isArray(normalized.teamNames)) s.teamNames = normalized.teamNames;
+      if (typeof global.save === 'function') global.save();
     };
 
     if (matchingDraftId) {
@@ -3107,14 +3345,45 @@ if (typeof window !== 'undefined' && !window.global) {
         global.switchLeague(matchingDraftId);
       }
       if (inSeasonLeague && global.state?.settings) {
-        applyProviderConfig(global.state.settings);
+        const s = global.state.settings;
+        const normalized = normalizeProviderLeagueSettings(inSeasonLeague, s);
+        const wasUnlinked = !isAlreadyLinked && !s.platformLeagueId;
+
+        // Establish intended manager association in memory so Save targets
+        // the intended in-season league ID (avoiding duplicate registration with draft ID)
+        s.inSeasonLeagueId = inSeasonLeague.id;
+        s.inSeasonConnected = true;
+
+        // Preserve existing nonempty local season/platform/provider/user IDs, fill missing IDs
+        if (!s.platform || (wasUnlinked && s.platform === 'manual')) {
+          s.platform = normalized.platform;
+        }
+        if (!s.season && normalized.season) s.season = normalized.season;
+        if (!s.platformLeagueId && normalized.platformLeagueId) {
+          s.platformLeagueId = normalized.platformLeagueId;
+        }
+        if (!s.platformUserId && normalized.platformUserId) {
+          s.platformUserId = normalized.platformUserId;
+        }
+
+        // Only for genuinely unlinked workspace matched by name, fill missing rules
+        if (wasUnlinked) {
+          if (!s.teams && normalized.teams) s.teams = normalized.teams;
+          if (!s.scoring && normalized.scoring) s.scoring = normalized.scoring;
+          if (!s.qbFormat && normalized.qbFormat) s.qbFormat = normalized.qbFormat;
+          if (!s.leagueType && normalized.leagueType) s.leagueType = normalized.leagueType;
+          if (!s.rosterSlots && normalized.rosterSlots) {
+            s.rosterSlots = { ...normalized.rosterSlots };
+          }
+        }
+        // Do NOT call global.save()! Changes only persist if user explicitly saves.
       }
     } else if (inSeasonLeague) {
       // Create and link draft league from in-season league
       if (typeof global.createNewLeague === 'function') {
         const res = global.createNewLeague(inSeasonLeague.name);
         if (res?.ok && global.state?.settings) {
-          applyProviderConfig(global.state.settings);
+          initializeProviderWorkspace(global.state.settings);
         }
       }
     }

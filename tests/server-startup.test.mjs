@@ -1326,10 +1326,44 @@ mock_nfl_refresh = {
     "schedules": {"refreshed": True},
 }
 nfl_patcher = patch.object(mgr, "refresh_nfl_data", return_value=mock_nfl_refresh)
-nfl_patcher.start()
+nfl_mock = nfl_patcher.start()
 
 try:
-    # 1. R09 & R10: Barrier-controlled concurrent GET and POST share success
+    # Refresh is a private POST-only mutation, including before joining active work.
+    def boundary_request(method, headers=None, path="/api/data/refresh"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        status, allow = resp.status, resp.getheader("Allow")
+        resp.read()
+        conn.close()
+        return status, allow
+
+    with (
+        patch.object(server.subprocess, "run") as denied_updater,
+        patch.object(mgr, "invalidate_player_dataset") as denied_invalidation,
+    ):
+        boundary_cases = [
+            boundary_request("GET"),
+            boundary_request("GET", path="/api/data/refresh?force=1"),
+            boundary_request("HEAD"),
+            boundary_request("GET", {"Origin": "http://evil.example"}),
+            boundary_request("POST", {"Origin": "http://evil.example"}),
+            boundary_request("POST", {"Origin": f"http://127.0.0.1:{port + 1}"}),
+            boundary_request("POST", {"Sec-Fetch-Site": "cross-site"}),
+            boundary_request("POST", {"Host": "evil.example"}),
+            boundary_request("OPTIONS", {"Origin": "http://evil.example"}),
+            boundary_request("HEAD", {"Origin": "http://evil.example"}),
+        ]
+        results["refresh_boundary"] = {
+            "statuses": [status for status, _ in boundary_cases],
+            "allow": [allow for _, allow in boundary_cases[:3]],
+            "updater_calls": denied_updater.call_count,
+            "invalidations": denied_invalidation.call_count,
+            "nfl_calls": nfl_mock.call_count,
+        }
+
+    # 1. R09 & R10: Barrier-controlled concurrent POSTs share success
     # -------------------------------------------------------------------------
     child_enter_event = threading.Event()
     child_release_event = threading.Event()
@@ -1357,7 +1391,7 @@ try:
         child_release_event.wait(timeout=10)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    post_res, get_res = {}, {}
+    post_res, join_res = {}, {}
 
     def do_post_refresh():
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -1367,21 +1401,24 @@ try:
         post_res["body"] = json.loads(resp.read().decode())
         conn.close()
 
-    def do_get_refresh():
+    def do_join_refresh():
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-        conn.request("GET", "/api/data/refresh")
+        conn.request("POST", "/api/data/refresh?source=joiner")
         resp = conn.getresponse()
-        get_res["status"] = resp.status
-        get_res["body"] = json.loads(resp.read().decode())
+        join_res["status"] = resp.status
+        join_res["body"] = json.loads(resp.read().decode())
         conn.close()
 
     with patch.object(server.subprocess, "run", side_effect=controlled_updater):
         t_post = threading.Thread(target=do_post_refresh)
-        t_get = threading.Thread(target=do_get_refresh)
+        t_join = threading.Thread(target=do_join_refresh)
 
         # Start POST request (becomes owner)
         t_post.start()
         assert child_enter_event.wait(timeout=5), "Owner did not enter child updater"
+        results["refresh_boundary"]["inflight_forbidden"] = boundary_request(
+            "POST", {"Origin": "http://evil.example"}
+        )[0]
 
         # Finding 3: Exact join-event observation via wrapping op.event.wait without elapsed sleep
         op = server.current_data_refresh_op
@@ -1395,15 +1432,15 @@ try:
 
         op.event.wait = instrumented_op_wait
 
-        # Start GET request (becomes joiner)
-        t_get.start()
+        # Start a second authorized POST request (becomes joiner)
+        t_join.start()
         assert join_entered_event.wait(timeout=5), "Joiner did not enter event.wait"
 
         # Release child updater
         child_release_event.set()
 
         t_post.join(timeout=5)
-        t_get.join(timeout=5)
+        t_join.join(timeout=5)
 
     # Finding 5: Real R10 dataset invalidation assertion without restart
     post_http_players = mgr.load_players_data()
@@ -1415,8 +1452,8 @@ try:
         "post_ok": post_res.get("body", {}).get("ok"),
         "post_rankings_ok": post_res.get("body", {}).get("rankings", {}).get("ok"),
         "post_nfl_ok": post_res.get("body", {}).get("nfl", {}).get("ok"),
-        "get_status": get_res.get("status"),
-        "get_ok": get_res.get("body", {}).get("ok"),
+        "join_status": join_res.get("status"),
+        "join_ok": join_res.get("body", {}).get("ok"),
         "child_calls": child_call_count[0],
         "dataset_reloaded_len": len(post_http_players),
         "mahomes_injury": mahomes_entry.get("injury", {}).get("status"),
@@ -1424,7 +1461,7 @@ try:
     }
 
     # -------------------------------------------------------------------------
-    # 2. R09 Barrier-controlled concurrent GET and POST share failure (500)
+    # 2. R09 Barrier-controlled concurrent POSTs share failure (500)
     # -------------------------------------------------------------------------
     fail_enter_event = threading.Event()
     fail_release_event = threading.Event()
@@ -1436,7 +1473,7 @@ try:
         fail_release_event.wait(timeout=10)
         return SimpleNamespace(returncode=1, stdout="", stderr="consensus source failed")
 
-    post_fail_res, get_fail_res = {}, {}
+    post_fail_res, join_fail_res = {}, {}
 
     def do_post_fail():
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -1446,17 +1483,17 @@ try:
         post_fail_res["body"] = json.loads(resp.read().decode())
         conn.close()
 
-    def do_get_fail():
+    def do_join_fail():
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-        conn.request("GET", "/api/data/refresh")
+        conn.request("POST", "/api/data/refresh")
         resp = conn.getresponse()
-        get_fail_res["status"] = resp.status
-        get_fail_res["body"] = json.loads(resp.read().decode())
+        join_fail_res["status"] = resp.status
+        join_fail_res["body"] = json.loads(resp.read().decode())
         conn.close()
 
     with patch.object(server.subprocess, "run", side_effect=failing_updater):
         t_post_fail = threading.Thread(target=do_post_fail)
-        t_get_fail = threading.Thread(target=do_get_fail)
+        t_join_fail = threading.Thread(target=do_join_fail)
 
         t_post_fail.start()
         assert fail_enter_event.wait(timeout=5), "Owner did not enter failing child"
@@ -1472,20 +1509,20 @@ try:
 
         fail_op.event.wait = instrumented_fail_wait
 
-        t_get_fail.start()
+        t_join_fail.start()
         assert fail_join_entered.wait(timeout=5), "Joiner did not enter fail event.wait"
 
         fail_release_event.set()
         t_post_fail.join(timeout=5)
-        t_get_fail.join(timeout=5)
+        t_join_fail.join(timeout=5)
 
     results["r09_failure_join"] = {
         "post_status": post_fail_res.get("status"),
         "post_ok": post_fail_res.get("body", {}).get("ok"),
         "post_rankings_ok": post_fail_res.get("body", {}).get("rankings", {}).get("ok"),
         "post_nfl": post_fail_res.get("body", {}).get("nfl"),
-        "get_status": get_fail_res.get("status"),
-        "get_ok": get_fail_res.get("body", {}).get("ok"),
+        "join_status": join_fail_res.get("status"),
+        "join_ok": join_fail_res.get("body", {}).get("ok"),
         "child_calls": fail_child_calls[0],
     }
 
@@ -1500,7 +1537,7 @@ try:
         exc_release_event.wait(timeout=10)
         raise RuntimeError("updater killed by os")
 
-    post_exc_res, get_exc_res = {}, {}
+    post_exc_res, join_exc_res = {}, {}
 
     def do_post_exc():
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -1510,17 +1547,17 @@ try:
         post_exc_res["body"] = json.loads(resp.read().decode())
         conn.close()
 
-    def do_get_exc():
+    def do_join_exc():
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-        conn.request("GET", "/api/data/refresh")
+        conn.request("POST", "/api/data/refresh")
         resp = conn.getresponse()
-        get_exc_res["status"] = resp.status
-        get_exc_res["body"] = json.loads(resp.read().decode())
+        join_exc_res["status"] = resp.status
+        join_exc_res["body"] = json.loads(resp.read().decode())
         conn.close()
 
     with patch.object(server.subprocess, "run", side_effect=crashing_updater):
         t_post_exc = threading.Thread(target=do_post_exc)
-        t_get_exc = threading.Thread(target=do_get_exc)
+        t_join_exc = threading.Thread(target=do_join_exc)
 
         t_post_exc.start()
         assert exc_enter_event.wait(timeout=5)
@@ -1536,16 +1573,16 @@ try:
 
         exc_op.event.wait = instrumented_exc_wait
 
-        t_get_exc.start()
+        t_join_exc.start()
         assert exc_join_entered.wait(timeout=5)
 
         exc_release_event.set()
         t_post_exc.join(timeout=5)
-        t_get_exc.join(timeout=5)
+        t_join_exc.join(timeout=5)
 
     results["r09_exception_join"] = {
         "post_status": post_exc_res.get("status"),
-        "get_status": get_exc_res.get("status"),
+        "join_status": join_exc_res.get("status"),
         "has_error": "updater killed by os" in str(post_exc_res.get("body", {}).get("message")),
     }
 
@@ -1575,7 +1612,7 @@ try:
     rec_res = {}
     with patch.object(server.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-        conn.request("GET", "/api/data/refresh")
+        conn.request("POST", "/api/data/refresh")
         resp = conn.getresponse()
         rec_res["status"] = resp.status
         rec_res["body"] = json.loads(resp.read().decode())
@@ -1601,7 +1638,7 @@ try:
 
     def do_joiner():
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-        conn.request("GET", "/api/data/refresh")
+        conn.request("POST", "/api/data/refresh")
         resp = conn.getresponse()
         joiner_res["status"] = resp.status
         joiner_res["body"] = json.loads(resp.read().decode())
@@ -1775,6 +1812,20 @@ eq(
 
 if (refreshAndCacheResult.status === 0) {
   const r11 = JSON.parse(refreshAndCacheResult.stdout);
+  eq(
+    r11.refresh_boundary.statuses,
+    [405, 405, 405, 403, 403, 403, 403, 403, 403, 403],
+    'Refresh rejects non-POST methods, foreign origins, cross-site requests and invalid hosts',
+  );
+  eq(r11.refresh_boundary.allow, ['POST', 'POST', 'POST'], 'Refresh advertises POST-only access');
+  eq(r11.refresh_boundary.updater_calls, 0, 'Rejected refreshes never launch the updater');
+  eq(r11.refresh_boundary.invalidations, 0, 'Rejected refreshes never invalidate player data');
+  eq(r11.refresh_boundary.nfl_calls, 0, 'Rejected refreshes never launch NFL refresh');
+  eq(
+    r11.refresh_boundary.inflight_forbidden,
+    403,
+    'Foreign refresh cannot join an authorized operation while its updater is held',
+  );
 
   // R09/R10 Success Joining & Real Invalidation
   eq(r11.r09_success_join.post_status, 200, 'POST /api/data/refresh returns 200 on child success');
@@ -1790,15 +1841,15 @@ if (refreshAndCacheResult.status === 0) {
     'POST /api/data/refresh reports nfl coordinator ok: true',
   );
   eq(
-    r11.r09_success_join.get_status,
+    r11.r09_success_join.join_status,
     200,
-    'Concurrent GET /api/data/refresh joins in-flight operation and returns 200',
+    'Concurrent authorized POST joins in-flight operation and returns 200',
   );
-  eq(r11.r09_success_join.get_ok, true, 'Joined GET /api/data/refresh payload reports ok: true');
+  eq(r11.r09_success_join.join_ok, true, 'Joined POST refresh payload reports ok: true');
   eq(
     r11.r09_success_join.child_calls,
     1,
-    'Single child updater execution runs for concurrent GET and POST',
+    'Single child updater execution runs for concurrent POSTs',
   );
   eq(
     r11.r09_success_join.dataset_reloaded_len,
@@ -1829,11 +1880,7 @@ if (refreshAndCacheResult.status === 0) {
     'POST /api/data/refresh failure reports rankings.ok: false',
   );
   eq(r11.r09_failure_join.post_nfl, null, 'POST /api/data/refresh failure leaves nfl null');
-  eq(
-    r11.r09_failure_join.get_status,
-    500,
-    'Concurrent GET /api/data/refresh receives shared 500 on child failure',
-  );
+  eq(r11.r09_failure_join.join_status, 500, 'Concurrent POST receives shared 500 on child failure');
   eq(
     r11.r09_failure_join.child_calls,
     1,
@@ -1847,7 +1894,7 @@ if (refreshAndCacheResult.status === 0) {
     'Child exception releases owner request with status 500',
   );
   eq(
-    r11.r09_exception_join.get_status,
+    r11.r09_exception_join.join_status,
     500,
     'Child exception releases waiting joiner request with status 500',
   );

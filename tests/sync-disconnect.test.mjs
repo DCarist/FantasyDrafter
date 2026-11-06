@@ -55,8 +55,8 @@ global.localStorage = {
 
 // Import draft-state and draft-sync-client into this environment
 await import('../js/draft-state.js');
+const origGetActiveLeagueId = global.getActiveLeagueId;
 await import('../js/draft-sync-client.js');
-
 // Verify initial state
 assert(typeof global.saveSleeperSyncSettings === 'function', 'saveSleeperSyncSettings is exported');
 assert(typeof global.disconnectSleeperDraft === 'function', 'disconnectSleeperDraft is exported');
@@ -369,5 +369,491 @@ eq(
   'Stale poll error does not overwrite syncState.sleeperStatus on new league',
 );
 
+// --- 8. Stale Sleeper Import Ownership & Invalidation Across Context Switches (R1) ---
+// Restore genuine getActiveLeagueId from draft-state
+global.getActiveLeagueId = origGetActiveLeagueId;
+
+// Create genuine leagues A and B using actual production APIs
+const resA = global.createNewLeague('League A');
+const resB = global.createNewLeague('League B');
+assert(resA.ok && resA.id, 'createNewLeague created League A');
+assert(resB.ok && resB.id, 'createNewLeague created League B');
+
+// Switch to League A
+global.switchLeague(resA.id);
+eq(global.getActiveLeagueId(), resA.id, 'League A is active via switchLeague');
+
+// Test 8A: Stale in-flight Sleeper import transport barrier across switchLeague
+domElements.sync_sleeper_draft_id.value = 'draft_remote_A';
+domElements.sync_sleeper_username.value = 'UserA';
+domElements.sleeper_import_msg.innerHTML = '';
+
+let enteredDraftA;
+const enteredDraftAPromise = new Promise((resolve) => {
+  enteredDraftA = resolve;
+});
+let resolveDraftA;
+const deferredDraftA = new Promise((resolve) => {
+  resolveDraftA = resolve;
+});
+global.fetch = (url) => {
+  if (url.includes('draft_remote_A')) {
+    enteredDraftA();
+    return deferredDraftA;
+  }
+  throw new Error(`Unexpected URL: ${url}`);
+};
+
+const importPromiseA = global.importSleeperLeague();
+await enteredDraftAPromise;
+
+// Switch to League B while import is actively held at transport barrier
+global.switchLeague(resB.id);
+eq(global.getActiveLeagueId(), resB.id, 'Switched to League B');
+eq(global.state.settings.leagueName, 'League B', 'League B loaded in memory');
+
+// Now resolve stale draft A
+resolveDraftA({
+  ok: true,
+  json: async () => ({
+    draft_id: 'draft_remote_A',
+    league_id: null,
+    type: 'linear',
+    settings: { teams: 8, rounds: 15 },
+    metadata: { name: 'REMOTE LEAGUE A', type: 'linear' },
+  }),
+});
+
+await importPromiseA;
+
+eq(
+  global.getActiveLeagueId(),
+  resB.id,
+  'Active league remains League B after stale import resolves',
+);
+eq(
+  global.state.settings.leagueName,
+  'League B',
+  'League B in-memory name not overwritten by stale import',
+);
+eq(global.state.settings.teams, 12, 'League B in-memory teams unchanged');
+eq(global.state.settings.mode, 'snake', 'League B in-memory mode unchanged');
+eq(global.state.settings.sleeperDraftId, '', 'League B in-memory draft ID unchanged');
+
+const storedB_8A = JSON.parse(global.localStorage.getItem(global.LEAGUE_STORE_PREFIX + resB.id));
+eq(storedB_8A.settings.leagueName, 'League B', 'League B persisted storage name unchanged');
+eq(storedB_8A.settings.teams, 12, 'League B persisted storage teams unchanged');
+eq(storedB_8A.settings.sleeperDraftId, '', 'League B persisted storage draft ID unchanged');
+
+// Test 8B: Stale in-flight Sleeper draft JSON decode barrier across switchLeague
+global.switchLeague(resA.id);
+domElements.sync_sleeper_draft_id.value = 'draft_remote_A_decode';
+domElements.sync_sleeper_username.value = 'UserA';
+
+let enteredDecodeA;
+const enteredDecodeAPromise = new Promise((resolve) => {
+  enteredDecodeA = resolve;
+});
+let resolveDraftDecodeA;
+const deferredDraftDecodeA = new Promise((resolve) => {
+  resolveDraftDecodeA = resolve;
+});
+global.fetch = async () => ({
+  ok: true,
+  json: () => {
+    enteredDecodeA();
+    return deferredDraftDecodeA;
+  },
+});
+
+const importPromiseDecodeA = global.importSleeperLeague();
+await enteredDecodeAPromise;
+
+// Switch to League B while JSON decode is actively pending
+global.switchLeague(resB.id);
+
+resolveDraftDecodeA({
+  draft_id: 'draft_remote_A_decode',
+  league_id: null,
+  type: 'linear',
+  settings: { teams: 6, rounds: 10 },
+  metadata: { name: 'DECODE STALE A', type: 'linear' },
+});
+
+await importPromiseDecodeA;
+
+eq(
+  global.state.settings.leagueName,
+  'League B',
+  'League B memory unaffected by stale draft JSON decode',
+);
+const storedB_8B = JSON.parse(global.localStorage.getItem(global.LEAGUE_STORE_PREFIX + resB.id));
+eq(
+  storedB_8B.settings.leagueName,
+  'League B',
+  'League B storage unaffected by stale draft JSON decode',
+);
+
+// Test 8C: Stale in-flight optional users transport barrier across switchLeague
+global.switchLeague(resA.id);
+domElements.sync_sleeper_draft_id.value = 'draft_with_users';
+domElements.sync_sleeper_username.value = 'UserA';
+
+let enteredUsersTransportA;
+const enteredUsersTransportAPromise = new Promise((resolve) => {
+  enteredUsersTransportA = resolve;
+});
+let resolveUsersTransportA;
+const deferredUsersTransportA = new Promise((resolve) => {
+  resolveUsersTransportA = resolve;
+});
+global.fetch = async (url) => {
+  if (url.includes('/draft/')) {
+    return {
+      ok: true,
+      json: async () => ({
+        draft_id: 'draft_with_users',
+        league_id: 'sleeper_league_A_users',
+        type: 'snake',
+        settings: { teams: 10, rounds: 20 },
+        metadata: { name: 'LEAGUE WITH USERS A', type: 'snake' },
+      }),
+    };
+  }
+  if (url.includes('/users')) {
+    enteredUsersTransportA();
+    return deferredUsersTransportA;
+  }
+  throw new Error(`Unexpected URL: ${url}`);
+};
+
+const importPromiseUsersA = global.importSleeperLeague();
+await enteredUsersTransportAPromise;
+
+// Switch to League B while users fetch is in-flight
+global.switchLeague(resB.id);
+
+// Release users fetch
+resolveUsersTransportA({
+  ok: true,
+  json: async () => [{ user_id: 'u1', display_name: 'UserA' }],
+});
+
+await importPromiseUsersA;
+
+eq(
+  global.state.settings.leagueName,
+  'League B',
+  'League B memory unaffected by stale users transport',
+);
+const storedB_8C = JSON.parse(global.localStorage.getItem(global.LEAGUE_STORE_PREFIX + resB.id));
+eq(
+  storedB_8C.settings.leagueName,
+  'League B',
+  'League B storage unaffected by stale users transport',
+);
+
+// Test 8D: Stale in-flight optional users JSON decode barrier across switchLeague
+global.switchLeague(resA.id);
+domElements.sync_sleeper_draft_id.value = 'draft_users_decode';
+domElements.sync_sleeper_username.value = 'UserA';
+
+let enteredUsersDecodeA;
+const enteredUsersDecodeAPromise = new Promise((resolve) => {
+  enteredUsersDecodeA = resolve;
+});
+let resolveUsersDecodeA;
+const deferredUsersDecodeA = new Promise((resolve) => {
+  resolveUsersDecodeA = resolve;
+});
+global.fetch = async (url) => {
+  if (url.includes('/draft/')) {
+    return {
+      ok: true,
+      json: async () => ({
+        draft_id: 'draft_users_decode',
+        league_id: 'sleeper_league_A_udecode',
+        type: 'snake',
+        settings: { teams: 10, rounds: 20 },
+        metadata: { name: 'LEAGUE USERS DECODE A', type: 'snake' },
+      }),
+    };
+  }
+  if (url.includes('/users')) {
+    return {
+      ok: true,
+      json: () => {
+        enteredUsersDecodeA();
+        return deferredUsersDecodeA;
+      },
+    };
+  }
+  throw new Error(`Unexpected URL: ${url}`);
+};
+
+const importPromiseUDecodeA = global.importSleeperLeague();
+await enteredUsersDecodeAPromise;
+
+// Switch to League B while users JSON decode is actively in-flight
+global.switchLeague(resB.id);
+
+// Release users decode
+resolveUsersDecodeA([{ user_id: 'u1', display_name: 'UserA' }]);
+
+await importPromiseUDecodeA;
+
+eq(
+  global.state.settings.leagueName,
+  'League B',
+  'League B memory unaffected by stale users decode',
+);
+const storedB_8D = JSON.parse(global.localStorage.getItem(global.LEAGUE_STORE_PREFIX + resB.id));
+eq(storedB_8D.settings.leagueName, 'League B', 'League B storage unaffected by stale users decode');
+
+// Test 8E: Optional users fetch failure remains optional only for current import
+// 8E-1: Current import with users network failure still imports draft
+global.switchLeague(resA.id);
+domElements.sync_sleeper_draft_id.value = 'draft_optional_fail';
+domElements.sync_sleeper_username.value = 'UserA';
+
+global.fetch = async (url) => {
+  if (url.includes('/draft/')) {
+    return {
+      ok: true,
+      json: async () => ({
+        draft_id: 'draft_optional_fail',
+        league_id: 'sleeper_league_optional',
+        type: 'snake',
+        settings: { teams: 10, rounds: 16 },
+        metadata: { name: 'Optional Users Fallback League', type: 'snake' },
+      }),
+    };
+  }
+  if (url.includes('/users')) {
+    throw new Error('Users endpoint 500 error');
+  }
+  throw new Error(`Unexpected URL: ${url}`);
+};
+
+await global.importSleeperLeague();
+
+eq(
+  global.state.settings.leagueName,
+  'Optional Users Fallback League',
+  'Current import succeeds even when optional users fetch fails',
+);
+eq(global.state.settings.teams, 10, 'Team count applied on optional users failure');
+
+// 8E-2: Context-switched import with users fetch failure does not overwrite new league
+global.switchLeague(resA.id);
+domElements.sync_sleeper_draft_id.value = 'draft_optional_stale';
+domElements.sync_sleeper_username.value = 'UserA';
+
+let enteredUsersStale;
+const enteredUsersStalePromise = new Promise((resolve) => {
+  enteredUsersStale = resolve;
+});
+let rejectUsersStale;
+const deferredUsersStale = new Promise((_, reject) => {
+  rejectUsersStale = reject;
+});
+global.fetch = async (url) => {
+  if (url.includes('/draft/')) {
+    return {
+      ok: true,
+      json: async () => ({
+        draft_id: 'draft_optional_stale',
+        league_id: 'sleeper_stale_league',
+        type: 'snake',
+        settings: { teams: 10, rounds: 16 },
+        metadata: { name: 'Stale Users Fallback', type: 'snake' },
+      }),
+    };
+  }
+  if (url.includes('/users')) {
+    enteredUsersStale();
+    return deferredUsersStale;
+  }
+  throw new Error(`Unexpected URL: ${url}`);
+};
+
+const importPromiseOptionalStale = global.importSleeperLeague();
+await enteredUsersStalePromise;
+
+global.switchLeague(resB.id);
+
+rejectUsersStale(new Error('Users network error after switch'));
+await importPromiseOptionalStale;
+
+eq(
+  global.state.settings.leagueName,
+  'League B',
+  'League B unaffected when stale users fetch fails',
+);
+
+// Test 8F: Stale import error does not write to detached/new league status box
+global.switchLeague(resA.id);
+domElements.sync_sleeper_draft_id.value = 'draft_error_stale';
+domElements.sync_sleeper_username.value = 'UserA';
+domElements.sleeper_import_msg.innerHTML = '<span id="msg">League B Untouched</span>';
+
+let enteredDraftErrorA;
+const enteredDraftErrorAPromise = new Promise((resolve) => {
+  enteredDraftErrorA = resolve;
+});
+let rejectDraftErrorA;
+const deferredDraftErrorA = new Promise((_, reject) => {
+  rejectDraftErrorA = reject;
+});
+global.fetch = () => {
+  enteredDraftErrorA();
+  return deferredDraftErrorA;
+};
+
+const importErrPromise = global.importSleeperLeague();
+await enteredDraftErrorAPromise;
+
+// User switches to League B
+global.switchLeague(resB.id);
+domElements.sleeper_import_msg.innerHTML = '<span id="msg">League B Untouched</span>';
+
+// Draft fetch for League A rejects
+rejectDraftErrorA(new Error('Sleeper 404 Draft not found'));
+await importErrPromise;
+
+eq(
+  domElements.sleeper_import_msg.innerHTML,
+  '<span id="msg">League B Untouched</span>',
+  'Stale import error does not overwrite status box on switched league',
+);
+
+// Test 8G: Same-draft ID latest invocation boundary
+global.switchLeague(resA.id);
+domElements.sync_sleeper_draft_id.value = 'draft_same_id_100';
+domElements.sync_sleeper_username.value = 'UserA';
+
+let enteredSameDraft1;
+const enteredSameDraft1Promise = new Promise((resolve) => {
+  enteredSameDraft1 = resolve;
+});
+let resolveSameDraft1;
+const deferredSameDraft1 = new Promise((resolve) => {
+  resolveSameDraft1 = resolve;
+});
+
+let enteredSameDraft2;
+const enteredSameDraft2Promise = new Promise((resolve) => {
+  enteredSameDraft2 = resolve;
+});
+let resolveSameDraft2;
+const deferredSameDraft2 = new Promise((resolve) => {
+  resolveSameDraft2 = resolve;
+});
+
+let sameDraftCallCount = 0;
+global.fetch = () => {
+  sameDraftCallCount++;
+  if (sameDraftCallCount === 1) {
+    enteredSameDraft1();
+    return deferredSameDraft1;
+  }
+  enteredSameDraft2();
+  return deferredSameDraft2;
+};
+
+// User clicks Import League & Order (Invocation 1)
+const samePromise1 = global.importSleeperLeague();
+await enteredSameDraft1Promise;
+
+// While Invocation 1 is in-flight, user clicks Import League & Order AGAIN with same draft ID (Invocation 2)
+const samePromise2 = global.importSleeperLeague();
+await enteredSameDraft2Promise;
+
+// Now resolve Invocation 1 with stale data
+resolveSameDraft1({
+  ok: true,
+  json: async () => ({
+    draft_id: 'draft_same_id_100',
+    type: 'snake',
+    settings: { teams: 4, rounds: 8 },
+    metadata: { name: 'STALE SAME-ID INVOCATION 1', type: 'snake' },
+  }),
+});
+
+await samePromise1;
+
+assert(
+  global.state.settings.leagueName !== 'STALE SAME-ID INVOCATION 1',
+  'Stale same-draft invocation 1 dropped without modifying leagueName',
+);
+
+// Now resolve Invocation 2 with fresh data
+resolveSameDraft2({
+  ok: true,
+  json: async () => ({
+    draft_id: 'draft_same_id_100',
+    type: 'linear',
+    settings: { teams: 12, rounds: 24 },
+    metadata: { name: 'LATEST SAME-ID INVOCATION 2', type: 'linear' },
+  }),
+});
+
+await samePromise2;
+
+eq(
+  global.state.settings.leagueName,
+  'LATEST SAME-ID INVOCATION 2',
+  'Latest invocation with same draft ID successfully applied leagueName',
+);
+eq(global.state.settings.teams, 12, 'Latest invocation applied teams=12');
+eq(global.state.settings.mode, 'linear', 'Latest invocation applied mode=linear');
+
+// Test 8H: Successful current import exact name/team/mode and storage
+global.switchLeague(resA.id);
+domElements.sync_sleeper_draft_id.value = 'draft_final_clean';
+domElements.sync_sleeper_username.value = 'DougC95';
+
+global.fetch = async (url) => {
+  if (url.includes('/draft/')) {
+    return {
+      ok: true,
+      json: async () => ({
+        draft_id: 'draft_final_clean',
+        league_id: 'sleeper_clean_league',
+        type: '3rr',
+        settings: { teams: 14, rounds: 22, reversal_round: 3 },
+        metadata: { name: 'Championship 3RR 2026', type: '3rr' },
+        draft_order: { u_doug: 3, u_other: 1 },
+      }),
+    };
+  }
+  if (url.includes('/users')) {
+    return {
+      ok: true,
+      json: async () => [
+        { user_id: 'u_doug', display_name: 'DougC95', metadata: { team_name: 'Doug Dynasty' } },
+        { user_id: 'u_other', display_name: 'OtherManager', metadata: { team_name: 'Other Team' } },
+      ],
+    };
+  }
+  throw new Error(`Unexpected URL: ${url}`);
+};
+
+await global.importSleeperLeague();
+
+eq(global.state.settings.leagueName, 'Championship 3RR 2026', 'Exact imported league name');
+eq(global.state.settings.teams, 14, 'Exact imported teams count 14');
+eq(global.state.settings.mode, '3rr', 'Exact imported mode 3rr');
+eq(global.state.settings.slot, 3, 'Exact user slot 3 resolved');
+
+const cleanStored = JSON.parse(global.localStorage.getItem(global.LEAGUE_STORE_PREFIX + resA.id));
+eq(
+  cleanStored.settings.leagueName,
+  'Championship 3RR 2026',
+  'Persisted storage has imported leagueName',
+);
+eq(cleanStored.settings.teams, 14, 'Persisted storage has imported teams');
+eq(cleanStored.settings.mode, '3rr', 'Persisted storage has imported mode');
+eq(cleanStored.settings.slot, 3, 'Persisted storage has imported slot');
 const success = finishSuite('Sleeper Sync Disconnect & Key Removal');
 process.exit(success ? 0 : 1);

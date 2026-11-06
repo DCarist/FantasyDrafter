@@ -4530,17 +4530,17 @@
     if (suppliedSwid) s.espnSwid = suppliedSwid;
     if (suppliedS2) s.espnS2 = suppliedS2;
 
-    if ($('setup_roster_qb') && $('setup_roster_qb').value !== '') {
+    if ($('setup_roster_qb')) {
       s.rosterSlots = {
         qb: Math.max(0, parseInt($('setup_roster_qb').value, 10) || 0),
-        rb: Math.max(0, parseInt($('setup_roster_rb').value, 10) || 0),
-        wr: Math.max(0, parseInt($('setup_roster_wr').value, 10) || 0),
-        te: Math.max(0, parseInt($('setup_roster_te').value, 10) || 0),
-        flex: Math.max(0, parseInt($('setup_roster_flex').value, 10) || 0),
-        superflex: Math.max(0, parseInt($('setup_roster_superflex').value, 10) || 0),
-        k: Math.max(0, parseInt($('setup_roster_k').value, 10) || 0),
-        dst: Math.max(0, parseInt($('setup_roster_dst').value, 10) || 0),
-        bench: Math.max(0, parseInt($('setup_roster_bench').value, 10) || 0),
+        rb: Math.max(0, parseInt($('setup_roster_rb')?.value, 10) || 0),
+        wr: Math.max(0, parseInt($('setup_roster_wr')?.value, 10) || 0),
+        te: Math.max(0, parseInt($('setup_roster_te')?.value, 10) || 0),
+        flex: Math.max(0, parseInt($('setup_roster_flex')?.value, 10) || 0),
+        superflex: Math.max(0, parseInt($('setup_roster_superflex')?.value, 10) || 0),
+        k: Math.max(0, parseInt($('setup_roster_k')?.value, 10) || 0),
+        dst: Math.max(0, parseInt($('setup_roster_dst')?.value, 10) || 0),
+        bench: Math.max(0, parseInt($('setup_roster_bench')?.value, 10) || 0),
       };
       const starters =
         s.rosterSlots.qb +

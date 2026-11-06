@@ -3571,6 +3571,7 @@ server.log_event = lambda *args, **kwargs: None
 def invoke_refresh(method="POST"):
     handler = server.SyncRelayHandler.__new__(server.SyncRelayHandler)
     handler.client_address = ("127.0.0.1", 54321)
+    handler.server = SimpleNamespace(server_port=8000, server_address=("127.0.0.1", 8000))
     from email.message import EmailMessage
     req_headers = EmailMessage()
     req_headers["Host"] = "127.0.0.1:8000"
@@ -3702,7 +3703,7 @@ def run_post():
     post_out["body"] = bd
 
 def run_get():
-    st, hd, bd = invoke_refresh("GET")
+    st, hd, bd = invoke_refresh("POST")
     get_out["status"] = st
     get_out["body"] = bd
 
@@ -3758,7 +3759,7 @@ def part_run_post():
     part_post_out["body"] = bd
 
 def part_run_get():
-    st, hd, bd = invoke_refresh("GET")
+    st, hd, bd = invoke_refresh("POST")
     part_get_out["status"] = st
     part_get_out["body"] = bd
 
@@ -4495,6 +4496,51 @@ espn_lg_empty_dst = {
     }
 }
 espn_score_empty_dst = mgr.score_weekly_projection(espn_stats_dst, espn_lg_empty_dst, "DST")
+# R8: ESPN statId 104 fumble-return-TD abstains when positive weight, zero weight ignored
+espn_lg_td104_pos = {
+    "platform": "espn",
+    "settings": {
+        "scoring_settings": {
+            "scoringItems": [
+                {"statId": 104, "points": 6.0, "pointsOverrides": {}},
+            ]
+        }
+    }
+}
+espn_stats_pick_six = {"def_td": 1.0, "int": 1.0, "fum_rec": 0.0, "pts_std": 0.0}
+espn_score_td104_pos = mgr.score_weekly_projection(espn_stats_pick_six, espn_lg_td104_pos, "DST")
+
+espn_lg_td104_zero = {
+    "platform": "espn",
+    "settings": {
+        "scoring_settings": {
+            "scoringItems": [
+                {"statId": 104, "points": 0.0, "pointsOverrides": {}},
+                {"statId": 99, "points": 10.0, "pointsOverrides": {}},
+            ]
+        }
+    }
+}
+espn_stats_sack2 = {"sack": 2.0}
+espn_score_td104_zero_sack2 = mgr.score_weekly_projection(espn_stats_sack2, espn_lg_td104_zero, "DST")
+sl_lg_sack10_custom = {"platform": "sleeper", "settings": {"scoring_settings": {"sack": 10.0}}}
+sl_score_sack10_sack2 = mgr.score_weekly_projection(espn_stats_sack2, sl_lg_sack10_custom, "DST")
+
+# R11: Missing standard DST totals -> None for ESPN & Sleeper, explicit zero valid
+sl_std_lg = {"platform": "sleeper", "settings": {"scoring": "std"}}
+sl_score_four_sack_no_total = mgr.score_weekly_projection({"sack": 4.0}, sl_std_lg, "DST")
+sl_score_explicit_zero_total = mgr.score_weekly_projection({"pts_std": 0.0}, sl_std_lg, "DST")
+sl_score_explicit_zero_no_fallthrough = mgr.score_weekly_projection({"pts_std": 0.0, "pts_half_ppr": 8.0}, sl_std_lg, "DST")
+sl_score_half_fallback = mgr.score_weekly_projection({"pts_half_ppr": 7.5}, sl_std_lg, "DST")
+sl_score_invalid_total = mgr.score_weekly_projection({"pts_std": "nan_val"}, sl_std_lg, "DST")
+
+espn_std_lg = {"platform": "espn", "settings": {"scoring": "std"}}
+espn_score_four_sack_no_total = mgr.score_weekly_projection({"sack": 4.0}, espn_std_lg, "DST")
+espn_score_explicit_zero_total = mgr.score_weekly_projection({"pts_std": 0.0}, espn_std_lg, "DST")
+espn_score_explicit_zero_no_fallthrough = mgr.score_weekly_projection({"pts_std": 0.0, "pts_half_ppr": 8.0}, espn_std_lg, "DST")
+espn_score_half_fallback = mgr.score_weekly_projection({"pts_half_ppr": 7.5}, espn_std_lg, "DST")
+espn_score_invalid_total = mgr.score_weekly_projection({"pts_std": "nan_val"}, espn_std_lg, "DST")
+
 # ------------------------------------------------------------------------------
 # C5: Zero kicker weights
 # ------------------------------------------------------------------------------
@@ -4726,6 +4772,19 @@ print(json.dumps({
     "locked_card_is_locked": locked_card.get("is_locked") if locked_card else False,
     "unlocked_card_type": unlocked_card.get("type") if unlocked_card else None,
     "unlocked_card_bench_player": unlocked_card.get("bench_player") if unlocked_card else None,
+    "espn_score_td104_pos": espn_score_td104_pos,
+    "espn_score_td104_zero_sack2": espn_score_td104_zero_sack2,
+    "sl_score_sack10_sack2": sl_score_sack10_sack2,
+    "sl_score_four_sack_no_total": sl_score_four_sack_no_total,
+    "sl_score_explicit_zero_total": sl_score_explicit_zero_total,
+    "sl_score_explicit_zero_no_fallthrough": sl_score_explicit_zero_no_fallthrough,
+    "sl_score_half_fallback": sl_score_half_fallback,
+    "sl_score_invalid_total": sl_score_invalid_total,
+    "espn_score_four_sack_no_total": espn_score_four_sack_no_total,
+    "espn_score_explicit_zero_total": espn_score_explicit_zero_total,
+    "espn_score_explicit_zero_no_fallthrough": espn_score_explicit_zero_no_fallthrough,
+    "espn_score_half_fallback": espn_score_half_fallback,
+    "espn_score_invalid_total": espn_score_invalid_total,
 }))
 `;
 
@@ -4836,6 +4895,75 @@ print(json.dumps({
     'C4 Boundary: ESPN custom scoringItems with no representable DST rules abstains (never substitutes 6.0)',
   );
 
+  // R8 Assertions
+  eq(
+    p2Res.espn_score_td104_pos,
+    null,
+    'R8: ESPN statId 104 with positive weight abstains (returns null) for pick-six fixture',
+  );
+  eq(
+    p2Res.espn_score_td104_zero_sack2,
+    [20.0, 20.0, 20.0],
+    'R8: ESPN statId 104 with zero weight ignored and custom sack 10 scores 20.0',
+  );
+  eq(
+    p2Res.sl_score_sack10_sack2,
+    [20.0, 20.0, 20.0],
+    'R8: Sleeper custom sack 10 scores 20.0 for 2 sacks',
+  );
+
+  // R11 Assertions
+  eq(
+    p2Res.sl_score_four_sack_no_total,
+    null,
+    'R11: Sleeper standard DST with 4 sacks and no provider total returns null',
+  );
+  eq(
+    p2Res.sl_score_explicit_zero_total,
+    [0.0, 0.0, 0.0],
+    'R11: Sleeper explicit pts_std 0.0 scores [0.0, 0.0, 0.0]',
+  );
+  eq(
+    p2Res.sl_score_explicit_zero_no_fallthrough,
+    [0.0, 0.0, 0.0],
+    'R11: Sleeper explicit pts_std 0.0 does not fall through to pts_half_ppr',
+  );
+  eq(
+    p2Res.sl_score_half_fallback,
+    [7.5, 7.5, 7.5],
+    'R11: Sleeper standard DST falls back to pts_half_ppr when pts_std absent',
+  );
+  eq(
+    p2Res.sl_score_invalid_total,
+    null,
+    'R11: Sleeper standard DST with non-numeric total abstains',
+  );
+  eq(
+    p2Res.espn_score_four_sack_no_total,
+    null,
+    'R11: ESPN standard DST with 4 sacks and no provider total returns null',
+  );
+  eq(
+    p2Res.espn_score_explicit_zero_total,
+    [0.0, 0.0, 0.0],
+    'R11: ESPN explicit pts_std 0.0 scores [0.0, 0.0, 0.0]',
+  );
+  eq(
+    p2Res.espn_score_explicit_zero_no_fallthrough,
+    [0.0, 0.0, 0.0],
+    'R11: ESPN explicit pts_std 0.0 does not fall through to pts_half_ppr',
+  );
+  eq(
+    p2Res.espn_score_half_fallback,
+    [7.5, 7.5, 7.5],
+    'R11: ESPN standard DST falls back to pts_half_ppr when pts_std absent',
+  );
+  eq(
+    p2Res.espn_score_invalid_total,
+    null,
+    'R11: ESPN standard DST with non-numeric total abstains',
+  );
+
   // C5 Assertions
   eq(
     p2Res.sl_k_score_zero,
@@ -4902,6 +5030,402 @@ print(json.dumps({
   );
 } finally {
   cleanupP2Dir();
+}
+// ==============================================================================
+// R2: Incomplete Historical Participation (Startup Retry & Last-Good Preservation)
+// ==============================================================================
+const { dir: r2Dir, cleanup: cleanupR2Dir } = createTempFixture('fantasy-r2-');
+const R2_DB = join(r2Dir, 'r2.db');
+try {
+  const r2Script = `
+import json
+import os
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+db = os.environ["R2_DB"]
+mgr.init_db(db)
+
+# 1. Controlled metadata loader setup
+mgr._SLEEPER_PLAYERS_CACHE = {
+    "101": {"full_name": "Travis Kelce", "position": "TE", "team": "KC"}
+}
+mgr._SLEEPER_CACHE_ID = None
+mgr.load_sleeper_players_cache()
+
+# Seed complete historical Week 1 row with gp=1, 20.0 pts via real sync_nfl_weekly_stats
+w1_seed_feed = {
+    "101": {"gp": 1, "pts_ppr": 20.0}
+}
+class MockResp:
+    def __init__(self, data):
+        self.data = data
+    def read(self):
+        return json.dumps(self.data).encode("utf-8")
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        pass
+
+with patch.object(mgr.urllib.request, "urlopen", return_value=MockResp(w1_seed_feed)):
+    seed_res = mgr.sync_nfl_weekly_stats(season=2026, weeks=[1], db_path=db, current_week=2)
+
+# 2. At current Week 2, historical Week 1 feed is partial (missing gp)
+# Week 2 feed is complete
+w1_partial_feed = {
+    "101": {"pts_ppr": 20.0}
+}
+w2_complete_feed = {
+    "101": {"gp": 1, "pts_ppr": 18.0}
+}
+schedules_success = {
+    "ok": True, "cached": False, "fallback": False, "season": 2026,
+    "authoritative_weeks": [1, 2], "unavailable_weeks": []
+}
+
+import urllib.parse
+def mock_urlopen_partial(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/stats/nfl/regular/2026/1" in url:
+        return MockResp(w1_partial_feed)
+    if "/stats/nfl/regular/2026/2" in url:
+        return MockResp(w2_complete_feed)
+    raise OSError(f"Unhandled url: {url}")
+
+nfl_state_w2 = {"status": "ready", "season": "2026", "week": 2}
+
+with (
+    patch.object(mgr, "_fetch_nfl_state", return_value=nfl_state_w2),
+    patch.object(mgr, "sync_nfl_schedules", return_value=schedules_success),
+    patch.object(mgr.urllib.request, "urlopen", side_effect=mock_urlopen_partial),
+):
+    res_partial = mgr.refresh_nfl_data(season=2026, db_path=db, startup=True)
+
+conn = mgr.get_db_connection(db)
+w1_row = conn.execute("SELECT fantasy_pts_ppr FROM player_game_logs WHERE season=2026 AND week=1 AND player_id='101'").fetchone()
+w1_fresh = conn.execute("SELECT updated_at FROM nfl_refresh_state WHERE season=2026 AND source='historical_week:1'").fetchone()
+conn.close()
+
+# 3. Corrected transport: Week 1 has repaired gp=1 and updated pts=25.0
+w1_repaired_feed = {
+    "101": {"gp": 1, "pts_ppr": 25.0}
+}
+def mock_urlopen_repaired(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/stats/nfl/regular/2026/1" in url:
+        return MockResp(w1_repaired_feed)
+    if "/stats/nfl/regular/2026/2" in url:
+        return MockResp(w2_complete_feed)
+    raise OSError(f"Unhandled url: {url}")
+
+with (
+    patch.object(mgr, "_fetch_nfl_state", return_value=nfl_state_w2),
+    patch.object(mgr, "sync_nfl_schedules", return_value=schedules_success),
+    patch.object(mgr.urllib.request, "urlopen", side_effect=mock_urlopen_repaired),
+):
+    res_repaired = mgr.refresh_nfl_data(season=2026, db_path=db, startup=True)
+
+conn = mgr.get_db_connection(db)
+w1_repaired_row = conn.execute("SELECT fantasy_pts_ppr FROM player_game_logs WHERE season=2026 AND week=1 AND player_id='101'").fetchone()
+w1_fresh_repaired = conn.execute("SELECT updated_at FROM nfl_refresh_state WHERE season=2026 AND source='historical_week:1'").fetchone()
+conn.close()
+
+# 4. Mixed resolved and unresolved positive participants:
+w1_mixed_unresolved_pos = {
+    "101": {"gp": 1, "pts_ppr": 25.0},
+    "99999": {"gp": 1, "pts_ppr": 10.0}
+}
+def mock_urlopen_mixed(req, *args, **kwargs):
+    return MockResp(w1_mixed_unresolved_pos)
+
+with patch.object(mgr.urllib.request, "urlopen", side_effect=mock_urlopen_mixed):
+    res_mixed = mgr.sync_nfl_weekly_stats(season=2026, weeks=[1], db_path=db, current_week=2)
+
+# Unknown explicit nonparticipant (gp=0) is safely ignored:
+w1_mixed_unknown_zero = {
+    "101": {"gp": 1, "pts_ppr": 25.0},
+    "99999": {"gp": 0}
+}
+def mock_urlopen_zero_unknown(req, *args, **kwargs):
+    return MockResp(w1_mixed_unknown_zero)
+
+with patch.object(mgr.urllib.request, "urlopen", side_effect=mock_urlopen_zero_unknown):
+    res_unknown_zero = mgr.sync_nfl_weekly_stats(season=2026, weeks=[1], db_path=db, current_week=2)
+
+print(json.dumps({
+    "seed_ok": seed_res.get("ok"),
+    "partial_ok": res_partial.get("ok"),
+    "partial_failed_weeks": res_partial.get("failed_weeks"),
+    "partial_refreshed_weeks": res_partial.get("refreshed_weeks"),
+    "w1_row_pts_after_partial": w1_row["fantasy_pts_ppr"] if w1_row else None,
+    "w1_has_fresh_marker_after_partial": w1_fresh is not None,
+    "repaired_ok": res_repaired.get("ok"),
+    "repaired_refreshed_weeks": res_repaired.get("refreshed_weeks"),
+    "w1_row_pts_after_repair": w1_repaired_row["fantasy_pts_ppr"] if w1_repaired_row else None,
+    "w1_has_fresh_marker_after_repair": w1_fresh_repaired is not None,
+    "mixed_unresolved_ok": res_mixed.get("ok"),
+    "mixed_unresolved_failed": res_mixed.get("failed_weeks"),
+    "unknown_zero_ok": res_unknown_zero.get("ok"),
+    "unknown_zero_refreshed": res_unknown_zero.get("refreshed_weeks"),
+}))
+`;
+  const r2Res = runPythonJson(r2Script, { env: { R2_DB } });
+  eq(r2Res.seed_ok, true, 'R2: Seed historical week 1 completes via sync_nfl_weekly_stats');
+  eq(
+    r2Res.partial_ok,
+    false,
+    'R2: Partial historical week 1 with missing gp reports overall ok false',
+  );
+  eq(r2Res.partial_failed_weeks, [1], 'R2: Partial historical week 1 is listed in failed_weeks');
+  eq(r2Res.partial_refreshed_weeks, [2], 'R2: Only valid week 2 is listed in refreshed_weeks');
+  eq(
+    r2Res.w1_row_pts_after_partial,
+    20.0,
+    'R2: Last-good week 1 row preserved despite partial feed',
+  );
+  eq(
+    r2Res.w1_has_fresh_marker_after_partial,
+    false,
+    'R2: Partial historical week does not earn 7-day freshness marker in nfl_refresh_state',
+  );
+  eq(r2Res.repaired_ok, true, 'R2: Next startup with repaired feed completes successfully');
+  eq(r2Res.repaired_refreshed_weeks, [1, 2], 'R2: Repaired fetch includes and refreshes week 1');
+  eq(r2Res.w1_row_pts_after_repair, 25.0, 'R2: Repaired week 1 persists updated values');
+  eq(
+    r2Res.w1_has_fresh_marker_after_repair,
+    true,
+    'R2: Fully repaired historical week earns 7-day freshness marker in nfl_refresh_state',
+  );
+  eq(
+    r2Res.mixed_unresolved_ok,
+    false,
+    'R2: Historical week with unresolved positive participant rejected as incomplete',
+  );
+  eq(
+    r2Res.mixed_unresolved_failed,
+    [1],
+    'R2: Incomplete week with unresolved positive participant is failed',
+  );
+  eq(r2Res.unknown_zero_ok, true, 'R2: Unknown explicit nonparticipant (gp=0) is safely ignored');
+  eq(
+    r2Res.unknown_zero_refreshed,
+    [1],
+    'R2: Historical week with only unknown nonparticipants completes successfully',
+  );
+} finally {
+  cleanupR2Dir();
+}
+
+// ==============================================================================
+// R7: Schedule Dependency Recovery & Matchup Rejoin
+// ==============================================================================
+const { dir: r7Dir, cleanup: cleanupR7Dir } = createTempFixture('fantasy-r7-');
+const R7_DB = join(r7Dir, 'r7.db');
+try {
+  const r7Script = `
+import json
+import os
+import sys
+import urllib.parse
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+from scripts import espn_client as ec
+
+db = os.environ["R7_DB"]
+mgr.init_db(db)
+
+# Controlled metadata setup
+mgr._SLEEPER_PLAYERS_CACHE = {
+    "101": {"full_name": "Patrick Mahomes", "position": "QB", "team": "KC"}
+}
+mgr._SLEEPER_CACHE_ID = None
+mgr.load_sleeper_players_cache()
+
+weekly_stats_w1 = {"101": {"gp": 1, "pts_ppr": 28.0, "off_snp": 65.0, "tm_off_snp": 65.0}}
+weekly_stats_w2 = {"101": {"gp": 1, "pts_ppr": 22.0, "off_snp": 60.0, "tm_off_snp": 60.0}}
+
+class MockResp:
+    def __init__(self, data):
+        self.data = data
+    def read(self):
+        return json.dumps(self.data).encode("utf-8")
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        pass
+
+def mock_urlopen_cold(req, *args, **kwargs):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/stats/nfl/regular/2026/1" in url:
+        return MockResp(weekly_stats_w1)
+    if "/stats/nfl/regular/2026/2" in url:
+        return MockResp(weekly_stats_w2)
+    raise OSError(f"Unhandled url: {url}")
+
+def offline_scoreboard(*args, **kwargs):
+    raise OSError("ESPN scoreboard service unavailable")
+
+nfl_state_w2 = {"status": "ready", "season": "2026", "week": 2}
+
+# 1. Cold startup: scoreboards unavailable, weekly stats valid
+with (
+    patch.object(mgr, "_fetch_nfl_state", return_value=nfl_state_w2),
+    patch.object(ec, "fetch_espn_json", side_effect=offline_scoreboard),
+    patch.object(mgr.urllib.request, "urlopen", side_effect=mock_urlopen_cold),
+):
+    first_res = mgr.refresh_nfl_data(season=2026, db_path=db, startup=True)
+
+conn = mgr.get_db_connection(db)
+row_w1_initial = conn.execute("SELECT opp, home_away, game_result, updated_at FROM player_game_logs WHERE season=2026 AND week=1 AND player_id='101'").fetchone()
+initial_w1_opp = row_w1_initial["opp"]
+initial_w1_updated_at = row_w1_initial["updated_at"]
+
+bal_def_initial = conn.execute("SELECT rank, points_allowed_avg FROM defensive_rankings WHERE season=2026 AND team='BAL' AND pos='QB'").fetchone()
+conn.close()
+
+def make_event(h_team, a_team, h_score, a_score, is_final=True):
+    return {
+        "date": "2026-09-10T20:20Z",
+        "competitions": [{
+            "competitors": [
+                {"homeAway": "home", "winner": h_score > a_score, "score": str(h_score), "team": {"abbreviation": h_team}},
+                {"homeAway": "away", "winner": a_score > h_score, "score": str(a_score), "team": {"abbreviation": a_team}},
+            ],
+            "venue": {"fullName": "Arrowhead Stadium", "surface": "Grass"},
+            "broadcasts": [{"names": ["NBC"]}],
+            "odds": [{"details": "KC -3.0", "overUnder": 46.5}],
+            "status": {"type": {"completed": is_final, "detail": "Final"}}
+        }],
+        "status": {"type": {"completed": is_final, "detail": "Final"}}
+    }
+
+w1_events = [make_event("KC", "BAL", 27, 20)]
+w2_events = [make_event("KC", "CIN", 26, 25)]
+
+def recovered_scoreboard(url, *args, **kwargs):
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    w_num = int(qs.get("week", ["0"])[0])
+    if w_num == 1:
+        return {"events": w1_events}
+    if w_num == 2:
+        return {"events": w2_events}
+    return {"events": []}
+
+# 2. Second startup: scoreboards recovered.
+# W1 is fresh in nfl_refresh_state, so startup only requests weekly [2].
+# sync_nfl_schedules locally rejoins W1 and W2 in player_game_logs.
+with (
+    patch.object(mgr, "_fetch_nfl_state", return_value=nfl_state_w2),
+    patch.object(ec, "fetch_espn_json", side_effect=recovered_scoreboard),
+    patch.object(mgr.urllib.request, "urlopen", side_effect=mock_urlopen_cold),
+):
+    second_res = mgr.refresh_nfl_data(season=2026, db_path=db, startup=True)
+
+conn = mgr.get_db_connection(db)
+row_w1_rejoined = conn.execute("SELECT opp, home_away, game_result, updated_at, fantasy_pts_ppr FROM player_game_logs WHERE season=2026 AND week=1 AND player_id='101'").fetchone()
+row_w2_rejoined = conn.execute("SELECT opp, home_away, game_result FROM player_game_logs WHERE season=2026 AND week=2 AND player_id='101'").fetchone()
+bal_def_rejoined = conn.execute("SELECT rank, points_allowed_avg FROM defensive_rankings WHERE season=2026 AND team='BAL' AND pos='QB'").fetchone()
+
+# Dossier inspection using real player_name and real signature (no season arg)
+dossier_res = mgr.get_player_details("Patrick Mahomes", db_path=db)
+conn.close()
+
+# 3. Partial scoreboard omission test:
+# Week 1 returns events, but Week 2 is unavailable / omitted.
+# Authoritative rejoin of Week 1 MUST NOT erase previously joined Week 2 (KC vs CIN).
+def partial_omitted_scoreboard(url, *args, **kwargs):
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    w_num = int(qs.get("week", ["0"])[0])
+    if w_num == 1:
+        return {"events": w1_events}
+    return {"events": []}
+
+with patch.object(ec, "fetch_espn_json", side_effect=partial_omitted_scoreboard):
+    omitted_res = mgr.sync_nfl_schedules(season=2026, db_path=db)
+
+conn = mgr.get_db_connection(db)
+row_w2_after_omission = conn.execute("SELECT opp, home_away, game_result FROM player_game_logs WHERE season=2026 AND week=2 AND player_id='101'").fetchone()
+conn.close()
+
+print(json.dumps({
+    "initial_w1_opp": initial_w1_opp,
+    "initial_bal_def_avg": bal_def_initial["points_allowed_avg"] if bal_def_initial else None,
+    "second_requested_weeks": second_res.get("requested_weeks"),
+    "rejoined_w1_opp": row_w1_rejoined["opp"] if row_w1_rejoined else None,
+    "rejoined_w1_home_away": row_w1_rejoined["home_away"] if row_w1_rejoined else None,
+    "rejoined_w1_result": row_w1_rejoined["game_result"] if row_w1_rejoined else None,
+    "rejoined_w1_pts": row_w1_rejoined["fantasy_pts_ppr"] if row_w1_rejoined else None,
+    "freshness_timestamp_preserved": row_w1_rejoined["updated_at"] == initial_w1_updated_at if row_w1_rejoined else False,
+    "bal_def_recalculated": bal_def_rejoined["points_allowed_avg"] if bal_def_rejoined else None,
+    "dossier_w1_opp": next((g["opp"] for g in dossier_res.get("game_logs", []) if g["week"] == 1), None),
+    "dossier_w1_result": next((g["game_result"] for g in dossier_res.get("game_logs", []) if g["week"] == 1), None),
+    "rejoined_w2_opp_before_omission": row_w2_rejoined["opp"] if row_w2_rejoined else None,
+    "w2_opp_after_omission": row_w2_after_omission["opp"] if row_w2_after_omission else None,
+    "w2_result_after_omission": row_w2_after_omission["game_result"] if row_w2_after_omission else None,
+}))
+`;
+  const r7Res = runPythonJson(r7Script, { env: { R7_DB } });
+  eq(
+    r7Res.initial_w1_opp,
+    'TBD',
+    'R7: Initial cold run with unavailable scoreboard stores TBD opponent',
+  );
+  eq(
+    r7Res.initial_bal_def_avg,
+    20.0,
+    'R7: Initial defensive rankings have default 20.0 avg when games are TBD',
+  );
+  eq(
+    r7Res.second_requested_weeks,
+    [2],
+    'R7: Warm second startup requests only week 2 (retains bounded weekly cadence)',
+  );
+  eq(
+    r7Res.rejoined_w1_opp,
+    'BAL',
+    'R7: Authoritative scoreboard sync rejoins week 1 opponent BAL in player_game_logs',
+  );
+  eq(r7Res.rejoined_w1_home_away, 'home', 'R7: Rejoined week 1 records home venue');
+  eq(r7Res.rejoined_w1_result, 'W 27-20', 'R7: Rejoined week 1 records game result W 27-20');
+  eq(r7Res.rejoined_w1_pts, 28.0, 'R7: Local rejoin preserves fantasy points intact');
+  eq(
+    r7Res.freshness_timestamp_preserved,
+    true,
+    'R7: Local rejoin preserves stats freshness timestamp updated_at without refetching W1',
+  );
+  eq(
+    r7Res.bal_def_recalculated,
+    28.0,
+    'R7: Defensive rankings recalculated using rejoined opponent stats (28.0 avg against BAL)',
+  );
+  eq(
+    r7Res.dossier_w1_opp,
+    'BAL',
+    'R7: Player details dossier returns repaired opponent BAL for week 1',
+  );
+  eq(
+    r7Res.dossier_w1_result,
+    'W 27-20',
+    'R7: Player details dossier returns repaired result W 27-20',
+  );
+  eq(r7Res.rejoined_w2_opp_before_omission, 'CIN', 'R7: Week 2 joined opponent is CIN');
+  eq(
+    r7Res.w2_opp_after_omission,
+    'CIN',
+    'R7: Partial scoreboard omission preserves previously joined week 2 opponent CIN',
+  );
+  eq(
+    r7Res.w2_result_after_omission,
+    'W 26-25',
+    'R7: Partial scoreboard omission preserves previously joined week 2 result',
+  );
+} finally {
+  cleanupR7Dir();
 }
 const success = finishSuite('In-Season Roster Management & Multi-League Engine');
 if (!success) {

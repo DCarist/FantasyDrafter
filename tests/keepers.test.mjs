@@ -561,6 +561,21 @@ mockElements.setup_team_count = { value: '10' };
 mockElements.setup_mode_select = { value: '3rr' };
 mockElements.setup_max_keepers = { value: '3' };
 mockElements.setup_rounds_count = { value: '18' };
+// The rendered setup form includes roster controls; seven starters plus eleven
+// bench slots produce the displayed eighteen rounds.
+for (const [slot, count] of Object.entries({
+  qb: 1,
+  rb: 2,
+  wr: 2,
+  te: 1,
+  flex: 1,
+  superflex: 0,
+  k: 0,
+  dst: 0,
+  bench: 11,
+})) {
+  mockElements[`setup_roster_${slot}`] = { value: String(count) };
+}
 mockGlobal.openKeepersModal();
 
 eq(mockGlobal.state.settings.teams, 10, 'openKeepersModal syncs teams from DOM');
@@ -995,6 +1010,152 @@ eq(
   'pendingDataRefreshToast flag was cleared from sessionStorage',
 );
 
+// --- 6. R6: Blank QB Roster Capture Across Save & Refresh ---
+let r6PostedPayload = null;
+const origFetchR6 = mockGlobal.fetch;
+mockGlobal.fetch = async (url, opts) => {
+  if (url === '/api/manager/leagues/add') {
+    r6PostedPayload = JSON.parse(opts.body);
+    return { ok: true, json: async () => ({ ok: true }) };
+  }
+  if (url === '/api/data/refresh') {
+    return {
+      ok: true,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ ok: true, message: 'Refreshed' }),
+    };
+  }
+  return origFetchR6(url, opts);
+};
+context.fetch = mockGlobal.fetch;
+
+// Setup mock DOM inputs with blank QB input and modified WR/bench
+mockElements.setup_team_count = { value: '12' };
+mockElements.setup_league_name = { value: 'Zero QB Test League' };
+mockElements.setup_roster_qb = { value: '' }; // blank QB input
+mockElements.setup_roster_rb = { value: '2' };
+mockElements.setup_roster_wr = { value: '3' };
+mockElements.setup_roster_te = { value: '1' };
+mockElements.setup_roster_flex = { value: '3' };
+mockElements.setup_roster_superflex = { value: '1' };
+mockElements.setup_roster_k = { value: '0' };
+mockElements.setup_roster_dst = { value: '0' };
+mockElements.setup_roster_bench = { value: '7' };
+mockElements.setup_platform_select = { value: 'manual' };
+mockElements.setup_espn_swid = { value: '' };
+mockElements.setup_espn_s2 = { value: '' };
+// Initial settings prior to save
+mockGlobal.state.settings = {
+  leagueName: 'Old League',
+  teams: 12,
+  rounds: 25,
+  slot: 1,
+  teamNames: ['Team 1', 'Team 2'],
+  maxKeepers: 2,
+  mode: 'snake',
+  platform: 'manual',
+  rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 3, superflex: 1, k: 0, dst: 0, bench: 15 },
+};
+
+// 6A. saveLeagueSetup captures roster inputs with blank QB as 0 and preserves WR3/bench7
+r6PostedPayload = null;
+savedCalled = false;
+mockGlobal.saveLeagueSetup();
+
+eq(mockGlobal.state.settings.rosterSlots.qb, 0, 'Blank QB parses as 0 on saveLeagueSetup');
+eq(
+  mockGlobal.state.settings.rosterSlots.wr,
+  3,
+  'Edited WR 3 survives saveLeagueSetup with blank QB',
+);
+eq(
+  mockGlobal.state.settings.rosterSlots.bench,
+  7,
+  'Edited bench 7 survives saveLeagueSetup with blank QB',
+);
+eq(mockGlobal.state.settings.rosterSlots.rb, 2, 'Unchanged RB 2 preserved on saveLeagueSetup');
+eq(mockGlobal.state.settings.rosterSlots.te, 1, 'Unchanged TE 1 preserved on saveLeagueSetup');
+eq(mockGlobal.state.settings.rosterSlots.flex, 3, 'Unchanged FLEX 3 preserved on saveLeagueSetup');
+eq(
+  mockGlobal.state.settings.rosterSlots.superflex,
+  1,
+  'Unchanged Superflex 1 preserved on saveLeagueSetup',
+);
+eq(mockGlobal.state.settings.rosterSlots.k, 0, 'Unchanged K 0 preserved on saveLeagueSetup');
+eq(mockGlobal.state.settings.rosterSlots.dst, 0, 'Unchanged DST 0 preserved on saveLeagueSetup');
+eq(
+  mockGlobal.state.settings.rounds,
+  17,
+  'Exact rounds (10 starters + 7 bench = 17) preserved on saveLeagueSetup',
+);
+
+assert(r6PostedPayload != null, 'saveLeagueSetup posted HTTP payload');
+eq(r6PostedPayload.settings.rosterSlots.qb, 0, 'HTTP payload rosterSlots.qb is 0');
+eq(r6PostedPayload.settings.rosterSlots.wr, 3, 'HTTP payload rosterSlots.wr is 3');
+eq(r6PostedPayload.settings.rosterSlots.bench, 7, 'HTTP payload rosterSlots.bench is 7');
+eq(
+  r6PostedPayload.draft_state.settings.rosterSlots.qb,
+  0,
+  'draft_state payload rosterSlots.qb is 0',
+);
+eq(r6PostedPayload.draft_state.settings.rounds, 17, 'draft_state payload rounds is 17');
+eq(
+  r6PostedPayload.settings.espnSwid,
+  undefined,
+  'Blank ESPN SWID omitted from HTTP payload with blank QB',
+);
+eq(
+  r6PostedPayload.settings.espnS2,
+  undefined,
+  'Blank ESPN S2 omitted from HTTP payload with blank QB',
+);
+
+// 6B. triggerDataRefresh captures roster inputs with blank QB as 0 and preserves WR3/bench7
+mockGlobal.state.settings.rosterSlots = {
+  qb: 1,
+  rb: 2,
+  wr: 2,
+  te: 1,
+  flex: 3,
+  superflex: 1,
+  k: 0,
+  dst: 0,
+  bench: 15,
+};
+mockGlobal.state.settings.rounds = 25;
+savedCalled = false;
+
+await mockGlobal.triggerDataRefresh(mockRefreshBtn);
+
+eq(mockGlobal.state.settings.rosterSlots.qb, 0, 'Blank QB parses as 0 across triggerDataRefresh');
+eq(
+  mockGlobal.state.settings.rosterSlots.wr,
+  3,
+  'Edited WR 3 survives triggerDataRefresh with blank QB',
+);
+eq(
+  mockGlobal.state.settings.rosterSlots.bench,
+  7,
+  'Edited bench 7 survives triggerDataRefresh with blank QB',
+);
+eq(mockGlobal.state.settings.rounds, 17, 'Exact rounds 17 preserved across triggerDataRefresh');
+assert(savedCalled, 'global.save() called prior to refresh fetch');
+
+// 6C. Explicit zero semantics: value = '0'
+mockElements.setup_roster_qb.value = '0';
+mockGlobal.saveLeagueSetup();
+eq(mockGlobal.state.settings.rosterSlots.qb, 0, 'Explicit zero QB parses as 0 on saveLeagueSetup');
+eq(mockGlobal.state.settings.rounds, 17, 'Exact rounds preserved with explicit zero QB');
+
+// 6D. Credential capture preserved when explicit secrets are entered
+mockElements.setup_espn_swid.value = '{SECRET-SWID-R6}';
+mockElements.setup_espn_s2.value = 'SECRET-S2-R6';
+mockGlobal.saveLeagueSetup();
+eq(r6PostedPayload.settings.espnSwid, '{SECRET-SWID-R6}', 'Explicit SWID included in HTTP payload');
+eq(r6PostedPayload.settings.espnS2, 'SECRET-S2-R6', 'Explicit S2 included in HTTP payload');
+
+mockGlobal.fetch = origFetchR6;
+context.fetch = origFetchR6;
 const success = finishSuite('Keepers & Pre-Drafted Players');
 if (!success) {
   process.exit(1);

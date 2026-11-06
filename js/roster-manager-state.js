@@ -387,15 +387,23 @@ if (typeof window !== 'undefined' && !window.global) {
       if (!inSeasonState.activeLeagueId) {
         inSeasonState.rosterData = null;
         inSeasonState.powerRankings = null;
-      } else if (hadActiveId !== inSeasonState.activeLeagueId) {
+      } else {
         if (
           inSeasonState.rosterData &&
           inSeasonState.rosterData.league_id !== inSeasonState.activeLeagueId
         ) {
           inSeasonState.rosterData = null;
         }
-        inSeasonState.powerRankings =
-          inSeasonState.powerRankingsByLeague?.[inSeasonState.activeLeagueId] || null;
+        if (
+          inSeasonState.powerRankings?.league_id &&
+          inSeasonState.powerRankings.league_id !== inSeasonState.activeLeagueId
+        ) {
+          inSeasonState.powerRankings =
+            inSeasonState.powerRankingsByLeague?.[inSeasonState.activeLeagueId] || null;
+        } else if (hadActiveId !== inSeasonState.activeLeagueId) {
+          inSeasonState.powerRankings =
+            inSeasonState.powerRankingsByLeague?.[inSeasonState.activeLeagueId] || null;
+        }
       }
       if (
         inSeasonState.powerRankingsByLeague &&
@@ -1592,15 +1600,24 @@ if (typeof window !== 'undefined' && !window.global) {
 
         // Load data corresponding to the view
         if (viewName === 'team') {
-          if (!inSeasonState.activeLeagueId || !inSeasonState.leagues?.length) {
+          const hasValidActive = Boolean(
+            inSeasonState.activeLeagueId &&
+              inSeasonState.leagues?.some((l) => l.id === inSeasonState.activeLeagueId),
+          );
+          if (!hasValidActive) {
             const doFetchLeagues = global.inSeasonManager?.fetchLeagues || fetchLeagues;
             await doFetchLeagues();
             if (thisSession !== viewSessionId || inSeasonState.currentView !== 'team') {
               return;
             }
           }
-          const doFetchTeam = global.inSeasonManager?.fetchTeamView || fetchTeamView;
-          await doFetchTeam();
+          if (
+            inSeasonState.activeLeagueId &&
+            inSeasonState.leagues?.some((l) => l.id === inSeasonState.activeLeagueId)
+          ) {
+            const doFetchTeam = global.inSeasonManager?.fetchTeamView || fetchTeamView;
+            await doFetchTeam();
+          }
         } else if (viewName === 'leagues') {
           const doFetchLeagues = global.inSeasonManager?.fetchLeagues || fetchLeagues;
           await doFetchLeagues();
@@ -1639,15 +1656,25 @@ if (typeof window !== 'undefined' && !window.global) {
           await fetchWaivers();
           if (thisSession !== viewSessionId || inSeasonState.currentView !== 'waivers') return;
         } else if (viewName === 'rankings') {
-          if (!inSeasonState.activeLeagueId || !inSeasonState.leagues?.length) {
+          const hasValidActive = Boolean(
+            inSeasonState.activeLeagueId &&
+              inSeasonState.leagues?.some((l) => l.id === inSeasonState.activeLeagueId),
+          );
+          if (!hasValidActive) {
             const doFetchLeagues = global.inSeasonManager?.fetchLeagues || fetchLeagues;
             await doFetchLeagues();
             if (thisSession !== viewSessionId || inSeasonState.currentView !== 'rankings') {
               return;
             }
           }
-          const doFetchRankings = global.inSeasonManager?.fetchPowerRankings || fetchPowerRankings;
-          await doFetchRankings();
+          if (
+            inSeasonState.activeLeagueId &&
+            inSeasonState.leagues?.some((l) => l.id === inSeasonState.activeLeagueId)
+          ) {
+            const doFetchRankings =
+              global.inSeasonManager?.fetchPowerRankings || fetchPowerRankings;
+            await doFetchRankings();
+          }
         }
 
         if (thisSession !== viewSessionId || inSeasonState.currentView !== viewName) {

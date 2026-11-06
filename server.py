@@ -556,6 +556,9 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Content-Type", "image/svg+xml")
             self.end_headers()
             return
+        if urllib.parse.urlparse(self.path).path == "/api/data/refresh":
+            self.handle_data_refresh()
+            return
         if self.path.startswith("/api/manager/"):
             if self.path != "/api/manager/status" and not self.is_same_origin_loopback():
                 self.send_error(403, "Forbidden")
@@ -574,10 +577,9 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
     def do_OPTIONS(self):
         parsed = urllib.parse.urlparse(self.path)
         if (
-            parsed.path.startswith("/api/manager/")
-            and parsed.path != "/api/manager/status"
-            and not self.is_same_origin_loopback()
-        ):
+            (parsed.path.startswith("/api/manager/") and parsed.path != "/api/manager/status")
+            or parsed.path == "/api/data/refresh"
+        ) and not self.is_same_origin_loopback():
             self.send_response(403)
             self.end_headers()
             return
@@ -590,7 +592,7 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_manager_post()
             return
 
-        if self.path == "/api/data/refresh" or self.path.startswith("/api/data/refresh"):
+        if urllib.parse.urlparse(self.path).path == "/api/data/refresh":
             self.handle_data_refresh()
             return
 
@@ -1045,7 +1047,7 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_manager_get()
             return
 
-        if self.path == "/api/data/refresh" or self.path.startswith("/api/data/refresh"):
+        if urllib.parse.urlparse(self.path).path == "/api/data/refresh":
             self.handle_data_refresh()
             return
 
@@ -1054,6 +1056,15 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
 
     def handle_data_refresh(self):
         global current_data_refresh_op
+        if not self.is_same_origin_loopback():
+            self.send_error(403, "Forbidden: data refresh requires same-origin loopback access")
+            return
+        if self.command != "POST":
+            self.send_response(405)
+            self.send_header("Allow", "POST")
+            self.end_headers()
+            return
+
         with data_refresh_lock:
             op = current_data_refresh_op
             is_owner = False

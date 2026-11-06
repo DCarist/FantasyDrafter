@@ -1161,6 +1161,21 @@ def _get_setting_weight(settings_dict: dict[str, Any], key: str, default: float)
         return default
 
 
+def _extract_standard_dst_points(stats: dict[str, Any]) -> tuple[float, float, float] | None:
+    for key in ("pts_std", "pts_half_ppr"):
+        if key in stats and stats[key] is not None:
+            val = stats[key]
+            try:
+                num = float(val)
+                if math.isfinite(num):
+                    r = round(num, 2)
+                    return (r, r, r)
+                return None
+            except (ValueError, TypeError):
+                return None
+    return None
+
+
 def score_weekly_projection(
     stats: dict[str, Any] | None,
     league: dict[str, Any] | None,
@@ -1337,11 +1352,7 @@ def score_weekly_projection(
                 "safe": "safe",
             }
             if not has_custom_settings:
-                d_pts = float(stats.get("pts_std", 0.0) or stats.get("pts_half_ppr", 0.0) or 0.0)
-                if math.isfinite(d_pts):
-                    d_round = round(d_pts, 2)
-                    return (d_round, d_round, d_round)
-                return None
+                return _extract_standard_dst_points(stats)
 
             configured_dst_rules: dict[str, float] = {}
             for k, w in raw_scoring_settings.items():
@@ -1579,7 +1590,6 @@ def score_weekly_projection(
                 99: "sack",
                 95: "int",
                 96: "fum_rec",
-                104: "def_td",
                 97: "blk_kick",
                 98: "safe",
             }
@@ -1588,11 +1598,7 @@ def score_weekly_projection(
             )
             has_custom_espn = isinstance(raw_scoring_items, list) and len(raw_scoring_items) > 0
             if not has_custom_espn:
-                d_pts = float(stats.get("pts_std", 0.0) or stats.get("pts_half_ppr", 0.0) or 0.0)
-                if math.isfinite(d_pts):
-                    d_round = round(d_pts, 2)
-                    return (d_round, d_round, d_round)
-                return None
+                return _extract_standard_dst_points(stats)
 
             configured_espn_dst_rules: dict[str, float] = {}
             for item in raw_scoring_items:
@@ -7331,6 +7337,7 @@ def sync_nfl_schedules(season: int = 2026, db_path: str = DB_PATH) -> dict[str, 
             unavailable_weeks.append(w)
             continue
     try:
+        rejoined_logs = 0
         with conn:
             for t in NFL_ALL_TEAMS:
                 sched_list: list[dict[str, Any]] = []
@@ -7366,6 +7373,28 @@ def sync_nfl_schedules(season: int = 2026, db_path: str = DB_PATH) -> dict[str, 
                     """,
                     (season, t, json.dumps(sched_list), now_iso),
                 )
+
+            # Rejoin denormalized matchup fields in player_game_logs for newly authoritative games
+            for t, w_games in updated_team_games.items():
+                for w, g in w_games.items():
+                    new_opp = g.get("opponent") or ""
+                    new_ha = g.get("home_away") or ""
+                    new_res = g.get("result") or ""
+                    if not new_opp or new_opp == "TBD":
+                        continue
+                    cur = conn.execute(
+                        """
+                        UPDATE player_game_logs
+                        SET opp = ?, home_away = ?, game_result = ?
+                        WHERE season = ? AND team = ? AND week = ?
+                          AND (opp != ? OR opp IS NULL OR home_away != ? OR home_away IS NULL OR game_result != ? OR game_result IS NULL)
+                        """,
+                        (new_opp, new_ha, new_res, season, t, w, new_opp, new_ha, new_res),
+                    )
+                    rejoined_logs += cur.rowcount
+
+        if rejoined_logs > 0:
+            calculate_defensive_rankings(season=season, db_path=db_path)
 
         has_cached_prior = len(existing_schedules) > 0
         all_authoritative = len(unavailable_weeks) == 0
@@ -7597,13 +7626,12 @@ def sync_nfl_weekly_stats(
         retained_last_good = False
 
         for w in weeks:
-            w_had_prior_rows = (
-                conn.execute(
-                    "SELECT count(*) as cnt FROM player_game_logs WHERE season=? AND week=?",
-                    (season, w),
-                ).fetchone()["cnt"]
-                > 0
-            )
+            existing_rows = conn.execute(
+                "SELECT player_id, stats_json, opp, home_away, game_result FROM player_game_logs WHERE season=? AND week=?",
+                (season, w),
+            ).fetchall()
+            existing_map = {str(r["player_id"]): r for r in existing_rows}
+            w_had_prior_rows = len(existing_rows) > 0
 
             url = f"https://api.sleeper.app/v1/stats/nfl/regular/{season}/{w}"
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -7663,79 +7691,97 @@ def sync_nfl_weekly_stats(
             eligible_rows = []
             explicit_nonparticipant_pids = set()
             has_resolved_identity = False
+            has_partial_known_record = False
+            has_unresolved_positive_or_missing = False
+
+            is_current_week = current_week is not None and w == current_week
+            is_historical = not is_current_week
 
             for pid, s in stats_data.items():
                 pid_str = str(pid)
                 pinfo = sleeper_players.get(pid_str)
-                if not pinfo:
-                    continue
 
-                resolved = _resolve_sleeper_player_identity(pinfo, pid_str)
-                if not resolved:
-                    continue
-                pname, pos, team = resolved
-                has_resolved_identity = True
-
+                resolved = _resolve_sleeper_player_identity(pinfo, pid_str) if pinfo else None
                 raw_gp = s.get("gp")
-                if raw_gp is not None and _is_finite_number(raw_gp):
-                    gp_val = float(raw_gp)
-                    if gp_val > 0.0:
-                        matchup = team_week_matchup.get((team or "", w), {})
-                        opp = matchup.get("opponent") or ""
-                        home_away = matchup.get("home_away") or ""
-                        game_result = matchup.get("result", "")
+                has_finite_gp = raw_gp is not None and _is_finite_number(raw_gp)
 
-                        pts_ppr = float(s.get("pts_ppr") or 0.0)
-                        pts_half = float(s.get("pts_half_ppr") or 0.0)
-                        pts_std = float(s.get("pts_std") or 0.0)
+                if resolved:
+                    pname, pos, team = resolved
+                    has_resolved_identity = True
 
-                        off_snp = float(s.get("off_snp") or 0.0)
-                        tm_off_snp = float(s.get("tm_off_snp") or 0.0)
-                        snap_pct = (
-                            round((off_snp / tm_off_snp * 100.0), 1) if tm_off_snp > 0.0 else 0.0
-                        )
+                    if has_finite_gp:
+                        gp_val = float(raw_gp)
+                        if gp_val > 0.0:
+                            matchup = team_week_matchup.get((team or "", w), {})
+                            opp = matchup.get("opponent") or ""
+                            home_away = matchup.get("home_away") or ""
+                            game_result = matchup.get("result", "")
 
-                        pos_rank = (
-                            s.get("pos_rank_ppr")
-                            or s.get("pos_rank_half_ppr")
-                            or s.get("pos_rank_std")
-                        )
-                        pos_rank_int: int | None = None
-                        if pos_rank is not None:
-                            try:
-                                pr_f = float(pos_rank)
-                                if math.isfinite(pr_f) and pr_f.is_integer() and int(pr_f) >= 1:
-                                    pos_rank_int = int(pr_f)
-                            except (ValueError, TypeError, OverflowError):
-                                pos_rank_int = None
+                            if (not opp or opp == "TBD") and pid_str in existing_map:
+                                ex = existing_map[pid_str]
+                                ex_opp = str(ex["opp"] or "")
+                                if ex_opp and ex_opp != "TBD":
+                                    opp = ex_opp
+                                    home_away = str(ex["home_away"] or "") or home_away
+                                    game_result = str(ex["game_result"] or "") or game_result
 
-                        eligible_rows.append(
-                            (
-                                season,
-                                w,
-                                pid_str,
-                                pname,
-                                pos,
-                                team or "",
-                                opp,
-                                home_away,
-                                game_result or "",
-                                json.dumps(s),
-                                pts_ppr,
-                                pts_half,
-                                pts_std,
-                                off_snp,
-                                tm_off_snp,
-                                snap_pct,
-                                pos_rank_int,
-                                now_iso,
+                            pts_ppr = float(s.get("pts_ppr") or 0.0)
+                            pts_half = float(s.get("pts_half_ppr") or 0.0)
+                            pts_std = float(s.get("pts_std") or 0.0)
+
+                            off_snp = float(s.get("off_snp") or 0.0)
+                            tm_off_snp = float(s.get("tm_off_snp") or 0.0)
+                            snap_pct = (
+                                round((off_snp / tm_off_snp * 100.0), 1)
+                                if tm_off_snp > 0.0
+                                else 0.0
                             )
-                        )
-                    elif gp_val <= 0.0:
-                        explicit_nonparticipant_pids.add(pid_str)
+
+                            pos_rank = (
+                                s.get("pos_rank_ppr")
+                                or s.get("pos_rank_half_ppr")
+                                or s.get("pos_rank_std")
+                            )
+                            pos_rank_int: int | None = None
+                            if pos_rank is not None:
+                                try:
+                                    pr_f = float(pos_rank)
+                                    if math.isfinite(pr_f) and pr_f.is_integer() and int(pr_f) >= 1:
+                                        pos_rank_int = int(pr_f)
+                                except (ValueError, TypeError, OverflowError):
+                                    pos_rank_int = None
+
+                            eligible_rows.append(
+                                (
+                                    season,
+                                    w,
+                                    pid_str,
+                                    pname,
+                                    pos,
+                                    team or "",
+                                    opp,
+                                    home_away,
+                                    game_result or "",
+                                    json.dumps(s),
+                                    pts_ppr,
+                                    pts_half,
+                                    pts_std,
+                                    off_snp,
+                                    tm_off_snp,
+                                    snap_pct,
+                                    pos_rank_int,
+                                    now_iso,
+                                )
+                            )
+                        elif gp_val <= 0.0:
+                            explicit_nonparticipant_pids.add(pid_str)
+                    else:
+                        has_partial_known_record = True
                 else:
-                    # Absence of gp (or raw_gp is None): partial metadata, NOT explicit nonparticipation
-                    pass
+                    if has_finite_gp and float(raw_gp) <= 0.0:
+                        pass
+                    else:
+                        has_unresolved_positive_or_missing = True
 
             if not has_resolved_identity:
                 failed_weeks.append(w)
@@ -7744,13 +7790,18 @@ def sync_nfl_weekly_stats(
                     retained_last_good = True
                 continue
 
+            if is_historical and (has_partial_known_record or has_unresolved_positive_or_missing):
+                failed_weeks.append(w)
+                if has_partial_known_record:
+                    last_fetch_err = f"Incomplete historical participation in week {w}: missing gp for known players"
+                else:
+                    last_fetch_err = f"Incomplete historical participation in week {w}: unresolved positive participants"
+                if w_had_prior_rows:
+                    retained_last_good = True
+                continue
+
             # Atomic transaction per week
             with conn:
-                existing_rows = conn.execute(
-                    "SELECT player_id, stats_json FROM player_game_logs WHERE season=? AND week=?",
-                    (season, w),
-                ).fetchall()
-                existing_map = {str(r["player_id"]): r for r in existing_rows}
                 eligible_pids = {r[2] for r in eligible_rows}
 
                 for erow in eligible_rows:

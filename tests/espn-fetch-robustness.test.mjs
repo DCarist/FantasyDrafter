@@ -205,6 +205,9 @@ with patch.object(injuries, 'fetch_espn_injuries', return_value={'injuries': [{'
 def refresh_response(result):
     handler = server.SyncRelayHandler.__new__(server.SyncRelayHandler)
     handler.path = '/api/data/refresh'
+    handler.command = 'POST'
+    handler.client_address = ('127.0.0.1', 54321)
+    handler.headers = {'Host': '127.0.0.1:8517', 'Origin': 'http://127.0.0.1:8517'}
     handler.wfile = io.BytesIO()
     statuses = []
     handler.send_response = lambda code: statuses.append(code)

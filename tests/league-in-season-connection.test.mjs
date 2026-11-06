@@ -2384,23 +2384,23 @@ eq(
 );
 eq(
   b6Lc.sb.state.settings.scoring,
-  'std',
-  'Preexisting linked draft workspace receives standard scoring (replaces stale half)',
+  'half',
+  'Preexisting linked draft workspace retains local editable scoring on setup open',
 );
 eq(
   b6Lc.sb.state.settings.qbFormat,
-  '1qb',
-  'Preexisting linked draft workspace receives 1QB format (replaces stale superflex)',
+  'sf',
+  'Preexisting linked draft workspace retains local editable qbFormat on setup open',
 );
 eq(
   b6Lc.sb.state.settings.rosterSlots?.superflex,
-  0,
-  'Preexisting linked draft workspace updates rosterSlots (superflex 0 replaces stale 1)',
+  1,
+  'Preexisting linked draft workspace retains local superflex on setup open',
 );
 eq(
   b6Lc.sb.state.settings.teams,
-  14,
-  'Preexisting linked draft workspace updates team count to stored 14',
+  10,
+  'Preexisting linked draft workspace retains local team count on setup open',
 );
 eq(
   b6Lc.sb.state.settings.espnSwid,
@@ -3495,6 +3495,690 @@ eq(
   c16OfflineLc.sb.inSeasonState.leagues.length,
   1,
   'Failed fetchLeagues preserves prior offline leagues list',
+);
+
+// ============================================================================
+// R3: Setup matching identity (explicit manager/provider links over names)
+// ============================================================================
+const r3Lc = createLifecycleSandbox();
+const r3Store = new Map();
+r3Lc.sb.localStorage.getItem = (key) => r3Store.get(key) ?? null;
+r3Lc.sb.localStorage.setItem = (key, value) => r3Store.set(key, String(value));
+
+// League A: Friends (sleeper remote 111, local ID lg_A)
+// League B: Friends (sleeper remote 222, local ID lg_B)
+r3Lc.sb.inSeasonState.leagues = [
+  {
+    id: 'lg_A',
+    platform: 'sleeper',
+    name: 'Friends',
+    season: '2026',
+    remote_id: '111',
+    settings: {
+      platformLeagueId: '111',
+      scoring_settings: { rec: 0.5 },
+    },
+  },
+  {
+    id: 'lg_B',
+    platform: 'sleeper',
+    name: 'Friends',
+    season: '2026',
+    remote_id: '222',
+    settings: {
+      platformLeagueId: '222',
+      scoring_settings: { rec: 0.5 },
+    },
+  },
+];
+
+// Draft A: Explicitly linked to lg_A (remote 111)
+const draftAState = {
+  id: 'draft_A',
+  settings: {
+    platform: 'sleeper',
+    platformLeagueId: '111',
+    inSeasonLeagueId: 'lg_A',
+    inSeasonConnected: true,
+    leagueName: 'Friends',
+    scoring: 'half',
+    qbFormat: 'sf',
+    teams: 12,
+  },
+  log: [],
+  keepers: [],
+};
+r3Store.set('fantasy_drafter_league_draft_A', JSON.stringify(draftAState));
+r3Lc.sb.getLeagueList = () => [{ id: 'draft_A', name: 'Friends' }];
+
+let r3CreatedLeagueName = null;
+r3Lc.sb.createNewLeague = (name) => {
+  r3CreatedLeagueName = name;
+  const newId = 'draft_B';
+  const newDraft = {
+    id: newId,
+    settings: { leagueName: name, teams: 12, platform: 'manual' },
+    log: [],
+    keepers: [],
+  };
+  r3Lc.sb.state = newDraft;
+  r3Store.set(`fantasy_drafter_league_${newId}`, JSON.stringify(newDraft));
+  return { ok: true, id: newId };
+};
+
+// Opening setup for League B (remote 222):
+// Must NEVER retarget or overwrite Draft A (linked to League A / remote 111)
+r3Lc.sb.openLeagueSetupForManager('lg_B');
+
+const draftAInStoreAfter = JSON.parse(r3Store.get('fantasy_drafter_league_draft_A'));
+eq(
+  draftAInStoreAfter.settings.inSeasonLeagueId,
+  'lg_A',
+  'Draft A in storage retains inSeasonLeagueId lg_A (not hijacked by lg_B)',
+);
+eq(
+  draftAInStoreAfter.settings.platformLeagueId,
+  '111',
+  'Draft A in storage retains provider remote ID 111 (not overwritten with 222)',
+);
+eq(
+  r3CreatedLeagueName,
+  'Friends',
+  'Separate draft workspace created for League B because Draft A had conflicting explicit manager/provider links',
+);
+
+// Scenario B: Explicit match preferred over earlier unlinked same-name draft candidate
+const r3ExplicitLc = createLifecycleSandbox();
+const r3ExplicitStore = new Map();
+r3ExplicitLc.sb.localStorage.getItem = (key) => r3ExplicitStore.get(key) ?? null;
+r3ExplicitLc.sb.localStorage.setItem = (key, value) => r3ExplicitStore.set(key, String(value));
+
+const draftUnlinked = {
+  id: 'draft_unlinked',
+  settings: {
+    platform: 'manual',
+    leagueName: 'Friends',
+    scoring: 'std',
+  },
+};
+const draftExplicitB = {
+  id: 'draft_explicit_b',
+  settings: {
+    platform: 'sleeper',
+    platformLeagueId: '222',
+    inSeasonLeagueId: 'lg_B',
+    inSeasonConnected: true,
+    leagueName: 'Friends',
+    scoring: 'half',
+  },
+};
+r3ExplicitStore.set('fantasy_drafter_league_draft_unlinked', JSON.stringify(draftUnlinked));
+r3ExplicitStore.set('fantasy_drafter_league_draft_explicit_b', JSON.stringify(draftExplicitB));
+
+r3ExplicitLc.sb.inSeasonState.leagues = [
+  {
+    id: 'lg_B',
+    platform: 'sleeper',
+    name: 'Friends',
+    remote_id: '222',
+    settings: { platformLeagueId: '222' },
+  },
+];
+r3ExplicitLc.sb.getLeagueList = () => [
+  { id: 'draft_unlinked', name: 'Friends' },
+  { id: 'draft_explicit_b', name: 'Friends' },
+];
+
+let r3SwitchedId = null;
+r3ExplicitLc.sb.switchLeague = (id) => {
+  r3SwitchedId = id;
+  r3ExplicitLc.sb.state = JSON.parse(r3ExplicitStore.get(`fantasy_drafter_league_${id}`));
+};
+
+r3ExplicitLc.sb.openLeagueSetupForManager('lg_B');
+eq(
+  r3SwitchedId,
+  'draft_explicit_b',
+  'Explicit match for lg_B is preferred over earlier unlinked same-name candidate',
+);
+
+// A genuinely unlinked manual workspace may be reused by name, but Save must
+// register provider settings rather than importing its unrelated local draft.
+r3ExplicitLc.sb.getLeagueList = () => [{ id: 'draft_unlinked', name: 'Friends' }];
+r3ExplicitLc.sb.openLeagueSetupForManager('lg_B');
+eq(r3SwitchedId, 'draft_unlinked', 'Unambiguous unlinked workspace can be reused');
+eq(
+  r3ExplicitLc.sb.state.settings.platform,
+  'sleeper',
+  'Linking replaces the manual platform default',
+);
+eq(r3ExplicitLc.sb.state.settings.scoring, 'std', 'Linking preserves local editable rules');
+eq(
+  r3ExplicitLc.sb.state.settings.inSeasonLeagueId,
+  'lg_B',
+  'Name-only linking targets the existing manager league',
+);
+eq(
+  r3ExplicitLc.sb.state.settings.platformLeagueId,
+  '222',
+  'Name-only linking supplies the target remote identity',
+);
+
+// Scenario C: Remote-only matching establishes the manager association without changing local rules.
+const r3RemoteLc = createLifecycleSandbox();
+const r3RemoteStore = new Map();
+r3RemoteLc.sb.localStorage.getItem = (key) => r3RemoteStore.get(key) ?? null;
+r3RemoteLc.sb.localStorage.setItem = (key, value) => r3RemoteStore.set(key, String(value));
+
+const remoteOnlyDraft = {
+  id: 'draft_remote_only_xyz',
+  settings: {
+    platform: 'sleeper',
+    platformLeagueId: 'rem_sleeper_888',
+    inSeasonLeagueId: '',
+    inSeasonConnected: false,
+    leagueName: 'Remote Sleeper Workspace',
+    scoring: 'std',
+    qbFormat: '1qb',
+    teams: 12,
+  },
+  log: [],
+  keepers: [],
+};
+r3RemoteStore.set('fantasy_drafter_league_draft_remote_only_xyz', JSON.stringify(remoteOnlyDraft));
+r3RemoteStore.set(
+  'fantasy_drafter_leagues_manifest',
+  JSON.stringify({
+    activeLeagueId: 'draft_remote_only_xyz',
+    leagues: [{ id: 'draft_remote_only_xyz', name: 'Remote Sleeper Workspace' }],
+  }),
+);
+
+r3RemoteLc.sb.inSeasonState.leagues = [
+  {
+    id: 'lg_manager_target_888',
+    platform: 'sleeper',
+    name: 'Different Name Target League',
+    season: '2026',
+    remote_id: 'rem_sleeper_888',
+    settings: {
+      platformLeagueId: 'rem_sleeper_888',
+      scoring: 'half',
+    },
+  },
+];
+r3RemoteLc.sb.getLeagueList = () => [
+  { id: 'draft_remote_only_xyz', name: 'Remote Sleeper Workspace' },
+];
+r3RemoteLc.sb.getActiveLeagueId = () => 'draft_remote_only_xyz';
+r3RemoteLc.sb.switchLeague = (id) => {
+  if (id === 'draft_remote_only_xyz') {
+    r3RemoteLc.sb.state = JSON.parse(
+      r3RemoteStore.get('fantasy_drafter_league_draft_remote_only_xyz'),
+    );
+  }
+};
+
+r3RemoteLc.sb.openLeagueSetupForManager('lg_manager_target_888');
+
+eq(
+  r3RemoteLc.sb.state.settings.inSeasonLeagueId,
+  'lg_manager_target_888',
+  'Remote-only match associates target in-season manager league ID in memory',
+);
+eq(
+  r3RemoteLc.sb.state.settings.scoring,
+  'std',
+  'Remote-only matched workspace retains local editable std scoring',
+);
+
+eq(
+  r3RemoteLc.sb.state.settings.platform,
+  'sleeper',
+  'Remote-only linking preserves the provider platform',
+);
+eq(
+  r3RemoteLc.sb.state.settings.platformLeagueId,
+  'rem_sleeper_888',
+  'Remote-only linking preserves the explicit remote identity',
+);
+
+// ============================================================================
+// R4: Provider rules on setup creation (Sleeper & ESPN native schemas)
+// ============================================================================
+const r4Lc = createLifecycleSandbox();
+const r4Store = new Map();
+r4Lc.sb.localStorage.getItem = (key) => r4Store.get(key) ?? null;
+r4Lc.sb.localStorage.setItem = (key, value) => r4Store.set(key, String(value));
+
+// Native Sleeper Dynasty 1QB Standard Schema:
+// Neutral name 'Metro Football' ensures dynasty inference comes strictly from type: 2
+const nativeSleeperLeague = {
+  id: 'lg_sleeper_dyn_1qb',
+  platform: 'sleeper',
+  name: 'Metro Football',
+  season: '2026',
+  remote_id: 'sleeper_rem_123',
+  settings: {
+    total_rosters: 10,
+    type: 2,
+    roster_positions: ['QB', 'RB', 'RB', 'WR', 'WR', 'TE', 'FLEX', 'BN', 'BN', 'BN'],
+    scoring_settings: {
+      rec: 0,
+    },
+    platformLeagueId: 'sleeper_rem_123',
+  },
+};
+r4Lc.sb.inSeasonState.leagues = [nativeSleeperLeague];
+r4Lc.sb.getLeagueList = () => [];
+
+let r4CreatedId = null;
+r4Lc.sb.createNewLeague = (name) => {
+  r4CreatedId = 'draft_dyn_fresh';
+  const newDraft = {
+    id: r4CreatedId,
+    settings: {
+      leagueName: name,
+      teams: 12,
+      scoring: 'half',
+      qbFormat: 'sf',
+      leagueType: 'redraft',
+      rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 3, superflex: 1, bench: 15 },
+    },
+    log: [],
+    keepers: [],
+  };
+  r4Lc.sb.state = newDraft;
+  return { ok: true, id: r4CreatedId };
+};
+
+r4Lc.sb.openLeagueSetupForManager('lg_sleeper_dyn_1qb');
+eq(r4Lc.sb.state.settings.leagueType, 'dynasty', 'Native Sleeper type 2 maps to dynasty');
+eq(r4Lc.sb.state.settings.scoring, 'std', 'Native Sleeper rec:0 maps to standard scoring');
+eq(r4Lc.sb.state.settings.qbFormat, '1qb', 'Native Sleeper without superflex slot maps to 1QB');
+eq(
+  r4Lc.sb.state.settings.rosterSlots?.superflex,
+  0,
+  'Native Sleeper superflex slot is explicitly 0 (not default 1)',
+);
+eq(r4Lc.sb.state.settings.rosterSlots?.qb, 1, 'Native Sleeper QB slot count is 1');
+eq(r4Lc.sb.state.settings.rosterSlots?.rb, 2, 'Native Sleeper RB slot count is 2');
+eq(r4Lc.sb.state.settings.rosterSlots?.wr, 2, 'Native Sleeper WR slot count is 2');
+eq(r4Lc.sb.state.settings.rosterSlots?.te, 1, 'Native Sleeper TE slot count is 1');
+eq(r4Lc.sb.state.settings.rosterSlots?.flex, 1, 'Native Sleeper FLEX slot count is 1');
+eq(r4Lc.sb.state.settings.rosterSlots?.bench, 3, 'Native Sleeper bench slot count is 3');
+eq(r4Lc.sb.state.settings.teams, 10, 'Native Sleeper total_rosters maps to teams 10');
+
+// Native ESPN Schema: lineupSlotCounts and scoringItems statId 53 = 0.0
+const r4EspnLc = createLifecycleSandbox();
+r4EspnLc.sb.inSeasonState.leagues = [
+  {
+    id: 'lg_espn_native_1',
+    platform: 'espn',
+    name: 'ESPN Standard League',
+    season: '2026',
+    remote_id: 'espn_rem_456',
+    settings: {
+      total_teams: 12,
+      roster_settings: {
+        lineupSlotCounts: {
+          0: 1,
+          2: 2,
+          4: 2,
+          6: 1,
+          23: 2,
+          7: 0,
+          16: 1,
+          17: 1,
+          20: 7,
+        },
+      },
+      scoring_settings: {
+        scoringItems: [{ statId: 53, points: 0.0 }],
+      },
+      platformLeagueId: 'espn_rem_456',
+    },
+  },
+];
+r4EspnLc.sb.getLeagueList = () => [];
+r4EspnLc.sb.createNewLeague = (name) => {
+  r4EspnLc.sb.state = {
+    settings: {
+      leagueName: name,
+      teams: 10,
+      scoring: 'half',
+      qbFormat: 'sf',
+      rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 3, superflex: 1, bench: 15 },
+    },
+  };
+  return { ok: true, id: 'draft_espn_fresh' };
+};
+
+r4EspnLc.sb.openLeagueSetupForManager('lg_espn_native_1');
+eq(
+  r4EspnLc.sb.state.settings.scoring,
+  'std',
+  'Native ESPN statId 53 points 0.0 maps to standard scoring',
+);
+eq(
+  r4EspnLc.sb.state.settings.qbFormat,
+  '1qb',
+  'Native ESPN lineupSlotCounts slot 7 count 0 maps to 1QB',
+);
+eq(
+  r4EspnLc.sb.state.settings.rosterSlots?.superflex,
+  0,
+  'Native ESPN superflex count is explicitly 0',
+);
+eq(r4EspnLc.sb.state.settings.rosterSlots?.flex, 2, 'Native ESPN slot 23 maps to flex count 2');
+eq(r4EspnLc.sb.state.settings.rosterSlots?.dst, 1, 'Native ESPN slot 16 maps to dst count 1');
+eq(r4EspnLc.sb.state.settings.rosterSlots?.k, 1, 'Native ESPN slot 17 maps to k count 1');
+eq(r4EspnLc.sb.state.settings.rosterSlots?.bench, 7, 'Native ESPN slot 20 maps to bench count 7');
+eq(r4EspnLc.sb.state.settings.teams, 12, 'Native ESPN total_teams maps to teams 12');
+
+// ============================================================================
+// R5: Existing workspace authority (opening/cancelling setup does NOT overwrite local settings)
+// ============================================================================
+const r5Lc = createLifecycleSandbox();
+const r5Store = new Map();
+r5Lc.sb.localStorage.getItem = (key) => r5Store.get(key) ?? null;
+r5Lc.sb.localStorage.setItem = (key, value) => r5Store.set(key, String(value));
+
+const existingLinkedDraft = {
+  id: 'draft_linked_std',
+  settings: {
+    platform: 'manual',
+    leagueName: 'Existing League',
+    scoring: 'std',
+    qbFormat: '1qb',
+    leagueType: 'dynasty',
+    teams: 12,
+    rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 2, superflex: 0, bench: 10 },
+    inSeasonLeagueId: 'lg_mgr_half',
+    inSeasonConnected: true,
+  },
+  log: [],
+  keepers: [],
+};
+r5Store.set('fantasy_drafter_league_draft_linked_std', JSON.stringify(existingLinkedDraft));
+
+r5Lc.sb.getLeagueList = () => [{ id: 'draft_linked_std', name: 'Existing League' }];
+r5Lc.sb.switchLeague = (id) => {
+  if (id === 'draft_linked_std') {
+    r5Lc.sb.state = JSON.parse(r5Store.get('fantasy_drafter_league_draft_linked_std'));
+  }
+};
+r5Lc.sb.inSeasonState.leagues = [
+  {
+    id: 'lg_mgr_half',
+    platform: 'manual',
+    name: 'Existing League',
+    season: '2026',
+    team_count: 12,
+    settings: {
+      scoring: 'half',
+      qbFormat: 'sf',
+      teams: 12,
+      rosterSlots: { qb: 1, rb: 2, wr: 2, te: 1, flex: 2, superflex: 1, bench: 10 },
+    },
+  },
+];
+
+let r5SetupModalOpened = false;
+r5Lc.sb.openLeagueSetup = () => {
+  r5SetupModalOpened = true;
+};
+
+r5Lc.sb.openLeagueSetupForManager('lg_mgr_half');
+assert(r5SetupModalOpened, 'Setup modal opened for existing linked league');
+eq(
+  r5Lc.sb.state.settings.scoring,
+  'std',
+  'Existing linked draft retains local std scoring on setup open (not reverted to manager half)',
+);
+eq(
+  r5Lc.sb.state.settings.qbFormat,
+  '1qb',
+  'Existing linked draft retains local 1qb format on setup open (not reverted to manager sf)',
+);
+eq(
+  r5Lc.sb.state.settings.rosterSlots?.superflex,
+  0,
+  'Existing linked draft retains local superflex 0 on setup open',
+);
+
+const storeJsonAfterOpen = JSON.parse(r5Store.get('fantasy_drafter_league_draft_linked_std'));
+eq(
+  storeJsonAfterOpen.settings.scoring,
+  'std',
+  'Storage retains std scoring after opening setup (Cancel cannot revert storage to half)',
+);
+
+// ============================================================================
+// R9: Legacy active-ID repair on Team and Rankings entry
+// ============================================================================
+function setupSandboxWithAutoStyles() {
+  const lc = createLifecycleSandbox();
+  lc.sb.document.head.appendChild = function (el) {
+    lc.headElements.push(el);
+    el.parentNode = this;
+    if (el.tagName === 'LINK') {
+      lc.heldLinks.push(el);
+      if (el.dataset) el.dataset.loaded = 'true';
+      for (const fn of el.listeners?.load || []) fn();
+    }
+    return el;
+  };
+  return lc;
+}
+
+// Scenario 1: Team entry with active deleted-A + nonempty B list
+const r9TeamLc = setupSandboxWithAutoStyles();
+const r9TeamStore = new Map();
+r9TeamLc.sb.localStorage.getItem = (key) => r9TeamStore.get(key) ?? null;
+r9TeamLc.sb.localStorage.setItem = (key, value) => r9TeamStore.set(key, String(value));
+
+const r9CachedState = {
+  activeLeagueId: 'deleted-A',
+  leagues: [{ id: 'lg_B', name: 'Surviving League B' }],
+  rosterData: { league_id: 'deleted-A', team_id: '1', starters: [{ name: 'Foreign Player' }] },
+  powerRankings: { league_id: 'deleted-A', teams: [{ team_name: 'Foreign Team' }] },
+};
+r9TeamStore.set('fantasy_drafter_in_season_latest_cache', JSON.stringify(r9CachedState));
+
+vm.runInContext(readFileSync('js/roster-manager-state.js', 'utf8'), r9TeamLc.sb);
+eq(
+  r9TeamLc.sb.inSeasonState.activeLeagueId,
+  'deleted-A',
+  'Actual initialization loads cached deleted-A',
+);
+eq(r9TeamLc.sb.inSeasonState.leagues.length, 1, 'Actual initialization loads 1 surviving league');
+
+const r9DispatchedUrls = [];
+r9TeamLc.sb.fetch = async (url) => {
+  r9DispatchedUrls.push(url);
+  if (url.includes('/api/manager/leagues')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        leagues: [{ id: 'lg_B', name: 'Surviving League B' }],
+      }),
+    };
+  }
+  if (url.includes('/api/manager/roster?')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        data: { league_id: 'lg_B', team_id: '1', starters: [{ name: 'Surviving Player' }] },
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+await r9TeamLc.sb.inSeasonManager.setView('team');
+assert(
+  r9DispatchedUrls[0]?.includes('/api/manager/leagues'),
+  'Metadata /api/manager/leagues precedes data fetch on Team entry',
+);
+assert(
+  r9DispatchedUrls[1]?.includes('league_id=lg_B'),
+  'Roster data is requested for surviving league lg_B',
+);
+assert(
+  !r9DispatchedUrls.some((u) => u.includes('league_id=deleted-A')),
+  'No request is ever made for deleted-A',
+);
+eq(
+  r9TeamLc.sb.inSeasonState.activeLeagueId,
+  'lg_B',
+  'activeLeagueId reconciled to surviving league lg_B',
+);
+const r9CacheAfterTeam = JSON.parse(r9TeamStore.get('fantasy_drafter_in_season_latest_cache'));
+eq(r9CacheAfterTeam.activeLeagueId, 'lg_B', 'localStorage cache persists survivor lg_B');
+eq(
+  r9TeamLc.sb.inSeasonState.rosterData?.league_id,
+  'lg_B',
+  'Foreign cached roster cannot render under survivor; rosterData belongs to lg_B',
+);
+
+// Scenario 2: Rankings entry with active deleted-A + nonempty B list
+const r9RankingsLc = setupSandboxWithAutoStyles();
+const r9RankingsStore = new Map();
+r9RankingsLc.sb.localStorage.getItem = (key) => r9RankingsStore.get(key) ?? null;
+r9RankingsLc.sb.localStorage.setItem = (key, value) => r9RankingsStore.set(key, String(value));
+r9RankingsStore.set('fantasy_drafter_in_season_latest_cache', JSON.stringify(r9CachedState));
+
+vm.runInContext(readFileSync('js/roster-manager-state.js', 'utf8'), r9RankingsLc.sb);
+
+const r9RankingsDispatchedUrls = [];
+r9RankingsLc.sb.fetch = async (url) => {
+  r9RankingsDispatchedUrls.push(url);
+  if (url.includes('/api/manager/leagues')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        leagues: [{ id: 'lg_B', name: 'Surviving League B' }],
+      }),
+    };
+  }
+  if (url.includes('/api/manager/power-rankings?')) {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        rankings: { league_id: 'lg_B', teams: [{ team_name: 'Surviving Team' }] },
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+await r9RankingsLc.sb.inSeasonManager.setView('rankings');
+assert(
+  r9RankingsDispatchedUrls[0]?.includes('/api/manager/leagues'),
+  'Metadata precedes Rankings data fetch',
+);
+assert(
+  r9RankingsDispatchedUrls[1]?.includes('league_id=lg_B'),
+  'Power rankings requested for survivor lg_B',
+);
+assert(
+  !r9RankingsDispatchedUrls.some((u) => u.includes('league_id=deleted-A')),
+  'No request is ever made for deleted-A on Rankings entry',
+);
+eq(
+  r9RankingsLc.sb.inSeasonState.activeLeagueId,
+  'lg_B',
+  'activeLeagueId reconciled to lg_B for rankings',
+);
+
+// Scenario 3: Held bootstrap abandoned navigation
+const r9AbandonLc = setupSandboxWithAutoStyles();
+r9AbandonLc.sb.localStorage.setItem(
+  'fantasy_drafter_in_season_latest_cache',
+  JSON.stringify(r9CachedState),
+);
+vm.runInContext(readFileSync('js/roster-manager-state.js', 'utf8'), r9AbandonLc.sb);
+
+let r9NotifyLeagues;
+const r9LeaguesDeferred = new Promise((resolve) => {
+  r9NotifyLeagues = resolve;
+});
+let r9ResolveLeagues;
+const r9LeaguesResponse = new Promise((resolve) => {
+  r9ResolveLeagues = resolve;
+});
+let r9AbandonRosterCalled = false;
+
+r9AbandonLc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/leagues')) {
+    r9NotifyLeagues();
+    return r9LeaguesResponse;
+  }
+  if (url.includes('/api/manager/roster?')) {
+    r9AbandonRosterCalled = true;
+    return { ok: true, json: async () => ({ ok: true, data: {} }) };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+const r9TeamNavPromise = r9AbandonLc.sb.inSeasonManager.setView('team');
+await r9LeaguesDeferred;
+await r9AbandonLc.sb.inSeasonManager.setView('draft');
+eq(r9AbandonLc.sb.inSeasonState.currentView, 'draft', 'User switched to draft view');
+
+r9ResolveLeagues({
+  ok: true,
+  json: async () => ({
+    ok: true,
+    leagues: [{ id: 'lg_B', name: 'Surviving League B' }],
+  }),
+});
+await r9TeamNavPromise;
+
+eq(
+  r9AbandonRosterCalled,
+  false,
+  'Abandoned navigation during held bootstrap suppresses irrelevant data requests',
+);
+
+// Scenario 4: Offline failure preserves last-good state without relabeling or falsely persisting
+const r9OfflineLc = setupSandboxWithAutoStyles();
+const r9OfflineStore = new Map();
+r9OfflineLc.sb.localStorage.getItem = (key) => r9OfflineStore.get(key) ?? null;
+r9OfflineLc.sb.localStorage.setItem = (key, value) => r9OfflineStore.set(key, String(value));
+r9OfflineStore.set('fantasy_drafter_in_season_latest_cache', JSON.stringify(r9CachedState));
+
+vm.runInContext(readFileSync('js/roster-manager-state.js', 'utf8'), r9OfflineLc.sb);
+r9OfflineLc.sb.fetch = async () => {
+  throw new Error('Failed to fetch: Network unreachable');
+};
+
+let r9OfflineRosterCalled = false;
+r9OfflineLc.sb.inSeasonManager.fetchTeamView = async () => {
+  r9OfflineRosterCalled = true;
+};
+
+await r9OfflineLc.sb.inSeasonManager.setView('team');
+eq(
+  r9OfflineLc.sb.inSeasonState.activeLeagueId,
+  'deleted-A',
+  'Offline failure preserves last-good activeLeagueId without relabeling',
+);
+const r9OfflineCache = JSON.parse(r9OfflineStore.get('fantasy_drafter_in_season_latest_cache'));
+eq(
+  r9OfflineCache.activeLeagueId,
+  'deleted-A',
+  'Offline failure does not falsely persist a new identity to localStorage',
+);
+eq(
+  r9OfflineRosterCalled,
+  false,
+  'Offline failure does not attempt data fetch with invalid activeLeagueId',
 );
 const success = finishSuite('Draft League Setup & In-Season Manager Connection');
 if (!success) {
