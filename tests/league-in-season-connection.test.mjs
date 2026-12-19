@@ -390,6 +390,168 @@ assert(
   'Offline mode informs user live advice is unavailable',
 );
 
+// 3b-defense. Team View Defense Projection Diagnostics (D4)
+// Renders defense projection diagnostic alongside start/sit advice and escapes hostile input
+uiSandbox.inSeasonState.isServerOnline = true;
+uiSandbox.inSeasonState.activeLeagueId = 'lg_sleeper_100';
+uiSandbox.inSeasonState.rosterData = {
+  league_id: 'lg_sleeper_100',
+  team_name: 'Team Alpha',
+  starters: [
+    { name: 'Justin Herbert', pos: 'QB', slot: 'QB', score: 96, rank: 12 },
+    {
+      name: '<script>alert("xss")</script> 49ers D/ST',
+      pos: 'DST',
+      slot: 'DEF',
+      score: 80,
+      rank: 3,
+    },
+  ],
+  bench: [{ name: 'Patrick Mahomes', pos: 'QB', slot: 'BENCH', score: 98, rank: 5 }],
+  recommendation_context: {
+    week: 3,
+    source: 'Sleeper',
+    status: 'ready',
+    fetched_at: '2026-09-24T12:00:00Z',
+    defense_projection_issues: [
+      {
+        player: '<script>alert("xss")</script> 49ers D/ST',
+        reason: 'UNSUPPORTED_RULE',
+        rule: 'custom_<img src=x onerror=alert(1)>_rule',
+        stat: null,
+      },
+    ],
+  },
+  start_sit_advice: [
+    {
+      type: 'UPGRADE_START',
+      severity: 'medium',
+      starter_player: 'Justin Herbert',
+      starter_slot: 'QB',
+      bench_player: 'Patrick Mahomes',
+      starter_points: { lower: 15.0, upper: 16.0 },
+      bench_points: { lower: 20.0, upper: 22.0 },
+      guaranteed_gain: 4.0,
+      reason: 'PROJECTED_EDGE',
+      message: 'Consider starting Patrick Mahomes over Justin Herbert in QB (+4.0 pt safe gain).',
+    },
+  ],
+  drop_candidates: [],
+};
+uiSandbox.renderManagerView();
+let defHtml = managerView.innerHTML;
+
+// Coexistence with offensive advice
+assert(
+  defHtml.includes('Patrick Mahomes'),
+  'Offensive start/sit advice renders alongside defense issues',
+);
+assert(defHtml.includes('UNSUPPORTED_RULE'), 'Reason badge renders UNSUPPORTED_RULE');
+assert(
+  defHtml.includes('custom_&lt;img src=x onerror=alert(1)&gt;_rule'),
+  'Renders escaped unsupported rule identifier',
+);
+// Escaped hostile strings
+assert(
+  !defHtml.includes('<script>alert("xss")</script>'),
+  'Defense player name with script tag is not injected unescaped',
+);
+assert(
+  defHtml.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; 49ers D/ST'),
+  'Defense player name is safely escaped',
+);
+assert(
+  !defHtml.includes('<img src=x onerror=alert(1)>'),
+  'Hostile rule name is not injected as HTML tag',
+);
+assert(
+  defHtml.includes('&lt;img src=x onerror=alert(1)&gt;'),
+  'Hostile rule name is escaped in rule code display',
+);
+
+// Diagnostic on partial status with missing stat
+uiSandbox.inSeasonState.rosterData.start_sit_advice = [];
+uiSandbox.inSeasonState.rosterData.recommendation_context = {
+  week: 3,
+  source: 'Sleeper',
+  status: 'partial',
+  fetched_at: '2026-09-24T12:00:00Z',
+  defense_projection_issues: [
+    {
+      player: 'Steelers D/ST',
+      reason: 'MISSING_STAT',
+      rule: 'pts_allow_0',
+      stat: 'pts_allow_0',
+    },
+  ],
+};
+uiSandbox.renderManagerView();
+defHtml = managerView.innerHTML;
+assert(defHtml.includes('MISSING_STAT'), 'Reason badge renders MISSING_STAT');
+assert(defHtml.includes('pts_allow_0'), 'Renders missing statistic identifier');
+assert(defHtml.includes('Rule: <code>pts_allow_0</code>'), 'Displays rule tag');
+assert(defHtml.includes('Stat: <code>pts_allow_0</code>'), 'Displays stat tag');
+
+// Diagnostic on unavailable status with MISSING_TOTAL
+uiSandbox.inSeasonState.rosterData.recommendation_context = {
+  week: 3,
+  source: 'Sleeper',
+  status: 'unavailable',
+  reason: 'UNSUPPORTED_SCORING',
+  fetched_at: '2026-09-24T12:00:00Z',
+  defense_projection_issues: [
+    {
+      player: 'Patriots D/ST',
+      reason: 'MISSING_TOTAL',
+      rule: null,
+      stat: null,
+    },
+  ],
+};
+uiSandbox.renderManagerView();
+defHtml = managerView.innerHTML;
+assert(defHtml.includes('MISSING_TOTAL'), 'Reason badge renders MISSING_TOTAL');
+assert(defHtml.includes('Patriots D/ST'), 'Renders player for missing total defense issue');
+
+// Diagnostic on INVALID_VALUE with stat
+uiSandbox.inSeasonState.rosterData.recommendation_context = {
+  week: 3,
+  source: 'Sleeper',
+  status: 'ready',
+  fetched_at: '2026-09-24T12:00:00Z',
+  defense_projection_issues: [
+    {
+      player: 'Ravens D/ST',
+      reason: 'INVALID_VALUE',
+      rule: '120',
+      stat: 'pts_allow',
+    },
+  ],
+};
+uiSandbox.renderManagerView();
+defHtml = managerView.innerHTML;
+assert(defHtml.includes('INVALID_VALUE'), 'Reason badge renders INVALID_VALUE');
+assert(defHtml.includes('pts_allow'), 'Renders invalid statistic identifier');
+assert(defHtml.includes('120'), 'Renders rule identifier for invalid value');
+
+// Absent offline: defense issues must NOT render in offline mode
+uiSandbox.inSeasonState.isServerOnline = false;
+uiSandbox.renderManagerView();
+defHtml = managerView.innerHTML;
+assert(defHtml.includes('Offline Mode'), 'Renders offline mode banner');
+assert(!defHtml.includes('Ravens D/ST'), 'Offline mode does not show online defense issue details');
+
+// Absent on mismatched league: defense issues must NOT render for wrong league
+uiSandbox.inSeasonState.isServerOnline = true;
+uiSandbox.inSeasonState.activeLeagueId = 'lg_espn_200'; // rosterData is lg_sleeper_100
+uiSandbox.renderManagerView();
+defHtml = managerView.innerHTML;
+assert(defHtml.includes('No Roster Data Available'), 'Mismatched league renders empty state');
+assert(
+  !defHtml.includes('Ravens D/ST'),
+  'Mismatched league does not show previous league defense issues',
+);
+
 // 3c. Player News View & Portfolio Aggregator Integration Tests
 // ----------------------------------------------------------------------------
 // Load client state script into uiSandbox to bind inSeasonManager

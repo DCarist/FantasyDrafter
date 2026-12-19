@@ -5427,6 +5427,633 @@ print(json.dumps({
 } finally {
   cleanupR7Dir();
 }
+
+// ------------------------------------------------------------------------------
+// D1-D3: Defense Projection Scoring Equivalence, Components, and Team View Diagnostics
+// ------------------------------------------------------------------------------
+const defFixture = createTempFixture('in-season-defense-d1-d3-');
+try {
+  const defScript = `
+import json, os, sys, math, datetime, types, urllib.request
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+class FixedDateTime(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        value = cls(2026, 9, 24, 12, tzinfo=datetime.timezone.utc)
+        return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+mgr.datetime = types.SimpleNamespace(
+    datetime=FixedDateTime,
+    date=datetime.date,
+    timezone=datetime.timezone,
+    timedelta=datetime.timedelta,
+)
+
+db = os.environ["DEF_DB"]
+mgr.init_db(db)
+mgr.PLAYERS_JSON = os.path.join(os.path.dirname(db), "players-data.json")
+with open(mgr.PLAYERS_JSON, "w", encoding="utf-8") as handle:
+    json.dump({"players": [], "depthCharts": {}}, handle)
+mgr.invalidate_player_dataset()
+mgr.DATA_DIR = os.path.dirname(db)
+with open(os.path.join(mgr.DATA_DIR, "sleeper_players_cache.json"), "w", encoding="utf-8") as handle:
+    json.dump({
+        "mahomes": {"full_name": "Patrick Mahomes", "position": "QB", "team": "KC"},
+        "minshew": {"full_name": "Gardner Minshew", "position": "QB", "team": "LV"},
+    }, handle)
+mgr.load_sleeper_players_cache()
+
+# 1. Full explicit Sleeper standard dict with offense and extra zero rules
+std_full_settings = {
+    "sack": 1.0, "int": 2.0, "fum_rec": 2.0, "def_td": 6.0, "def_st_td": 6.0,
+    "safe": 2.0, "blk_kick": 2.0,
+    "pts_allow_0": 10.0, "pts_allow_1_6": 7.0, "pts_allow_7_13": 4.0,
+    "pts_allow_14_20": 1.0, "pts_allow_28_34": -1.0, "pts_allow_35p": -4.0,
+    "pts_allow_21_27": 0.0,
+    "pass_yd": 0.04, "rush_yd": 0.1, "rec": 1.0,
+    "ff": 0.0,
+}
+sl_lg_std_full = {"platform": "sleeper", "settings": {"scoring_settings": std_full_settings}}
+
+# 36: Full explicit standard dict + only pts_std 7.5 yields (7.5, 7.5, 7.5)
+d1_std_full_score = mgr.score_weekly_projection({"pts_std": 7.5}, sl_lg_std_full, "DST")
+d1_std_full_zero = mgr.score_weekly_projection({"pts_std": 0.0}, sl_lg_std_full, "DST")
+
+# Numeric string weights in settings
+std_str_settings = dict(std_full_settings)
+std_str_settings["sack"] = "1"
+std_str_settings["pts_allow_0"] = "10.0"
+sl_lg_str = {"platform": "sleeper", "settings": {"scoring_settings": std_str_settings}}
+d1_std_str_score = mgr.score_weekly_projection({"pts_std": 7.5}, sl_lg_str, "DST")
+
+# Nonfinite / bool total abstains
+d1_std_nan_total = mgr.score_weekly_projection({"pts_std": "nan_val"}, sl_lg_std_full, "DST")
+d1_std_bool_total = mgr.score_weekly_projection({"pts_std": True}, sl_lg_std_full, "DST")
+
+# 37: Changing / removing required standard weight, adding nonzero yardage or subtype cannot borrow pts_std
+sl_lg_changed_sack = {"platform": "sleeper", "settings": {"scoring_settings": {**std_full_settings, "sack": 2.0}}}
+d1_changed_sack = mgr.score_weekly_projection({"pts_std": 7.5}, sl_lg_changed_sack, "DST")
+
+sl_lg_removed_st_td = {"platform": "sleeper", "settings": {"scoring_settings": {k: v for k, v in std_full_settings.items() if k != "def_st_td"}}}
+d1_removed_st_td = mgr.score_weekly_projection({"pts_std": 7.5}, sl_lg_removed_st_td, "DST")
+
+sl_lg_zero_safe = {"platform": "sleeper", "settings": {"scoring_settings": {**std_full_settings, "safe": 0.0}}}
+d1_zero_safe = mgr.score_weekly_projection({"pts_std": 7.5}, sl_lg_zero_safe, "DST")
+
+sl_lg_added_yds = {"platform": "sleeper", "settings": {"scoring_settings": {**std_full_settings, "yds_allow_0_100": 5.0}}}
+d1_added_yds = mgr.score_weekly_projection({"pts_std": 7.5}, sl_lg_added_yds, "DST")
+
+sl_lg_added_subtype = {"platform": "sleeper", "settings": {"scoring_settings": {**std_full_settings, "def_st_ff": 1.0}}}
+d1_added_subtype = mgr.score_weekly_projection({"pts_std": 7.5}, sl_lg_added_subtype, "DST")
+
+sl_lg_nonzero_21_27 = {"platform": "sleeper", "settings": {"scoring_settings": {**std_full_settings, "pts_allow_21_27": 1.0}}}
+d1_nonzero_21_27 = mgr.score_weekly_projection({"pts_std": 7.5}, sl_lg_nonzero_21_27, "DST")
+
+# Missing standard total and incomplete components abstain
+d1_missing_total_incomplete = mgr.score_weekly_projection({"sack": 2.0}, sl_lg_std_full, "DST")
+
+# Missing standard total with all 13 components valid -> exact component calculation
+stats_all_13 = {
+    "sack": 2.0, "int": 1.0, "fum_rec": 1.0, "def_td": 1.0, "def_st_td": 0.0,
+    "safe": 0.0, "blk_kick": 1.0, "pts_allow_0": 0.0, "pts_allow_1_6": 0.0,
+    "pts_allow_7_13": 0.0, "pts_allow_14_20": 1.0, "pts_allow_28_34": 0.0, "pts_allow_35p": 0.0
+}
+d1_missing_total_all_comp = mgr.score_weekly_projection(stats_all_13, sl_lg_std_full, "DST")
+
+# 38: Custom ff 2 projected 1.5 + def_st_td 6 projected 0.25 -> 4.5
+sl_lg_custom_ff_st = {"platform": "sleeper", "settings": {"scoring_settings": {"ff": 2.0, "def_st_td": 6.0}}}
+d2_ff_st_score = mgr.score_weekly_projection({"ff": 1.5, "def_st_td": 0.25}, sl_lg_custom_ff_st, "DST")
+d2_ff_st_missing = mgr.score_weekly_projection({"ff": 1.5}, sl_lg_custom_ff_st, "DST")
+d2_ff_st_malformed = mgr.score_weekly_projection({"ff": 1.5, "def_st_td": "bad"}, sl_lg_custom_ff_st, "DST")
+d2_ff_st_bool = mgr.score_weekly_projection({"ff": True, "def_st_td": 0.25}, sl_lg_custom_ff_st, "DST")
+
+# 39: Explicit band probability pts_allow_0=.2 at weight 10 -> 2
+sl_lg_band_10 = {"platform": "sleeper", "settings": {"scoring_settings": {"pts_allow_0": 10.0}}}
+d2_band_score = mgr.score_weekly_projection({"pts_allow_0": 0.2}, sl_lg_band_10, "DST")
+d2_band_mean_missing = mgr.score_weekly_projection({"pts_allow": 0.0}, sl_lg_band_10, "DST")
+d2_band_out_high = mgr.score_weekly_projection({"pts_allow_0": 1.2}, sl_lg_band_10, "DST")
+d2_band_out_low = mgr.score_weekly_projection({"pts_allow_0": -0.1}, sl_lg_band_10, "DST")
+d2_band_inf = mgr.score_weekly_projection({"pts_allow_0": float("inf")}, sl_lg_band_10, "DST")
+d2_band_bool = mgr.score_weekly_projection({"pts_allow_0": True}, sl_lg_band_10, "DST")
+
+# 40: ESPN 103/104 use respective subtype, not def_td
+espn_lg_103 = {"platform": "espn", "settings": {"scoring_settings": {"scoringItems": [{"statId": 103, "points": 6.0}]}}}
+d2_espn_103_ok = mgr.score_weekly_projection({"def_int_td": 0.5}, espn_lg_103, "DST")
+d2_espn_103_wrong_td = mgr.score_weekly_projection({"def_td": 1.0}, espn_lg_103, "DST")
+
+espn_lg_104 = {"platform": "espn", "settings": {"scoring_settings": {"scoringItems": [{"statId": 104, "points": 6.0}]}}}
+d2_espn_104_ok = mgr.score_weekly_projection({"def_fum_td": 0.3}, espn_lg_104, "DST")
+d2_espn_104_wrong_td = mgr.score_weekly_projection({"def_td": 1.0}, espn_lg_104, "DST")
+
+# ESPN 106 forced fumbles
+espn_lg_106 = {"platform": "espn", "settings": {"scoring_settings": {"scoringItems": [{"statId": 106, "points": 2.0}]}}}
+d2_espn_106_ok = mgr.score_weekly_projection({"ff": 1.5}, espn_lg_106, "DST")
+
+# ESPN 120 (pts_allow) & 127 (yds_allow) linear scoring
+espn_lg_linear = {
+    "platform": "espn",
+    "settings": {
+        "scoring_settings": {
+            "scoringItems": [
+                {"statId": 120, "points": -1.0},
+                {"statId": 127, "points": -0.02},
+            ]
+        }
+    }
+}
+d2_espn_linear = mgr.score_weekly_projection({"pts_allow": 14.0, "yds_allow": 350.0}, espn_lg_linear, "DST")
+
+# Incompatible ESPN bands and aggregates reject
+espn_lg_band_121 = {"platform": "espn", "settings": {"scoring_settings": {"scoringItems": [{"statId": 121, "points": 5.0}]}}}
+d2_espn_band_121 = mgr.score_weekly_projection({"sack": 2.0}, espn_lg_band_121, "DST")
+
+espn_lg_agg_94 = {"platform": "espn", "settings": {"scoring_settings": {"scoringItems": [{"statId": 94, "points": 6.0}]}}}
+d2_espn_agg_94 = mgr.score_weekly_projection({"sack": 2.0}, espn_lg_agg_94, "DST")
+
+# Additive duplicate entries in ESPN
+espn_lg_additive = {
+    "platform": "espn",
+    "settings": {
+        "scoring_settings": {
+            "scoringItems": [
+                {"statId": 99, "points": 2.0},
+                {"statId": 99, "points": 3.0},
+            ]
+        }
+    }
+}
+d2_espn_additive = mgr.score_weekly_projection({"sack": 2.0}, espn_lg_additive, "DST")
+
+# Nonzero pos 16 override on offense item honored -> unsupported rule abstention
+espn_lg_ov_offense = {
+    "platform": "espn",
+    "settings": {
+        "scoring_settings": {
+            "scoringItems": [
+                {"statId": 24, "points": 0.1, "pointsOverrides": {"16": 5.0}},
+            ]
+        }
+    }
+}
+d2_espn_ov_offense = mgr.score_weekly_projection({"rush_yd": 50.0, "sack": 2.0}, espn_lg_ov_offense, "DST")
+
+# ESPN custom dictionary never borrows Sleeper total
+espn_lg_custom_total = {"platform": "espn", "settings": {"scoring_settings": {"scoringItems": [{"statId": 99, "points": 10.0}]}}}
+d2_espn_no_total_borrow = mgr.score_weekly_projection({"pts_std": 6.0}, espn_lg_custom_total, "DST")
+
+# ESPN zero-only requiring supported configured rule
+espn_lg_zero_supported = {"platform": "espn", "settings": {"scoring_settings": {"scoringItems": [{"statId": 99, "points": 0.0}]}}}
+d2_espn_zero_supported = mgr.score_weekly_projection({"sack": 2.0}, espn_lg_zero_supported, "DST")
+
+espn_lg_zero_unsupported_only = {"platform": "espn", "settings": {"scoring_settings": {"scoringItems": [{"statId": 121, "points": 0.0}]}}}
+d2_espn_zero_unsupp_score, d2_espn_zero_unsupp_issue = mgr._score_dst_projection({"sack": 2.0}, espn_lg_zero_unsupported_only)
+
+# D3 Direct diagnostic helper checks
+_, d3_issue_unsupported = mgr._score_dst_projection({"sack": 2.0}, {"platform": "sleeper", "settings": {"scoring_settings": {"unsupported_stat": 5.0}}})
+_, d3_issue_missing_stat = mgr._score_dst_projection({"sack": 2.0}, sl_lg_custom_ff_st)
+_, d3_issue_invalid_val = mgr._score_dst_projection({"pts_allow_0": 1.5}, sl_lg_band_10)
+_, d3_issue_invalid_weight = mgr._score_dst_projection({"sack": 2.0}, {"platform": "sleeper", "settings": {"scoring_settings": {"sack": "invalid"}}})
+_, d3_issue_missing_total = mgr._score_dst_projection({"sack": 2.0}, {"platform": "sleeper", "settings": {"scoring": "standard"}})
+_, d3_issue_espn_104 = mgr._score_dst_projection({"def_td": 1.0}, espn_lg_104)
+_, d3_issue_std_missing_comp = mgr._score_dst_projection({"sack": 2.0}, sl_lg_std_full)
+
+# 41: Real temporary SQLite Team View test with controlled actual transport
+class DummyResp:
+    def __init__(self, data):
+        payload = json.loads(data)
+        if isinstance(payload, list):
+            payload = [
+                {**row, "season": "2026", "week": 3, "season_type": "regular"}
+                for row in payload
+            ]
+        self.data = json.dumps(payload)
+    def read(self):
+        return self.data.encode("utf-8")
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        pass
+
+orig_urlopen = mgr.urllib.request.urlopen
+
+starters_swap = [
+    {"id": "sf_dst", "name": "San Francisco 49ers", "pos": "DST", "team": "SF", "slot": "DST", "score": 50.0},
+    {"id": "mahomes", "name": "Patrick Mahomes", "pos": "QB", "team": "KC", "slot": "QB", "score": 90.0},
+]
+bench_swap = [
+    {"id": "bal_dst", "name": "Baltimore Ravens", "pos": "DST", "team": "BAL", "slot": "DST", "score": 60.0},
+    {"id": "minshew", "name": "Gardner Minshew", "pos": "QB", "team": "LV", "slot": "QB", "score": 40.0},
+]
+
+# Scenario A: Controlled ready transport with DST swap
+mgr.save_league("lg_tv_swap", "sleeper", "TV Swap League", season="2026", settings={"scoring_settings": {"sack": 10.0, "pass_yd": 0.04, "pass_td": 4.0, "rush_yd": 0.1, "rush_td": 6.0}}, my_team_id="1", db_path=db)
+mgr.save_roster_snapshots("lg_tv_swap", [{
+    "team_id": "1", "owner_name": "Owner1", "team_name": "Team 1",
+    "starters": starters_swap, "bench": bench_swap, "taxi": [], "ir": [], "points": 0.0, "wins": 0, "losses": 0
+}], snapshot_date="2026-09-24", db_path=db)
+
+def mock_urlopen_scenario_a(req, timeout=10):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "state/nfl" in url:
+        return DummyResp(json.dumps({"season": "2026", "week": 3, "season_type": "regular"}))
+    return DummyResp(json.dumps([
+        {"player_id": "SF", "stats": {"sack": 1.0}},
+        {"player_id": "BAL", "stats": {"sack": 3.0}},
+        {"player_id": "mahomes", "stats": {"pass_yd": 300.0, "pass_td": 2.0, "pass_int": 0.0, "rush_yd": 20.0, "rush_td": 0.0}},
+        {"player_id": "minshew", "stats": {"pass_yd": 200.0, "pass_td": 1.0, "pass_int": 1.0, "rush_yd": 10.0, "rush_td": 0.0}},
+    ]))
+
+mgr.urllib.request.urlopen = mock_urlopen_scenario_a
+mgr.clear_projection_cache()
+tv_swap_view = mgr.get_team_view_data("lg_tv_swap", team_id="1", db_path=db, snapshot_date="2026-09-24")
+tv_swap_cards = tv_swap_view.get("start_sit_advice", [])
+dst_swap_card = next((c for c in tv_swap_cards if c.get("starter_player") == "San Francisco 49ers"), None)
+tv_swap_rec_ctx = tv_swap_view.get("recommendation_context", {})
+
+# Scenario B: ESPN fixture with supported offense scoring + known unsupported defensive statId 121
+espn_tv_settings = {
+    "scoring": "ppr",
+    "rosterSlots": {"qb": 1, "dst": 1},
+    "scoring_settings": {
+        "scoringItems": [
+            {"statId": 3, "points": 0.04, "pointsOverrides": {}},   # pass_yd
+            {"statId": 4, "points": 4.0, "pointsOverrides": {}},    # pass_td
+            {"statId": 24, "points": 0.1, "pointsOverrides": {}},   # rush_yd
+            {"statId": 25, "points": 6.0, "pointsOverrides": {}},   # rush_td
+            {"statId": 121, "points": 5.0, "pointsOverrides": {}},  # Unsupported ESPN band 121
+        ]
+    }
+}
+mgr.save_league("lg_tv_unsupp_espn", "espn", "ESPN TV Unsupp", season="2026", settings=espn_tv_settings, my_team_id="1", db_path=db)
+mgr.save_roster_snapshots("lg_tv_unsupp_espn", [{
+    "team_id": "1", "owner_name": "Owner1", "team_name": "Team 1",
+    "starters": starters_swap, "bench": bench_swap, "taxi": [], "ir": [], "points": 0.0, "wins": 0, "losses": 0
+}], snapshot_date="2026-09-24", db_path=db)
+
+def mock_urlopen_scenario_b(req, timeout=10):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "state/nfl" in url:
+        return DummyResp(json.dumps({"season": "2026", "week": 3, "season_type": "regular"}))
+    return DummyResp(json.dumps([
+        {"player_id": "SF", "stats": {"sack": 2.0}},
+        {"player_id": "BAL", "stats": {"sack": 3.0}},
+        {"player_id": "mahomes", "stats": {"pass_yd": 300.0, "pass_td": 2.0, "pass_int": 0.0, "rush_yd": 20.0, "rush_td": 0.0}},
+        {"player_id": "minshew", "stats": {"pass_yd": 400.0, "pass_td": 3.0, "pass_int": 0.0, "rush_yd": 30.0, "rush_td": 0.0}},
+    ]))
+
+mgr.urllib.request.urlopen = mock_urlopen_scenario_b
+mgr.clear_projection_cache()
+tv_unsupp_view = mgr.get_team_view_data("lg_tv_unsupp_espn", team_id="1", db_path=db, snapshot_date="2026-09-24")
+tv_unsupp_rec_ctx = tv_unsupp_view.get("recommendation_context", {})
+qb_swap = next(card for card in tv_unsupp_view["start_sit_advice"] if card.get("starter_player") == "Patrick Mahomes")
+mahomes_bounds = qb_swap["starter_points"]
+
+# Scenario C: Projection source outage -> no false unsupported rules
+def mock_urlopen_outage(req, timeout=10):
+    raise OSError("Simulated Sleeper API outage")
+
+mgr.urllib.request.urlopen = mock_urlopen_outage
+mgr.clear_projection_cache()
+tv_outage_view = mgr.get_team_view_data("lg_tv_unsupp_espn", team_id="1", db_path=db, snapshot_date="2026-09-24")
+tv_outage_rec_ctx = tv_outage_view.get("recommendation_context", {})
+
+# Scenario D: Absent defense player projection in ready context
+def mock_urlopen_absent(req, timeout=10):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "state/nfl" in url:
+        return DummyResp(json.dumps({"season": "2026", "week": 3, "season_type": "regular"}))
+    return DummyResp(json.dumps([
+        {"player_id": "mahomes", "stats": {"pass_yd": 300.0, "pass_td": 2.0, "pass_int": 0.0, "rush_yd": 20.0, "rush_td": 0.0}},
+    ]))
+
+mgr.urllib.request.urlopen = mock_urlopen_absent
+mgr.clear_projection_cache()
+tv_absent_view = mgr.get_team_view_data("lg_tv_unsupp_espn", team_id="1", db_path=db, snapshot_date="2026-09-24")
+tv_absent_rec_ctx = tv_absent_view.get("recommendation_context", {})
+
+mgr.urllib.request.urlopen = orig_urlopen
+
+print(json.dumps({
+    "d1_std_full_score": d1_std_full_score,
+    "d1_std_full_zero": d1_std_full_zero,
+    "d1_std_str_score": d1_std_str_score,
+    "d1_std_nan_total": d1_std_nan_total,
+    "d1_std_bool_total": d1_std_bool_total,
+    "d1_changed_sack": d1_changed_sack,
+    "d1_removed_st_td": d1_removed_st_td,
+    "d1_zero_safe": d1_zero_safe,
+    "d1_added_yds": d1_added_yds,
+    "d1_added_subtype": d1_added_subtype,
+    "d1_nonzero_21_27": d1_nonzero_21_27,
+    "d1_missing_total_incomplete": d1_missing_total_incomplete,
+    "d1_missing_total_all_comp": d1_missing_total_all_comp,
+    "d2_ff_st_score": d2_ff_st_score,
+    "d2_ff_st_missing": d2_ff_st_missing,
+    "d2_ff_st_malformed": d2_ff_st_malformed,
+    "d2_ff_st_bool": d2_ff_st_bool,
+    "d2_band_score": d2_band_score,
+    "d2_band_mean_missing": d2_band_mean_missing,
+    "d2_band_out_high": d2_band_out_high,
+    "d2_band_out_low": d2_band_out_low,
+    "d2_band_inf": d2_band_inf,
+    "d2_band_bool": d2_band_bool,
+    "d2_espn_103_ok": d2_espn_103_ok,
+    "d2_espn_103_wrong_td": d2_espn_103_wrong_td,
+    "d2_espn_104_ok": d2_espn_104_ok,
+    "d2_espn_104_wrong_td": d2_espn_104_wrong_td,
+    "d2_espn_106_ok": d2_espn_106_ok,
+    "d2_espn_linear": d2_espn_linear,
+    "d2_espn_band_121": d2_espn_band_121,
+    "d2_espn_agg_94": d2_espn_agg_94,
+    "d2_espn_additive": d2_espn_additive,
+    "d2_espn_ov_offense": d2_espn_ov_offense,
+    "d2_espn_no_total_borrow": d2_espn_no_total_borrow,
+    "d2_espn_zero_supported": d2_espn_zero_supported,
+    "d2_espn_zero_unsupp_score": d2_espn_zero_unsupp_score,
+    "d2_espn_zero_unsupp_issue": d2_espn_zero_unsupp_issue,
+    "d3_issue_unsupported": d3_issue_unsupported,
+    "d3_issue_missing_stat": d3_issue_missing_stat,
+    "d3_issue_invalid_val": d3_issue_invalid_val,
+    "d3_issue_invalid_weight": d3_issue_invalid_weight,
+    "d3_issue_missing_total": d3_issue_missing_total,
+    "d3_issue_espn_104": d3_issue_espn_104,
+    "d3_issue_std_missing_comp": d3_issue_std_missing_comp,
+    "dst_swap_card": dst_swap_card,
+    "tv_swap_rec_ctx": tv_swap_rec_ctx,
+    "tv_unsupp_rec_ctx": tv_unsupp_rec_ctx,
+    "mahomes_bounds": mahomes_bounds,
+    "tv_outage_rec_ctx": tv_outage_rec_ctx,
+    "tv_absent_rec_ctx": tv_absent_rec_ctx,
+}))
+`;
+
+  const defRes = runPythonJson(defScript, {
+    env: { DEF_DB: join(defFixture.dir, 'defense_test.db') },
+  });
+
+  // Acceptance 36: Full explicit standard dict + only pts_std 7.5 yields (7.5, 7.5, 7.5)
+  eq(
+    defRes.d1_std_full_score,
+    [7.5, 7.5, 7.5],
+    '36: Explicit standard dict + pts_std 7.5 yields (7.5, 7.5, 7.5)',
+  );
+  eq(defRes.d1_std_full_zero, [0.0, 0.0, 0.0], '36: Explicit total 0.0 stays 0.0');
+  eq(
+    defRes.d1_std_str_score,
+    [7.5, 7.5, 7.5],
+    '36: Numeric string weights in standard dict parsed correctly',
+  );
+  eq(defRes.d1_std_nan_total, null, '36: Non-numeric total in standard equivalence abstains');
+  eq(defRes.d1_std_bool_total, null, '36: Boolean total in standard equivalence abstains');
+
+  // Acceptance 37: Changing / removing required standard weight cannot borrow pts_std
+  eq(defRes.d1_changed_sack, null, '37: Changing sack to 2.0 prevents borrowing pts_std');
+  eq(defRes.d1_removed_st_td, null, '37: Omitting def_st_td prevents borrowing pts_std');
+  eq(
+    defRes.d1_zero_safe,
+    null,
+    '37: Required rule set to 0.0 is not equivalent to standard profile',
+  );
+  eq(defRes.d1_added_yds, null, '37: Adding nonzero yardage rule prevents borrowing pts_std');
+  eq(defRes.d1_added_subtype, null, '37: Adding nonzero subtype rule prevents borrowing pts_std');
+  eq(defRes.d1_nonzero_21_27, null, '37: Nonzero pts_allow_21_27 prevents borrowing pts_std');
+  eq(
+    defRes.d1_missing_total_incomplete,
+    null,
+    '37: Missing standard total and incomplete components abstain',
+  );
+  eq(
+    defRes.d1_missing_total_all_comp,
+    [15.0, 15.0, 15.0],
+    '37: Missing standard total with all components valid calculates exact score',
+  );
+
+  // Acceptance 38: Custom ff 2 projected 1.5 + def_st_td 6 projected 0.25 -> 4.5
+  eq(
+    defRes.d2_ff_st_score,
+    [4.5, 4.5, 4.5],
+    '38: Custom ff=2 + def_st_td=6 scores 4.5 for projected 1.5 and 0.25',
+  );
+  eq(defRes.d2_ff_st_missing, null, '38: Custom component with missing def_st_td abstains');
+  eq(
+    defRes.d2_ff_st_malformed,
+    null,
+    '38: Custom component with malformed string def_st_td abstains',
+  );
+  eq(defRes.d2_ff_st_bool, null, '38: Custom component with boolean stat abstains');
+
+  // Acceptance 39: Explicit band probability pts_allow_0=.2 at weight 10 -> 2
+  eq(
+    defRes.d2_band_score,
+    [2.0, 2.0, 2.0],
+    '39: Band probability pts_allow_0=0.2 at weight 10 scores 2.0',
+  );
+  eq(
+    defRes.d2_band_mean_missing,
+    null,
+    '39: Mean pts_allow=0 without band field cannot satisfy band rule',
+  );
+  eq(defRes.d2_band_out_high, null, '39: Band probability > 1.0 (1.2) rejected');
+  eq(defRes.d2_band_out_low, null, '39: Band probability < 0.0 (-0.1) rejected');
+  eq(defRes.d2_band_inf, null, '39: Infinite band probability rejected');
+  eq(defRes.d2_band_bool, null, '39: Boolean band probability rejected');
+
+  // Acceptance 40: ESPN 103/104 use respective subtype, not def_td
+  eq(defRes.d2_espn_103_ok, [3.0, 3.0, 3.0], '40: ESPN 103 uses def_int_td (weight 6 * 0.5 = 3.0)');
+  eq(
+    defRes.d2_espn_103_wrong_td,
+    null,
+    '40: ESPN 103 abstains when def_int_td missing even if def_td present',
+  );
+  eq(defRes.d2_espn_104_ok, [1.8, 1.8, 1.8], '40: ESPN 104 uses def_fum_td (weight 6 * 0.3 = 1.8)');
+  eq(
+    defRes.d2_espn_104_wrong_td,
+    null,
+    '40: ESPN 104 abstains when def_fum_td missing even if def_td present',
+  );
+  eq(defRes.d2_espn_106_ok, [3.0, 3.0, 3.0], '40: ESPN 106 uses ff (weight 2 * 1.5 = 3.0)');
+  eq(
+    defRes.d2_espn_linear,
+    [-21.0, -21.0, -21.0],
+    '40: ESPN 120 and 127 linear scoring supported (-14 + -7 = -21)',
+  );
+  eq(defRes.d2_espn_band_121, null, '40: Incompatible ESPN band statId 121 rejected (abstains)');
+  eq(defRes.d2_espn_agg_94, null, '40: ESPN aggregate statId 94 rejected (abstains)');
+  eq(
+    defRes.d2_espn_additive,
+    [10.0, 10.0, 10.0],
+    '40: Duplicate ESPN statId 99 entries additively combine (2+3)*2 = 10',
+  );
+  eq(
+    defRes.d2_espn_ov_offense,
+    null,
+    '40: Nonzero pos 16 override on offense item honored as unsupported rule',
+  );
+  eq(
+    defRes.d2_espn_no_total_borrow,
+    null,
+    '40: ESPN custom dictionary never borrows Sleeper total',
+  );
+  eq(
+    defRes.d2_espn_zero_supported,
+    [0.0, 0.0, 0.0],
+    '40: ESPN explicit zero-weight supported rule scores 0.0',
+  );
+  eq(
+    defRes.d2_espn_zero_unsupp_score,
+    null,
+    '40: ESPN with only unsupported zero-weight rule abstains',
+  );
+  eq(
+    defRes.d2_espn_zero_unsupp_issue?.reason,
+    'UNSUPPORTED_RULE',
+    '40: ESPN with only unsupported zero-weight rule reports UNSUPPORTED_RULE',
+  );
+
+  // Acceptance D3: Diagnostic helper issues
+  eq(
+    defRes.d3_issue_unsupported,
+    { reason: 'UNSUPPORTED_RULE', rule: 'unsupported_stat', stat: null },
+    'D3: Unsupported rule emits UNSUPPORTED_RULE diagnostic',
+  );
+  eq(
+    defRes.d3_issue_missing_stat,
+    { reason: 'MISSING_STAT', rule: 'ff', stat: 'ff' },
+    'D3: Missing stat emits MISSING_STAT diagnostic with rule and stat',
+  );
+  eq(
+    defRes.d3_issue_invalid_val,
+    { reason: 'INVALID_VALUE', rule: 'pts_allow_0', stat: 'pts_allow_0' },
+    'D3: Out-of-range band emits INVALID_VALUE diagnostic',
+  );
+  eq(
+    defRes.d3_issue_invalid_weight,
+    { reason: 'INVALID_VALUE', rule: 'sack', stat: null },
+    'D3: Malformed weight emits INVALID_VALUE diagnostic',
+  );
+  eq(
+    defRes.d3_issue_missing_total,
+    { reason: 'MISSING_TOTAL', rule: null, stat: null },
+    'D3: Missing standard total emits MISSING_TOTAL diagnostic',
+  );
+  eq(
+    defRes.d3_issue_espn_104,
+    { reason: 'MISSING_STAT', rule: '104', stat: 'def_fum_td' },
+    'D3: ESPN missing subtype emits MISSING_STAT with ESPN statId',
+  );
+  eq(
+    defRes.d3_issue_std_missing_comp,
+    { reason: 'MISSING_STAT', rule: 'int', stat: 'int' },
+    'D3: Standard equivalence with missing total reuses component loop and reports missing stat',
+  );
+
+  // Acceptance 41: Real temporary SQLite Team View test with controlled transport
+  assert(
+    defRes.dst_swap_card !== null,
+    '41: Team View emits DST swap advice card for higher projected bench DST',
+  );
+  eq(
+    defRes.dst_swap_card?.starter_player,
+    'San Francisco 49ers',
+    '41: Swap card targets starter San Francisco 49ers',
+  );
+  eq(
+    defRes.dst_swap_card?.bench_player,
+    'Baltimore Ravens',
+    '41: Swap card recommends bench Baltimore Ravens',
+  );
+  eq(
+    defRes.dst_swap_card?.starter_points,
+    { lower: 10.0, upper: 10.0 },
+    'Custom DST starter uses configured sack weight',
+  );
+  eq(
+    defRes.dst_swap_card?.bench_points,
+    { lower: 30.0, upper: 30.0 },
+    'Custom DST bench uses configured sack weight',
+  );
+  eq(defRes.dst_swap_card?.guaranteed_gain, 20.0, 'Custom DST swap exposes exact projected gain');
+  eq(
+    defRes.tv_swap_rec_ctx.status,
+    'ready',
+    '41: Clean DST swap Team View recommendation context is ready',
+  );
+  eq(
+    defRes.tv_swap_rec_ctx.defense_projection_issues,
+    [],
+    '41: No defense projection issues when defenses score cleanly',
+  );
+
+  // 41: ESPN unsupported starter defense alongside projected offense (Finding 1)
+  eq(
+    defRes.mahomes_bounds,
+    { lower: 22.0, upper: 22.0 },
+    '41: Offensive swap retains correctly scored starter points alongside unavailable defense',
+  );
+  eq(
+    defRes.tv_unsupp_rec_ctx.status,
+    'partial',
+    '41: Unsupported starter defense alongside projected offense yields partial status',
+  );
+  eq(
+    defRes.tv_unsupp_rec_ctx.reason,
+    'MISSING_PLAYER_PROJECTION',
+    '41: Context reason is MISSING_PLAYER_PROJECTION',
+  );
+  assert(
+    Array.isArray(defRes.tv_unsupp_rec_ctx.defense_projection_issues),
+    '41: defense_projection_issues is an array',
+  );
+  const sfIssue = defRes.tv_unsupp_rec_ctx.defense_projection_issues.find(
+    (i) => i.player === 'San Francisco 49ers',
+  );
+  eq(
+    sfIssue,
+    {
+      player: 'San Francisco 49ers',
+      reason: 'UNSUPPORTED_RULE',
+      rule: '121',
+      stat: null,
+    },
+    '41: Starter defense issue explains exact unsupported rule 121',
+  );
+
+  // 41: Outage context does NOT emit false unsupported rules
+  eq(
+    defRes.tv_outage_rec_ctx.status,
+    'unavailable',
+    '41: Outage recommendation context is unavailable',
+  );
+  eq(
+    defRes.tv_outage_rec_ctx.defense_projection_issues,
+    [],
+    '41: Outage context emits empty defense_projection_issues (no false unsupported rules)',
+  );
+
+  // 41: Absent defense player projection in ready context reports MISSING_STAT with stat='projection'
+  eq(
+    defRes.tv_absent_rec_ctx.status,
+    'partial',
+    '41: Absent defense projection yields partial status',
+  );
+  const absentIssue = defRes.tv_absent_rec_ctx.defense_projection_issues.find(
+    (i) => i.player === 'San Francisco 49ers',
+  );
+  eq(
+    absentIssue,
+    {
+      player: 'San Francisco 49ers',
+      reason: 'MISSING_STAT',
+      rule: null,
+      stat: 'projection',
+    },
+    '41: Absent defense projection reports MISSING_STAT with stat=projection',
+  );
+} finally {
+  defFixture.cleanup();
+}
 const success = finishSuite('In-Season Roster Management & Multi-League Engine');
 if (!success) {
   process.exit(1);

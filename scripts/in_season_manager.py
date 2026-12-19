@@ -827,6 +827,7 @@ ESPN_KNOWN_DST_STAT_IDS = {
     102,
     103,
     104,
+    106,
     120,
     121,
     122,
@@ -844,6 +845,53 @@ ESPN_KNOWN_DST_STAT_IDS = {
     136,
     206,
     209,
+}
+
+SLEEPER_STANDARD_DST_RULES: dict[str, float] = {
+    "sack": 1.0,
+    "int": 2.0,
+    "fum_rec": 2.0,
+    "def_td": 6.0,
+    "def_st_td": 6.0,
+    "safe": 2.0,
+    "blk_kick": 2.0,
+    "pts_allow_0": 10.0,
+    "pts_allow_1_6": 7.0,
+    "pts_allow_7_13": 4.0,
+    "pts_allow_14_20": 1.0,
+    "pts_allow_28_34": -1.0,
+    "pts_allow_35p": -4.0,
+}
+
+SLEEPER_DST_BAND_KEYS: set[str] = {
+    "pts_allow_0",
+    "pts_allow_1_6",
+    "pts_allow_7_13",
+    "pts_allow_14_20",
+    "pts_allow_21_27",
+    "pts_allow_28_34",
+    "pts_allow_35p",
+    "yds_allow_0_100",
+    "yds_allow_100_199",
+    "yds_allow_200_299",
+    "yds_allow_300_349",
+    "yds_allow_350_399",
+    "yds_allow_400_449",
+    "yds_allow_450_499",
+    "yds_allow_500p",
+}
+
+ESPN_SUPPORTED_DST_MAP: dict[int, str] = {
+    95: "int",
+    96: "fum_rec",
+    97: "blk_kick",
+    98: "safe",
+    99: "sack",
+    103: "def_int_td",
+    104: "def_fum_td",
+    106: "ff",
+    120: "pts_allow",
+    127: "yds_allow",
 }
 
 
@@ -1161,19 +1209,225 @@ def _get_setting_weight(settings_dict: dict[str, Any], key: str, default: float)
         return default
 
 
-def _extract_standard_dst_points(stats: dict[str, Any]) -> tuple[float, float, float] | None:
+def _extract_dst_total(
+    stats: dict[str, Any],
+) -> tuple[tuple[float, float, float] | None, dict[str, Any] | None]:
     for key in ("pts_std", "pts_half_ppr"):
         if key in stats and stats[key] is not None:
             val = stats[key]
+            if isinstance(val, bool):
+                return None, {"reason": "INVALID_VALUE", "rule": None, "stat": key}
             try:
                 num = float(val)
                 if math.isfinite(num):
                     r = round(num, 2)
-                    return (r, r, r)
-                return None
+                    return (r, r, r), None
+                return None, {"reason": "INVALID_VALUE", "rule": None, "stat": key}
             except (ValueError, TypeError):
-                return None
-    return None
+                return None, {"reason": "INVALID_VALUE", "rule": None, "stat": key}
+    return None, None
+
+
+def _score_dst_projection(
+    stats: dict[str, Any] | None,
+    league: dict[str, Any] | None,
+) -> tuple[tuple[float, float, float] | None, dict[str, Any] | None]:
+    """Calculates weekly DST projection bounds and diagnostics under league rules."""
+    if not isinstance(stats, dict) or not stats:
+        return None, {"reason": "MISSING_STAT", "rule": None, "stat": "projection"}
+    if not isinstance(league, dict):
+        return None, None
+
+    settings = league.get("settings")
+    if not isinstance(settings, dict):
+        settings = {}
+    platform = str(league.get("platform") or "sleeper").lower()
+
+    if platform == "sleeper":
+        raw_scoring_settings = settings.get("scoring_settings")
+        has_custom_settings = (
+            isinstance(raw_scoring_settings, dict) and len(raw_scoring_settings) > 0
+        )
+        if not has_custom_settings:
+            total_bounds, total_err = _extract_dst_total(stats)
+            if total_err:
+                return None, total_err
+            if total_bounds is not None:
+                return total_bounds, None
+            return None, {"reason": "MISSING_TOTAL", "rule": None, "stat": None}
+
+        # Filter defensive rules once, ignoring offense/kicker/IDP before validating
+        def_rules: dict[str, float] = {}
+        for k, w in raw_scoring_settings.items():
+            if (
+                k in KNOWN_OFFENSE_BASE_KEYS
+                or k in KNOWN_OFFENSE_POS_BONUSES
+                or k in KNOWN_OFFENSE_ONCE_BONUSES
+                or k in KNOWN_OFFENSE_TD_BONUSES
+                or k in KNOWN_K_KEYS
+                or str(k).startswith("idp_")
+            ):
+                continue
+
+            if isinstance(w, bool):
+                return None, {"reason": "INVALID_VALUE", "rule": str(k), "stat": None}
+            try:
+                w_float = float(w)
+                if not math.isfinite(w_float):
+                    return None, {"reason": "INVALID_VALUE", "rule": str(k), "stat": None}
+            except (ValueError, TypeError):
+                return None, {"reason": "INVALID_VALUE", "rule": str(k), "stat": None}
+
+            def_rules[str(k)] = w_float
+
+        # Compare nonzero defensive rules to full standard profile
+        nonzero_rules = {k: w for k, w in def_rules.items() if w != 0.0}
+        is_standard_equiv = nonzero_rules == SLEEPER_STANDARD_DST_RULES
+
+        if is_standard_equiv:
+            total_bounds, total_err = _extract_dst_total(stats)
+            if total_err:
+                return None, total_err
+            if total_bounds is not None:
+                return total_bounds, None
+            # If totals missing, fall through to the SAME component scoring loop below
+
+        # Component scoring loop
+        for k, w_val in def_rules.items():
+            if k not in KNOWN_DST_KEYS and w_val != 0.0:
+                return None, {"reason": "UNSUPPORTED_RULE", "rule": str(k), "stat": None}
+        if not any(k in KNOWN_DST_KEYS for k in def_rules):
+            return None, {"reason": "UNSUPPORTED_RULE", "rule": None, "stat": None}
+
+        for s_name, w_val in def_rules.items():
+            if w_val != 0.0:
+                if s_name not in stats or stats[s_name] is None:
+                    return None, {"reason": "MISSING_STAT", "rule": s_name, "stat": s_name}
+                s_val = stats[s_name]
+                if isinstance(s_val, bool):
+                    return None, {"reason": "INVALID_VALUE", "rule": s_name, "stat": s_name}
+                try:
+                    s_num = float(s_val)
+                    if not math.isfinite(s_num):
+                        return None, {"reason": "INVALID_VALUE", "rule": s_name, "stat": s_name}
+                except (ValueError, TypeError):
+                    return None, {"reason": "INVALID_VALUE", "rule": s_name, "stat": s_name}
+
+                if s_name in SLEEPER_DST_BAND_KEYS and not 0.0 <= s_num <= 1.0:
+                    return None, {"reason": "INVALID_VALUE", "rule": s_name, "stat": s_name}
+
+        if all(w == 0.0 for w in def_rules.values()):
+            return (0.0, 0.0, 0.0), None
+
+        d_pts = sum(float(stats[s_name]) * w for s_name, w in def_rules.items() if w != 0.0)
+        if not math.isfinite(d_pts):
+            return None, {"reason": "INVALID_VALUE", "rule": None, "stat": None}
+
+        d_round = round(d_pts, 2)
+        return (d_round, d_round, d_round), None
+
+    elif platform == "espn":
+        scoring_settings = settings.get("scoring_settings")
+        raw_scoring_items = (
+            scoring_settings.get("scoringItems") if isinstance(scoring_settings, dict) else None
+        )
+        has_custom_espn = isinstance(raw_scoring_items, list) and len(raw_scoring_items) > 0
+        if not has_custom_espn:
+            total_bounds, total_err = _extract_dst_total(stats)
+            if total_err:
+                return None, total_err
+            if total_bounds is not None:
+                return total_bounds, None
+            return None, {"reason": "MISSING_TOTAL", "rule": None, "stat": None}
+
+        configured_espn_rules: dict[str, float] = {}
+        configured_stat_to_sid: dict[str, int] = {}
+        has_supported_rule = False
+
+        for item in raw_scoring_items:
+            if not isinstance(item, dict):
+                continue
+            sid = item.get("statId")
+            if not isinstance(sid, int):
+                continue
+
+            ov = item.get("pointsOverrides")
+            ov_dict = ov if isinstance(ov, dict) else {}
+            has_pos_override = "16" in ov_dict
+
+            if has_pos_override:
+                ov_val = ov_dict["16"]
+                if isinstance(ov_val, bool):
+                    return None, {"reason": "INVALID_VALUE", "rule": str(sid), "stat": None}
+                try:
+                    w_val = float(ov_val)
+                    if not math.isfinite(w_val):
+                        return None, {"reason": "INVALID_VALUE", "rule": str(sid), "stat": None}
+                except (ValueError, TypeError):
+                    return None, {"reason": "INVALID_VALUE", "rule": str(sid), "stat": None}
+            else:
+                if (
+                    sid in ESPN_OFFENSE_BASE_MAP
+                    or sid in ESPN_OFFENSE_BONUSES_MAP
+                    or sid in ESPN_KNOWN_K_STAT_IDS
+                ):
+                    continue
+
+                pts_val = item.get("points", 0.0)
+                if isinstance(pts_val, bool):
+                    return None, {"reason": "INVALID_VALUE", "rule": str(sid), "stat": None}
+                try:
+                    w_val = float(pts_val if pts_val is not None else 0.0)
+                    if not math.isfinite(w_val):
+                        return None, {"reason": "INVALID_VALUE", "rule": str(sid), "stat": None}
+                except (ValueError, TypeError):
+                    return None, {"reason": "INVALID_VALUE", "rule": str(sid), "stat": None}
+
+            if sid not in ESPN_SUPPORTED_DST_MAP:
+                if w_val != 0.0:
+                    return None, {"reason": "UNSUPPORTED_RULE", "rule": str(sid), "stat": None}
+                continue
+
+            stat_name = ESPN_SUPPORTED_DST_MAP[sid]
+            has_supported_rule = True
+            configured_espn_rules[stat_name] = configured_espn_rules.get(stat_name, 0.0) + w_val
+            configured_stat_to_sid[stat_name] = sid
+
+        if not has_supported_rule:
+            return None, {"reason": "UNSUPPORTED_RULE", "rule": None, "stat": None}
+
+        for stat_name, w_val in configured_espn_rules.items():
+            if w_val != 0.0:
+                sid = configured_stat_to_sid[stat_name]
+                if stat_name not in stats or stats[stat_name] is None:
+                    return None, {"reason": "MISSING_STAT", "rule": str(sid), "stat": stat_name}
+                s_val = stats[stat_name]
+                if isinstance(s_val, bool):
+                    return None, {"reason": "INVALID_VALUE", "rule": str(sid), "stat": stat_name}
+                try:
+                    s_num = float(s_val)
+                    if not math.isfinite(s_num):
+                        return None, {
+                            "reason": "INVALID_VALUE",
+                            "rule": str(sid),
+                            "stat": stat_name,
+                        }
+                except (ValueError, TypeError):
+                    return None, {"reason": "INVALID_VALUE", "rule": str(sid), "stat": stat_name}
+
+        if all(w == 0.0 for w in configured_espn_rules.values()):
+            return (0.0, 0.0, 0.0), None
+
+        d_pts = sum(
+            float(stats[s_name]) * w for s_name, w in configured_espn_rules.items() if w != 0.0
+        )
+        if not math.isfinite(d_pts):
+            return None, {"reason": "INVALID_VALUE", "rule": None, "stat": None}
+
+        d_round = round(d_pts, 2)
+        return (d_round, d_round, d_round), None
+
+    return None, None
 
 
 def score_weekly_projection(
@@ -1183,7 +1437,7 @@ def score_weekly_projection(
 ) -> tuple[float, float, float] | None:
     """Calculates conservative lower and upper weekly projection bounds for a player under league rules.
 
-    Returns (lower_bound, upper_bound) or None when unsupported / missing required stats.
+    Returns (lower_bound, upper_bound, base_points) or None when unsupported / missing required stats.
     """
     if not isinstance(stats, dict) or not stats:
         return None
@@ -1193,6 +1447,10 @@ def score_weekly_projection(
     norm_pos = "DST" if str(pos).upper() in ("DEF", "DST", "D/ST") else str(pos).upper()
     if norm_pos not in ("QB", "RB", "WR", "TE", "K", "DST"):
         return None
+
+    if norm_pos == "DST":
+        bounds, _ = _score_dst_projection(stats, league)
+        return bounds
 
     settings = league.get("settings")
     if not isinstance(settings, dict):
@@ -1341,73 +1599,6 @@ def score_weekly_projection(
             k_upper = round(base_k + fg50_cnt * max(fg50_w, fg60_w), 2)
             k_base = round(base_k + fg50_cnt * fg50_w, 2)
             return (k_lower, k_upper, k_base)
-
-        elif norm_pos == "DST":
-            supported_dst_map = {
-                "sack": "sack",
-                "int": "int",
-                "fum_rec": "fum_rec",
-                "def_td": "def_td",
-                "blk_kick": "blk_kick",
-                "safe": "safe",
-            }
-            if not has_custom_settings:
-                return _extract_standard_dst_points(stats)
-
-            configured_dst_rules: dict[str, float] = {}
-            for k, w in raw_scoring_settings.items():
-                if (
-                    k in KNOWN_OFFENSE_BASE_KEYS
-                    or k in KNOWN_OFFENSE_POS_BONUSES
-                    or k in KNOWN_OFFENSE_ONCE_BONUSES
-                    or k in KNOWN_OFFENSE_TD_BONUSES
-                    or k in KNOWN_K_KEYS
-                    or str(k).startswith("idp_")
-                ):
-                    continue
-
-                try:
-                    w_val = float(w)
-                    if not math.isfinite(w_val):
-                        return None
-                except (ValueError, TypeError):
-                    return None
-
-                if k not in supported_dst_map:
-                    if w_val != 0.0:
-                        return None
-                    continue
-
-                stat_name = supported_dst_map[k]
-                s_val = stats.get(stat_name)
-                if w_val != 0.0:
-                    if s_val is None:
-                        return None
-                    try:
-                        s_num = float(s_val)
-                        if not math.isfinite(s_num):
-                            return None
-                    except (ValueError, TypeError):
-                        return None
-                else:
-                    if s_val is not None:
-                        try:
-                            if not math.isfinite(float(s_val)):
-                                return None
-                        except (ValueError, TypeError):
-                            return None
-
-                configured_dst_rules[stat_name] = w_val
-
-            if not configured_dst_rules:
-                return None
-
-            d_pts = sum(
-                float(stats.get(s_name, 0.0) or 0.0) * w
-                for s_name, w in configured_dst_rules.items()
-            )
-            d_round = round(d_pts, 2)
-            return (d_round, d_round, d_round)
 
     elif platform == "espn":
         scoring_settings = settings.get("scoring_settings")
@@ -1585,89 +1776,6 @@ def score_weekly_projection(
             k_base = round(k_pts + fg50_cnt * k_min_w, 2)
             return (k_lower, k_upper, k_base)
 
-        elif norm_pos == "DST":
-            espn_supported_dst = {
-                99: "sack",
-                95: "int",
-                96: "fum_rec",
-                97: "blk_kick",
-                98: "safe",
-            }
-            raw_scoring_items = (
-                scoring_settings.get("scoringItems") if isinstance(scoring_settings, dict) else None
-            )
-            has_custom_espn = isinstance(raw_scoring_items, list) and len(raw_scoring_items) > 0
-            if not has_custom_espn:
-                return _extract_standard_dst_points(stats)
-
-            configured_espn_dst_rules: dict[str, float] = {}
-            for item in raw_scoring_items:
-                if not isinstance(item, dict):
-                    continue
-                sid = item.get("statId")
-                if not isinstance(sid, int):
-                    continue
-
-                ov = item.get("pointsOverrides")
-                ov_dict = ov if isinstance(ov, dict) else {}
-                has_pos_override = "16" in ov_dict
-
-                if has_pos_override:
-                    try:
-                        w_val = float(ov_dict["16"])
-                        if not math.isfinite(w_val):
-                            return None
-                    except (ValueError, TypeError):
-                        return None
-                else:
-                    if (
-                        sid in ESPN_OFFENSE_BASE_MAP
-                        or sid in ESPN_OFFENSE_BONUSES_MAP
-                        or sid in ESPN_KNOWN_K_STAT_IDS
-                    ):
-                        continue
-                    try:
-                        w_val = float(item.get("points", 0.0) or 0.0)
-                        if not math.isfinite(w_val):
-                            return None
-                    except (ValueError, TypeError):
-                        return None
-
-                if sid not in espn_supported_dst:
-                    if w_val != 0.0:
-                        return None
-                    continue
-
-                stat_name = espn_supported_dst[sid]
-                s_val = stats.get(stat_name)
-                if w_val != 0.0:
-                    if s_val is None:
-                        return None
-                    try:
-                        s_num = float(s_val)
-                        if not math.isfinite(s_num):
-                            return None
-                    except (ValueError, TypeError):
-                        return None
-                else:
-                    if s_val is not None:
-                        try:
-                            if not math.isfinite(float(s_val)):
-                                return None
-                        except (ValueError, TypeError):
-                            return None
-
-                configured_espn_dst_rules[stat_name] = w_val
-
-            if not configured_espn_dst_rules:
-                return None
-
-            d_pts = sum(
-                float(stats.get(s_name, 0.0) or 0.0) * w
-                for s_name, w in configured_espn_dst_rules.items()
-            )
-            d_round = round(d_pts, 2)
-            return (d_round, d_round, d_round)
     return None
 
 
@@ -4900,8 +5008,24 @@ def get_team_view_data(
         inj_status, inj_conf = resolve_player_injury_status(p, proj_row)
 
         bounds = None
-        if proj_row and isinstance(proj_row.get("stats"), dict):
-            bounds = score_weekly_projection(proj_row["stats"], cur_league, p_pos)
+        defense_issue = None
+        is_dst = p_pos in ("DEF", "DST", "D/ST")
+
+        if is_dst:
+            if proj_ctx.get("status") == "ready":
+                if proj_row and isinstance(proj_row.get("stats"), dict):
+                    bounds, issue = _score_dst_projection(proj_row["stats"], cur_league)
+                    if bounds is None:
+                        defense_issue = issue
+                elif not is_bye and p_team not in ("", "FA", "NONE"):
+                    defense_issue = {
+                        "reason": "MISSING_STAT",
+                        "rule": None,
+                        "stat": "projection",
+                    }
+        else:
+            if proj_row and isinstance(proj_row.get("stats"), dict):
+                bounds = score_weekly_projection(proj_row["stats"], cur_league, p_pos)
 
         return {
             "player": p,
@@ -4912,6 +5036,7 @@ def get_team_view_data(
             "is_bye": is_bye,
             "is_locked": is_locked,
             "bounds": bounds,
+            "defense_issue": defense_issue,
         }
 
     starters_ctx = [evaluate_player_context(s) for s in starters]
@@ -5144,6 +5269,26 @@ def get_team_view_data(
         rec_status = "ready"
         rec_reason = None
 
+    defense_projection_issues: list[dict[str, Any]] = []
+    if proj_ctx.get("status") == "ready":
+        seen_defense_players: set[str] = set()
+        for p_ctx in starters_ctx + bench_ctx:
+            d_issue = p_ctx.get("defense_issue")
+            if d_issue:
+                p_name = p_ctx["player"].get("name") or "Unknown"
+                p_id = str(p_ctx["player"].get("id") or p_name)
+                if p_id in seen_defense_players:
+                    continue
+                seen_defense_players.add(p_id)
+                defense_projection_issues.append(
+                    {
+                        "player": p_name,
+                        "reason": d_issue["reason"],
+                        "rule": d_issue.get("rule"),
+                        "stat": d_issue.get("stat"),
+                    }
+                )
+
     recommendation_context = {
         "season": proj_ctx.get("season"),
         "week": proj_ctx.get("week"),
@@ -5151,6 +5296,7 @@ def get_team_view_data(
         "fetched_at": proj_ctx.get("fetched_at"),
         "status": rec_status,
         "reason": rec_reason,
+        "defense_projection_issues": defense_projection_issues,
     }
 
     # 2. Drop Candidates (lowest score bench assets with no keeper/dynasty upside)

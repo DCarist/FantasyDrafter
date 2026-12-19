@@ -327,6 +327,60 @@ if (typeof window !== 'undefined' && !window.global) {
         `;
       }
 
+      const defenseIssues = Array.isArray(recCtx.defense_projection_issues)
+        ? recCtx.defense_projection_issues
+        : [];
+      for (const issue of defenseIssues) {
+        const player = issue.player || 'Defense / Special Teams';
+        const reason = issue.reason || 'UNSUPPORTED_RULE';
+        const ruleStr = issue.rule != null ? String(issue.rule) : null;
+        const statStr = issue.stat != null ? String(issue.stat) : null;
+
+        let reasonDesc = 'Custom scoring rule is unsupported for weekly projection evaluation.';
+        if (reason === 'MISSING_STAT') {
+          reasonDesc =
+            statStr === 'projection'
+              ? 'Player projection data is missing from weekly projection feed.'
+              : `Required projected statistic (${statStr || 'unspecified'}) is missing from weekly projection feed.`;
+        } else if (reason === 'INVALID_VALUE') {
+          reasonDesc = statStr
+            ? `Projected statistic (${statStr}) has an invalid or out-of-range value.`
+            : ruleStr
+              ? `Scoring rule (${ruleStr}) weight is invalid or malformed.`
+              : 'Scoring rule weight or projected statistic has an invalid or malformed value.';
+        } else if (reason === 'MISSING_TOTAL') {
+          reasonDesc = 'Standard scoring total projection is missing for this defense.';
+        } else if (reason === 'UNSUPPORTED_RULE') {
+          reasonDesc = ruleStr
+            ? `Scoring rule (${ruleStr}) is unsupported for weekly projection evaluation.`
+            : 'Custom scoring rule is unsupported for weekly projection evaluation.';
+        }
+
+        const detailsParts = [];
+        if (ruleStr) detailsParts.push(`Rule: <code>${esc(ruleStr)}</code>`);
+        if (statStr) detailsParts.push(`Stat: <code>${esc(statStr)}</code>`);
+        const detailsLine =
+          detailsParts.length > 0
+            ? `<div class="meta" style="font-size:11.5px; margin-top:2px">${detailsParts.join(' · ')}</div>`
+            : '';
+
+        cardsHtml += `
+          <div class="advice-card alert-tip">
+            <span class="advice-icon">🛡️</span>
+            <div class="advice-content">
+              <div class="advice-header-line">
+                <span class="advice-type-badge">Defense Projection Diagnostic</span>
+                <span class="advice-reason-badge">${esc(reason)}</span>
+              </div>
+              <div class="advice-details">
+                <b>${esc(player)}</b>: ${esc(reasonDesc)}
+              </div>
+              ${detailsLine}
+            </div>
+          </div>
+        `;
+      }
+
       adviceHtml = `
         <div class="advice-section-container">
           <div class="advice-section-header">
