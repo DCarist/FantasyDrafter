@@ -1,8 +1,8 @@
-# 🏈 Fantasy Drafter
+# 🏈 D.R.A.G.O. Fantasy Assistant
 
-> **Superflex & Dynasty Fantasy Football Draft Board and Real-Time Decision Assistant**
+> **The Draft Research Assistant & Gameday Optimizer - D.R.A.G.O.**
 
-Fantasy Drafter is a fast, responsive fantasy football draft board designed for live drafts, mock drafts, and dynasty startups. It features real-time draft synchronization with **ESPN** and **Sleeper**, dynamic Value Over Replacement Player (VORP) calculation, positional scarcity tracking, pick trading, and customizable roster configurations (Superflex, PPR, 3RR, and custom bench depths).
+DRAGO is a fast, responsive fantasy football draft board designed for live drafts, mock drafts, and dynasty startups. It features real-time draft synchronization with **ESPN** and **Sleeper**, dynamic Value Over Replacement Player (VORP) calculation, positional scarcity tracking, pick trading, and customizable roster configurations (Superflex, PPR, 3RR, and custom bench depths).
 
 ---
 
