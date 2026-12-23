@@ -1295,7 +1295,7 @@ function formatRosterSlotHtml(item, isStarter, teamsCount, byBye = {}) {
   );
 }
 
-// Parses Sleeper API draft settings and user data into FantasyDrafter league settings
+// Parses Sleeper API draft settings and user data into D.R.A.G.O. league settings
 function parseSleeperDraft(draftData, usersData, currentUsernameOrId) {
   if (!draftData) return null;
 

@@ -1,5 +1,5 @@
-// ⚡ Fantasy Drafter — ESPN Live Sync Content Script (Manifest V3)
-// Automatically monitors ESPN Live & Mock Draft Rooms and relays picks to Fantasy Drafter on http://127.0.0.1:8517
+// ⚡ D.R.A.G.O. — ESPN Live Sync Content Script (Manifest V3)
+// Automatically monitors ESPN Live & Mock Draft Rooms and relays picks to D.R.A.G.O. on http://127.0.0.1:8517
 
 (() => {
   const RELAY_HOSTS = ['http://127.0.0.1:8517', 'http://localhost:8517'];
@@ -117,7 +117,7 @@
     if (pill) pill.remove();
     pill = document.createElement('div');
     pill.id = 'fantasy-drafter-extension-pill';
-    pill.innerHTML = '⚡ <b>Fantasy Drafter:</b> Connecting...';
+    pill.innerHTML = '⚡ <b>D.R.A.G.O.:</b> Connecting...';
     Object.assign(pill.style, {
       position: 'fixed',
       top: '18px',
@@ -134,7 +134,7 @@
       transition: 'all 0.2s ease',
       userSelect: 'none',
     });
-    pill.title = 'Click to open Fantasy Drafter Sync Diagnostics';
+    pill.title = 'Click to open D.R.A.G.O. Sync Diagnostics';
     pill.onclick = (e) => {
       e.stopPropagation();
       toggleDiagModal();
@@ -149,18 +149,18 @@
     if (status === 'connected') {
       pill.style.color = '#3ddc84';
       pill.style.borderColor = '#3ddc84';
-      pill.innerHTML = `⚡ <b>Fantasy Drafter:</b> ${text || `Connected & Synced${countTag}`}`;
+      pill.innerHTML = `⚡ <b>D.R.A.G.O.:</b> ${text || `Connected & Synced${countTag}`}`;
     } else if (status === 'pick') {
       pill.style.color = '#58a6ff';
       pill.style.borderColor = '#58a6ff';
-      pill.innerHTML = `⚡ <b>Fantasy Drafter:</b> ${text}`;
+      pill.innerHTML = `⚡ <b>D.R.A.G.O.:</b> ${text}`;
       setTimeout(() => {
         setPillStatus('connected');
       }, 2500);
     } else {
       pill.style.color = '#ffb454';
       pill.style.borderColor = '#ffb454';
-      pill.innerHTML = `⚡ <b>Fantasy Drafter:</b> ${text || 'Looking for Fantasy Drafter (127.0.0.1:8517)...'}`;
+      pill.innerHTML = `⚡ <b>D.R.A.G.O.:</b> ${text || 'Looking for D.R.A.G.O. (127.0.0.1:8517)...'}`;
     }
   }
 
@@ -651,7 +651,7 @@
     createPill();
     postRelay('/api/sync/pick', pickData);
     setPillStatus('pick', `Drafted #${pickData.overall || ''} ${pickData.name}`);
-    console.log('⚡ [Fantasy Drafter ESPN Sync] Pick sent:', pickData);
+    console.log('⚡ [D.R.A.G.O. ESPN Sync] Pick sent:', pickData);
   }
 
   function sendSnapshot(picksList, leagueInfo) {
@@ -814,7 +814,7 @@
     sendPing();
     scanDraftRoom(true);
     console.log(
-      '⚡ [Fantasy Drafter ESPN Sync] Forced re-sync executed:',
+      '⚡ [D.R.A.G.O. ESPN Sync] Forced re-sync executed:',
       totalDetectedPicks.length,
       'picks dispatched.',
     );
@@ -832,7 +832,7 @@
 
     setInterval(() => scanDraftRoom(false), 400);
     setInterval(sendPing, 3500);
-    console.log('⚡ [Fantasy Drafter] ESPN Live Sync loaded and active.');
+    console.log('⚡ [D.R.A.G.O.] ESPN Live Sync loaded and active.');
     return true;
   }
 

@@ -244,7 +244,7 @@ def main():
     # Write out JS
     if args.out_js:
         with open(args.out_js, "w", encoding="utf-8") as f:
-            f.write("// Master players and rankings dataset for Ken's Fantasy Drafter\n")
+            f.write("// Master players and rankings dataset for D.R.A.G.O.\n")
             f.write("window.DRAFT_DATA = ")
             json.dump(data, f, indent=1)
             f.write(";\n")

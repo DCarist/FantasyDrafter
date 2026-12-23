@@ -1,4 +1,4 @@
-// ⚡ Live Draft Synchronization Client for Fantasy Drafter (Sleeper & ESPN)
+// ⚡ Live Draft Synchronization Client for D.R.A.G.O. (Sleeper & ESPN)
 ((global) => {
   const SYNC_CHANNEL_NAME = 'fantasy_drafter_sync';
 

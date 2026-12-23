@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Fantasy Drafter — Local Server & Cross-Origin Live Sync Relay
+D.R.A.G.O. Fantasy Assistant — Local Server & Cross-Origin Live Sync Relay
 Serves the web application and provides a real-time CORS-enabled relay bridge
-between the ESPN Live Draft Room bookmarklet / extension and Fantasy Drafter.
+between the ESPN Live Draft Room bookmarklet / extension and D.R.A.G.O.
 Supports HTTP Fetch, Private Network Access (PNA), Image Beacons, SSE, and REST Polling.
 """
 
@@ -60,7 +60,7 @@ def init_logging(port=PORT, api_version=MANAGER_API_VERSION):
         with log_file_lock, open(LAST_RUN_LOG, "w", encoding="utf-8") as f:
             now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             f.write("=" * 80 + "\n")
-            f.write("Fantasy Drafter — Server & Sync Event Log\n")
+            f.write("D.R.A.G.O. Fantasy Assistant — Server & Sync Event Log\n")
             f.write(f"Session Started: {now_str} (Port {port}, API Version {api_version})\n")
             f.write("=" * 80 + "\n\n")
     except Exception as e:
@@ -255,7 +255,7 @@ def merge_league_registration(
     )
     league_season = str(season or previous.get("season") or "2026")
     effective_team = (
-        str(my_team_id)
+        str(my_team_id).strip()
         if my_team_id is not None and str(my_team_id).strip()
         else previous.get("my_team_id")
     )
@@ -274,6 +274,28 @@ def merge_league_registration(
                 if str(stored_key).lower().replace("_", "").replace("-", "") in aliases:
                     del merged_settings[stored_key]
             merged_settings[canonical] = value
+
+    if str(platform).lower() == "sleeper":
+        import scripts.in_season_manager as mgr
+
+        prev_team = previous.get("my_team_id")
+        incoming_team_str = str(my_team_id).strip() if my_team_id is not None else ""
+        if incoming_team_str and not incoming_team_str.isdigit():
+            # Non-numeric Sleeper identifier is a username, not a numeric roster_id
+            if not merged_settings.get("platformUserId"):
+                merged_settings["platformUserId"] = incoming_team_str
+            merged_settings["username"] = incoming_team_str
+            effective_team = (
+                str(prev_team).strip()
+                if prev_team is not None and str(prev_team).strip().isdigit()
+                else None
+            )
+        else:
+            resolved_user = mgr.resolve_sleeper_username(merged_settings)
+            if resolved_user:
+                merged_settings["username"] = resolved_user
+            elif mgr._is_likely_roster_slot(merged_settings.get("username")):
+                merged_settings.pop("username", None)
     return platform, league_name, league_season, merged_settings, effective_team
 
 
@@ -1444,19 +1466,33 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                         if isinstance(incoming_settings, dict)
                         else None
                     )
-                    my_team = (
-                        item.get("my_team_id")
-                        or (
+                    resolved_platform = str(
+                        incoming_platform
+                        or (existing.get("platform") if existing else None)
+                        or "manual"
+                    ).lower()
+                    if resolved_platform == "manual":
+                        my_team = (
+                            item.get("my_team_id")
+                            or (
+                                incoming_settings.get("platformUserId")
+                                if isinstance(incoming_settings, dict)
+                                else None
+                            )
+                            or (
+                                incoming_settings.get("slot")
+                                if isinstance(incoming_settings, dict)
+                                else None
+                            )
+                        )
+                    elif resolved_platform == "sleeper":
+                        my_team = item.get("my_team_id")
+                    else:
+                        my_team = item.get("my_team_id") or (
                             incoming_settings.get("platformUserId")
                             if isinstance(incoming_settings, dict)
                             else None
                         )
-                        or (
-                            incoming_settings.get("slot")
-                            if isinstance(incoming_settings, dict)
-                            else None
-                        )
-                    )
 
                     platform, name, season, settings, team = merge_league_registration(
                         existing=existing,
@@ -1467,13 +1503,14 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                         my_team_id=my_team,
                         default_name="Imported League",
                     )
+                    final_team = team or ("1" if platform == "manual" else None)
                     saved = mgr.save_league(
                         lid,
                         platform,
                         name,
                         season,
                         settings,
-                        team or "1",
+                        final_team,
                     )
                     existing_by_id[lid] = {
                         **(existing or {}),
@@ -1483,7 +1520,7 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                         "name": name,
                         "season": season,
                         "settings": settings,
-                        "my_team_id": team or "1",
+                        "my_team_id": final_team,
                     }
 
                     if platform == "manual":
@@ -1513,6 +1550,62 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                     self.send_json({"ok": True, "leagues": leagues})
                     return
 
+                if action == "sync_all" or body.get("sync_all"):
+                    all_leagues = mgr.get_leagues()
+                    req_ids = body.get("league_ids")
+                    if isinstance(req_ids, list) and len(req_ids) > 0:
+                        id_set = {str(x) for x in req_ids}
+                        target_leagues = [
+                            lg for lg in all_leagues if str(lg.get("id", "")) in id_set
+                        ]
+                    else:
+                        target_leagues = all_leagues
+                    raw_manual_drafts = body.get("manual_drafts")
+                    manual_drafts = raw_manual_drafts if isinstance(raw_manual_drafts, dict) else {}
+                    statuses = mgr.sync_portfolio_leagues(
+                        target_leagues, manual_drafts=manual_drafts
+                    )
+                    synced_cnt = sum(1 for st in statuses if st.get("ok"))
+                    failed_cnt = len(statuses) - synced_cnt
+                    self.send_json(
+                        {
+                            "ok": failed_cnt == 0,
+                            "total": len(statuses),
+                            "synced": synced_cnt,
+                            "failed": failed_cnt,
+                            "league_statuses": statuses,
+                        }
+                    )
+                    return
+
+                if action == "sync_all" or body.get("sync_all"):
+                    all_leagues = mgr.get_leagues()
+                    req_ids = body.get("league_ids")
+                    if isinstance(req_ids, list) and len(req_ids) > 0:
+                        id_set = {str(x) for x in req_ids}
+                        target_leagues = [
+                            lg for lg in all_leagues if str(lg.get("id", "")) in id_set
+                        ]
+                    else:
+                        target_leagues = all_leagues
+                    raw_manual_drafts = body.get("manual_drafts")
+                    manual_drafts = raw_manual_drafts if isinstance(raw_manual_drafts, dict) else {}
+                    statuses = mgr.sync_portfolio_leagues(
+                        target_leagues, manual_drafts=manual_drafts
+                    )
+                    synced_cnt = sum(1 for st in statuses if st.get("ok"))
+                    failed_cnt = len(statuses) - synced_cnt
+                    self.send_json(
+                        {
+                            "ok": failed_cnt == 0,
+                            "total": len(statuses),
+                            "synced": synced_cnt,
+                            "failed": failed_cnt,
+                            "league_statuses": statuses,
+                        }
+                    )
+                    return
+
                 target_league_id = body.get("league_id")
                 remote_id = str(body.get("remote_league_id") or "")
                 platform = body.get("platform")
@@ -1534,8 +1627,16 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                                 or settings.get("remote_league_id")
                                 or ""
                             )
-                        if not body.get("username") and existing.get("my_team_id"):
-                            body["username"] = existing.get("my_team_id")
+                        if (platform or "sleeper").lower() == "sleeper":
+                            resolved_user = mgr.resolve_sleeper_username(
+                                settings,
+                                my_team_id=existing.get("my_team_id"),
+                                explicit_username=body.get("username"),
+                            )
+                            if resolved_user:
+                                body["username"] = resolved_user
+                            else:
+                                body.pop("username", None)
 
                 # Handle demo leagues gracefully
                 if target_league_id and str(target_league_id).startswith("league_demo_"):
@@ -1554,6 +1655,22 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
 
                 # Handle manual or draft board state sync
                 if platform == "manual":
+                    existing_platform = (
+                        str(existing.get("platform") or "").lower() if existing else ""
+                    )
+                    if existing is not None and existing_platform in ("sleeper", "espn"):
+                        self.send_json(
+                            {
+                                "ok": False,
+                                "error": (
+                                    f"League '{existing.get('name') or target_league_id}' is "
+                                    f"connected to {existing_platform.upper()}; sync from its "
+                                    "live platform instead of overwriting from the draft board."
+                                ),
+                            },
+                            status=400,
+                        )
+                        return
                     draft_state = body.get("draft_state")
                     if draft_state and isinstance(draft_state, dict):
                         res = mgr.ingest_draft_board_rosters(
@@ -2079,7 +2196,9 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Fantasy Drafter — Local Server & Live Sync Relay")
+    parser = argparse.ArgumentParser(
+        description="D.R.A.G.O. Fantasy Assistant — Local Server & Live Sync Relay"
+    )
     parser.add_argument(
         "port_pos",
         nargs="?",
@@ -2137,7 +2256,7 @@ def main():
         if is_port_in_use:
             sys.stderr.write(
                 f"\n[ERROR] Port {port} is already in use by another process.\n"
-                f"A Fantasy Drafter server may already be running at http://127.0.0.1:{port}/\n"
+                f"A D.R.A.G.O. server may already be running at http://127.0.0.1:{port}/\n"
                 f"Please stop the existing process before starting a new server, or choose another port with --port.\n\n"
             )
             sys.exit(1)
@@ -2155,12 +2274,12 @@ def main():
     relay_url = f"http://127.0.0.1:{port}/api/sync/"
 
     log_event("==================================================================")
-    log_event(f"🏈 Fantasy Drafter Server running at: {server_url}")
+    log_event(f"🏈 D.R.A.G.O. Server running at: {server_url}")
     log_event(f"⚡ Live Sync Relay active at: {relay_url}")
     log_event(f"📝 Event log persistent output saved to: {LAST_RUN_LOG}")
     log_event(f"🔧 Manager API Version: {MANAGER_API_VERSION}")
     if open_browser:
-        log_event("🌐 Opening Fantasy Drafter in your default web browser...")
+        log_event("🌐 Opening D.R.A.G.O. in your default web browser...")
     log_event("⌨️  Press Ctrl+C to stop the server.")
     log_event("==================================================================")
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Test runner for FantasyDrafter.
+// Test runner for D.R.A.G.O.
 // Discovers and runs test-draft-logic.mjs and all tests in tests/*.test.mjs
 
 import { spawn } from 'node:child_process';
@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 console.log('=============================================');
-console.log('     FantasyDrafter Test Suite Runner        ');
+console.log('     D.R.A.G.O. Test Suite Runner            ');
 console.log('=============================================\n');
 
 const root = dirname(fileURLToPath(import.meta.url));

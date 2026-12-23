@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated Rankings Updater for Ken's Fantasy Drafter.
+"""Automated Rankings Updater for D.R.A.G.O. Fantasy Assistant.
 
 Fetches and merges rankings across multiple league formats:
 - Dynasty Superflex & Dynasty 1QB
@@ -371,7 +371,7 @@ def update_rankings(
     dry_run=False,
     offline=False,
 ):
-    print("=== Fantasy Drafter Live Rankings Updater ===")
+    print("=== D.R.A.G.O. Live Rankings Updater ===")
 
     is_local_source = (ecr_source and not str(ecr_source).startswith(("http://", "https://"))) or (
         values_source and not str(values_source).startswith(("http://", "https://"))
@@ -1018,7 +1018,7 @@ def update_rankings(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Automated Rankings Updater for Ken's Fantasy Drafter."
+        description="Automated Rankings Updater for D.R.A.G.O. Fantasy Assistant."
     )
     parser.add_argument("--ecr-source", default=None, help="URL or local file path for ECR CSV")
     parser.add_argument(

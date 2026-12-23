@@ -1,6 +1,6 @@
 """Canonical injury status normalization and duration-aware valuation adjustments.
 
-Shared interface for FantasyDrafter in-season injury tracking and valuation.
+Shared interface for D.R.A.G.O. in-season injury tracking and valuation.
 """
 
 from __future__ import annotations

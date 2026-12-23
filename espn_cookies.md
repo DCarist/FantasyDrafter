@@ -1,6 +1,6 @@
 # How to Retrieve ESPN Private League Cookies (`SWID` & `espn_s2`)
 
-To synchronize private ESPN fantasy leagues with **FantasyDrafter**, ESPN requires two authentication cookies: **`SWID`** and **`espn_s2`**.
+To synchronize private ESPN fantasy leagues with **D.R.A.G.O.**, ESPN requires two authentication cookies: **`SWID`** and **`espn_s2`**.
 
 > [!NOTE]
 > If your ESPN fantasy league is **Public**, you do not need to provide cookies—only **Private** leagues require `SWID` and `espn_s2`.
@@ -66,9 +66,9 @@ Use the filter/search box located above the cookie table:
 
 ---
 
-## Step 5: Enter into FantasyDrafter
+## Step 5: Enter into D.R.A.G.O.
 
-1. In FantasyDrafter, click the **⚙️ League Setup** button (available in the draft header, in-season subheader, or on any league card).
+1. In D.R.A.G.O., click the **⚙️ League Setup** button (available in the draft header, in-season subheader, or on any league card).
 2. Under the **In-Season Manager & Platform Connection** section:
    * **Platform Provider**: Select `ESPN Fantasy`.
    * **Platform League ID**: Enter your ESPN League ID (found in your browser address bar when viewing your league, e.g. `leagueId=12345678`).

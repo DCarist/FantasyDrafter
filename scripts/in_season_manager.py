@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""In-Season Roster Management & Multi-League Engine for Fantasy Drafter.
+"""In-Season Roster Management & Multi-League Engine for D.R.A.G.O.
 
 Provides SQLite persistence for in-season leagues, date-partitioned snapshots,
 Sleeper/ESPN roster syncing, player news aggregation, multi-league waiver wire
@@ -3722,7 +3722,7 @@ def refresh_player_news(
                 req = urllib.request.Request(
                     f_url,
                     headers={
-                        "User-Agent": "FantasyDrafter/1.0 (NFL Player News Aggregator; +https://github.com/FantasyDrafter)",
+                        "User-Agent": "DRAGO/1.0 (NFL Player News Aggregator)",
                         "Accept": "application/rss+xml, application/xml, text/xml; q=0.9, */*; q=0.8",
                     },
                 )
@@ -4951,6 +4951,20 @@ def get_team_view_data(
     target_team_id = team_id or (cur_league.get("my_team_id") if cur_league else None)
 
     my_roster = next((r for r in rosters if str(r["team_id"]) == str(target_team_id)), None)
+    if not my_roster and cur_league and str(cur_league.get("platform") or "").lower() == "sleeper":
+        sleeper_user = resolve_sleeper_username(
+            cur_league.get("settings"), my_team_id=target_team_id
+        )
+        if sleeper_user:
+            norm_user = normalize_name(sleeper_user)
+            user_matches = [
+                r
+                for r in rosters
+                if normalize_name(r.get("owner_name") or "") == norm_user
+                or normalize_name(r.get("team_name") or "") == norm_user
+            ]
+            if len(user_matches) == 1:
+                my_roster = user_matches[0]
     if not my_roster:
         my_roster = rosters[0]
 
@@ -5928,7 +5942,7 @@ def load_sleeper_players(cache_dir: str | None = None) -> dict[str, dict[str, An
                 pass
 
         url = "https://api.sleeper.app/v1/players/nfl"
-        req = urllib.request.Request(url, headers={"User-Agent": "FantasyDrafter/1.1"})
+        req = urllib.request.Request(url, headers={"User-Agent": "DRAGO/1.1"})
         try:
             with urllib.request.urlopen(req, timeout=15) as res:
                 raw = json.loads(res.read().decode("utf-8"))
@@ -5955,7 +5969,7 @@ def discover_sleeper_leagues(
 ) -> list[dict[str, Any]]:
     """Fetches user ID and auto-discovers all NFL leagues for a Sleeper username."""
     user_url = f"https://api.sleeper.app/v1/user/{urllib.parse.quote(username.strip())}"
-    req = urllib.request.Request(user_url, headers={"User-Agent": "FantasyDrafter/1.1"})
+    req = urllib.request.Request(user_url, headers={"User-Agent": "DRAGO/1.1"})
 
     try:
         with urllib.request.urlopen(req, timeout=10) as res:
@@ -5977,7 +5991,7 @@ def discover_sleeper_leagues(
 
     for s_year in seasons_to_check:
         leagues_url = f"https://api.sleeper.app/v1/user/{user_id}/leagues/nfl/{s_year}"
-        req2 = urllib.request.Request(leagues_url, headers={"User-Agent": "FantasyDrafter/1.1"})
+        req2 = urllib.request.Request(leagues_url, headers={"User-Agent": "DRAGO/1.1"})
         try:
             with urllib.request.urlopen(req2, timeout=10) as res:
                 leagues_data = json.loads(res.read().decode("utf-8"))
@@ -6012,6 +6026,43 @@ def discover_sleeper_leagues(
     return discovered
 
 
+def _is_likely_roster_slot(value: Any) -> bool:
+    """Returns True for small 1-2 digit integers (1..32) representing draft slots or Sleeper roster IDs."""
+    if value is None or isinstance(value, bool):
+        return False
+    s = str(value).strip()
+    return s.isdigit() and 1 <= int(s) <= 32
+
+
+def resolve_sleeper_username(
+    settings: dict[str, Any] | None,
+    my_team_id: Any = None,
+    explicit_username: Any = None,
+) -> str | None:
+    """Resolves the Sleeper username or user_id for team matching without mistaking a numeric roster slot for a username."""
+    candidates: list[Any] = [explicit_username]
+    if isinstance(settings, dict):
+        candidates.extend(
+            [
+                settings.get("platformUserId"),
+                settings.get("platform_user_id"),
+                settings.get("sleeperUsername"),
+                settings.get("username"),
+            ]
+        )
+    for cand in candidates:
+        if cand is None or isinstance(cand, bool):
+            continue
+        s = str(cand).strip()
+        if s and not _is_likely_roster_slot(s):
+            return s
+    if my_team_id is not None and not isinstance(my_team_id, bool):
+        s = str(my_team_id).strip()
+        if s and not s.isdigit():
+            return s
+    return None
+
+
 def fetch_sleeper_league(
     remote_league_id: str | int,
     my_username: str | None = None,
@@ -6034,7 +6085,7 @@ def fetch_sleeper_league(
 
     # 1. Fetch league metadata
     league_url = f"https://api.sleeper.app/v1/league/{clean_id}"
-    req = urllib.request.Request(league_url, headers={"User-Agent": "FantasyDrafter/1.1"})
+    req = urllib.request.Request(league_url, headers={"User-Agent": "DRAGO/1.1"})
     try:
         with urllib.request.urlopen(req, timeout=10) as res:
             lg_data = json.loads(res.read().decode("utf-8"))
@@ -6051,7 +6102,7 @@ def fetch_sleeper_league(
 
     # 2. Fetch users
     users_url = f"https://api.sleeper.app/v1/league/{clean_id}/users"
-    req_u = urllib.request.Request(users_url, headers={"User-Agent": "FantasyDrafter/1.1"})
+    req_u = urllib.request.Request(users_url, headers={"User-Agent": "DRAGO/1.1"})
     try:
         with urllib.request.urlopen(req_u, timeout=10) as res:
             users_data = json.loads(res.read().decode("utf-8"))
@@ -6060,14 +6111,19 @@ def fetch_sleeper_league(
 
     user_map = {}
     matching_user_ids = []
+    norm_my_username = normalize_name(my_username) if my_username else ""
+    raw_my_username = str(my_username).strip() if my_username else ""
     for u in users_data:
         uid = u.get("user_id")
-        dname = u.get("display_name", "")
-        tname = u.get("metadata", {}).get("team_name") or dname
-        user_map[uid] = {"display_name": dname, "team_name": tname}
-        if my_username and (
-            normalize_name(dname) == normalize_name(my_username)
-            or normalize_name(tname) == normalize_name(my_username)
+        uname = u.get("username", "") or ""
+        dname = u.get("display_name", "") or ""
+        tname = (u.get("metadata") or {}).get("team_name") or dname
+        user_map[uid] = {"display_name": dname, "team_name": tname, "username": uname}
+        if raw_my_username and (
+            (uid is not None and str(uid).strip() == raw_my_username)
+            or (uname and normalize_name(uname) == norm_my_username)
+            or (dname and normalize_name(dname) == norm_my_username)
+            or (tname and normalize_name(tname) == norm_my_username)
         ):
             matching_user_ids.append(uid)
 
@@ -6075,7 +6131,7 @@ def fetch_sleeper_league(
 
     # 3. Fetch rosters
     rosters_url = f"https://api.sleeper.app/v1/league/{clean_id}/rosters"
-    req_r = urllib.request.Request(rosters_url, headers={"User-Agent": "FantasyDrafter/1.1"})
+    req_r = urllib.request.Request(rosters_url, headers={"User-Agent": "DRAGO/1.1"})
     try:
         with urllib.request.urlopen(req_r, timeout=10) as res:
             rosters_data = json.loads(res.read().decode("utf-8"))
@@ -6256,8 +6312,8 @@ def fetch_sleeper_league(
             new_settings["type"] = int(sleeper_type)
         except (ValueError, TypeError):
             new_settings["type"] = sleeper_type
-    if my_username:
-        new_settings["username"] = my_username
+    if my_username and not _is_likely_roster_slot(str(my_username)):
+        new_settings["username"] = str(my_username).strip()
 
     return PreparedLeagueSync(
         league_id=local_lid,
@@ -6615,9 +6671,7 @@ def fetch_single_league(
                     ok=False,
                     error="No valid numeric Sleeper League ID found",
                 )
-            username = settings.get("username")
-            if not username and my_team_id and not str(my_team_id).isdigit():
-                username = str(my_team_id)
+            username = resolve_sleeper_username(settings, my_team_id=my_team_id)
             return fetch_sleeper_league(
                 clean_id,
                 my_username=username,
@@ -6736,6 +6790,12 @@ def persist_prepared_sync(
             merged = dict(existing_league["settings"])
             merged.update(new_settings)
             new_settings = merged
+        if _is_likely_roster_slot(new_settings.get("username")):
+            healed_user = resolve_sleeper_username(new_settings)
+            if healed_user:
+                new_settings["username"] = healed_user
+            else:
+                new_settings.pop("username", None)
 
         matching_ids = prepared.matching_roster_ids or []
         if len(matching_ids) == 1:
@@ -6793,6 +6853,12 @@ def persist_prepared_sync(
             merged = dict(existing_league["settings"])
             merged.update(new_settings)
             new_settings = merged
+        if _is_likely_roster_slot(new_settings.get("username")):
+            healed_user = resolve_sleeper_username(new_settings)
+            if healed_user:
+                new_settings["username"] = healed_user
+            else:
+                new_settings.pop("username", None)
 
         teams_data = (prepared.raw_response or {}).get("teams", [])
         resolved_my_team_id = prepared.my_team_id
@@ -7845,11 +7911,18 @@ def sync_nfl_weekly_stats(
 
             for pid, s in stats_data.items():
                 pid_str = str(pid)
+                if pid_str.startswith("TEAM_"):
+                    # Sleeper weekly feeds include TEAM_<ABBR> team-total aggregates, not players
+                    continue
                 pinfo = sleeper_players.get(pid_str)
 
                 resolved = _resolve_sleeper_player_identity(pinfo, pid_str) if pinfo else None
                 raw_gp = s.get("gp")
                 has_finite_gp = raw_gp is not None and _is_finite_number(raw_gp)
+                has_fantasy_activity = any(
+                    s.get(k) is not None and _is_finite_number(s.get(k)) and float(s.get(k)) != 0.0
+                    for k in ("pts_ppr", "pts_half_ppr", "pts_std", "off_snp")
+                )
 
                 if resolved:
                     pname, pos, team = resolved
@@ -7921,12 +7994,17 @@ def sync_nfl_weekly_stats(
                             )
                         elif gp_val <= 0.0:
                             explicit_nonparticipant_pids.add(pid_str)
-                    else:
+                    elif has_fantasy_activity:
+                        # Real Sleeper feeds include ~800 dressed/active non-playing players
+                        # (e.g. gms_active=1.0, pos_rank_*) without a gp key and with zero
+                        # fantasy stats. Only missing-gp records with actual fantasy activity
+                        # indicate an incomplete historical feed.
                         has_partial_known_record = True
                 else:
-                    if has_finite_gp and float(raw_gp) <= 0.0:
-                        pass
-                    else:
+                    if not (
+                        (has_finite_gp and float(raw_gp) <= 0.0)
+                        or (not has_finite_gp and not has_fantasy_activity)
+                    ):
                         has_unresolved_positive_or_missing = True
 
             if not has_resolved_identity:
@@ -8908,6 +8986,6 @@ if __name__ == "__main__":
         p_res = get_player_details(args.player_details)
         print(json.dumps(p_res, indent=2))
     else:
-        print("Initializing Fantasy Drafter In-Season SQLite Store...")
+        print("Initializing D.R.A.G.O. In-Season SQLite Store...")
         seed_res = seed_demo_data()
         print("Seed result:", json.dumps(seed_res, indent=2))

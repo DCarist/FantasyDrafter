@@ -984,7 +984,7 @@ uiSandbox.renderManagerView();
 const incompatibleHtml = managerView.innerHTML;
 assert(
   incompatibleHtml.includes(
-    'This server predates news sync. Stop/restart Fantasy Drafter, then reload this page.',
+    'This server predates news sync. Stop/restart D.R.A.G.O., then reload this page.',
   ),
   'Displays persistent, actionable restart/reload message for incompatible server',
 );
@@ -4342,6 +4342,123 @@ eq(
   false,
   'Offline failure does not attempt data fetch with invalid activeLeagueId',
 );
+
+// --- Connected Leagues: Live-provider draft row protection & Refresh All Leagues ---
+const bulkLc = setupSandboxWithAutoStyles();
+const bulkStore = new Map();
+bulkLc.sb.localStorage.getItem = (k) => bulkStore.get(k) ?? null;
+bulkLc.sb.localStorage.setItem = (k, v) => bulkStore.set(k, String(v));
+bulkStore.set(
+  'fantasy_drafter_leagues_manifest',
+  JSON.stringify({
+    activeLeagueId: 'lg_sl_1',
+    leagues: [
+      { id: 'lg_sl_1', name: 'Sleeper Dynasty' },
+      { id: 'lg_espn_1', name: 'Office ESPN' },
+      { id: 'lg_man_1', name: 'Manual Board' },
+    ],
+  }),
+);
+bulkStore.set(
+  'fantasy_drafter_league_lg_sl_1',
+  JSON.stringify({
+    settings: { platform: 'sleeper', platformLeagueId: '111', platformUserId: 'UserA', slot: 2 },
+    log: [],
+  }),
+);
+bulkStore.set(
+  'fantasy_drafter_league_lg_espn_1',
+  JSON.stringify({
+    settings: { platform: 'espn', platformLeagueId: '222', slot: 3 },
+    log: [],
+  }),
+);
+bulkStore.set(
+  'fantasy_drafter_league_lg_man_1',
+  JSON.stringify({
+    settings: { platform: 'manual', slot: 1 },
+    log: [{ overall: 1, playerId: 10 }],
+  }),
+);
+
+vm.runInContext(readFileSync('js/roster-manager-state.js', 'utf8'), bulkLc.sb);
+vm.runInContext(readFileSync('js/roster-manager-ui.js', 'utf8'), bulkLc.sb);
+
+const bulkManagerView = bulkLc.sb.document.getElementById('manager_views_container');
+bulkLc.sb.inSeasonState.isServerOnline = true;
+bulkLc.sb.inSeasonState.currentView = 'leagues';
+bulkLc.sb.inSeasonState.leagues = [
+  { id: 'lg_sl_1', name: 'Sleeper Dynasty', platform: 'sleeper', season: '2026', team_count: 12 },
+  { id: 'lg_espn_1', name: 'Office ESPN', platform: 'espn', season: '2026', team_count: 10 },
+  { id: 'lg_man_1', name: 'Manual Board', platform: 'manual', season: '2026', team_count: 12 },
+];
+bulkLc.sb.renderManagerView();
+const leaguesDashHtml = bulkManagerView.innerHTML;
+
+assert(
+  leaguesDashHtml.includes('syncAllManagerLeagues') &&
+    leaguesDashHtml.includes('Refresh All Leagues'),
+  'Connected Leagues Dashboard renders Refresh All Leagues button',
+);
+assert(
+  leaguesDashHtml.includes("syncManagerLeague('lg_sl_1', this)") &&
+    leaguesDashHtml.includes('Sync Sleeper'),
+  'Draft window row for connected Sleeper league routes to live Sleeper sync instead of draft overwrite',
+);
+assert(
+  leaguesDashHtml.includes("syncManagerLeague('lg_espn_1', this)") &&
+    leaguesDashHtml.includes('Sync ESPN'),
+  'Draft window row for connected ESPN league routes to live ESPN sync instead of draft overwrite',
+);
+assert(
+  leaguesDashHtml.includes("syncDraftBoardRoster('lg_man_1', this)"),
+  'Draft window row for manual league retains manual draft board re-sync',
+);
+
+const syncRequests = [];
+bulkLc.sb.alert = () => {};
+bulkLc.sb.fetch = async (url, opts) => {
+  const body = opts?.body ? JSON.parse(opts.body) : null;
+  if (url === '/api/manager/sync') {
+    syncRequests.push(body);
+    if (body?.action === 'sync_all') {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          total: 3,
+          synced: 3,
+          failed: 0,
+          league_statuses: [],
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ ok: true, teams_synced: 12 }) };
+  }
+  return { ok: true, json: async () => ({ ok: true, leagues: bulkLc.sb.inSeasonState.leagues }) };
+};
+
+// Even direct syncDraftBoardRoster on a Sleeper league must delegate to live platform sync
+await bulkLc.sb.syncDraftBoardRoster('lg_sl_1');
+eq(syncRequests.length, 1, 'syncDraftBoardRoster on Sleeper league sends one sync request');
+eq(
+  syncRequests[0],
+  { league_id: 'lg_sl_1' },
+  'syncDraftBoardRoster on Sleeper league never sends platform: manual or draft_state',
+);
+
+// syncAllLeagues sends action: sync_all with manual_drafts containing ONLY manual leagues
+syncRequests.length = 0;
+const bulkRes = await bulkLc.sb.inSeasonManager.syncAllLeagues();
+eq(bulkRes.ok, true, 'syncAllLeagues completes successfully');
+eq(syncRequests.length, 1, 'syncAllLeagues posts one bulk sync request');
+eq(syncRequests[0].action, 'sync_all', 'syncAllLeagues uses action: sync_all');
+eq(
+  Object.keys(syncRequests[0].manual_drafts),
+  ['lg_man_1'],
+  'syncAllLeagues sends manual_drafts only for manual leagues, never Sleeper or ESPN',
+);
+
 const success = finishSuite('Draft League Setup & In-Season Manager Connection');
 if (!success) {
   process.exit(1);

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect, isDeepStrictEqual } from 'node:util';
 
-// Reusable testing utilities and assertion helpers for FantasyDrafter.
+// Reusable testing utilities and assertion helpers for D.R.A.G.O.
 
 export let failureCount = 0;
 

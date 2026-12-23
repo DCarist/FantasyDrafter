@@ -410,6 +410,106 @@ print(json.dumps({
     'dyn_1qb',
     'C2: Neutral-name ordinary roster league resolves to dyn_1qb format key',
   );
+
+  // Test 7: Sleeper team identity heals from poisoned numeric username/slot using platformUserId
+  const sleeperTeamHealScript = `
+import json, os, sys
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+db = os.environ["TEST_DB"]
+mgr.DATA_DIR = os.path.dirname(db)
+mgr.PLAYERS_JSON = os.path.join(mgr.DATA_DIR, "heal-players.json")
+with open(mgr.PLAYERS_JSON, "w", encoding="utf-8") as f:
+    json.dump({"players": [{"name": "Josh Allen", "pos": "QB", "team": "BUF"}]}, f)
+with open(os.path.join(mgr.DATA_DIR, "sleeper_players_cache.json"), "w", encoding="utf-8") as f:
+    json.dump({"4984": {"full_name": "Josh Allen", "position": "QB", "team": "BUF"}}, f)
+mgr.invalidate_player_dataset()
+mgr.init_db(db)
+
+# Simulate a Sleeper league whose my_team_id and settings.username were previously
+# poisoned with draft slot '2', while platformUserId holds the actual Sleeper username.
+mgr.save_league(
+    league_id="lg_sleeper_heal",
+    platform="sleeper",
+    name="Healed Sleeper Dynasty",
+    season="2026",
+    settings={
+        "platformLeagueId": "777888999000",
+        "slot": 2,
+        "username": "2",
+        "platformUserId": "RealOwner95",
+    },
+    my_team_id="2",
+    my_team_source="user",
+    db_path=db,
+)
+
+class DummyResp:
+    def __init__(self, payload):
+        self.payload = payload.encode("utf-8")
+    def read(self):
+        return self.payload
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        pass
+
+def mock_heal_urlopen(req, timeout=10):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/users" in url:
+        return DummyResp(json.dumps([
+            {"user_id": "u_other", "username": "OtherPerson", "display_name": "OtherPerson", "metadata": {"team_name": "Wrong Team"}},
+            {"user_id": "u_real", "username": "RealOwner95", "display_name": "RealOwner95", "metadata": {"team_name": "My Real Team"}},
+        ]))
+    elif "/rosters" in url:
+        return DummyResp(json.dumps([
+            {"roster_id": 2, "owner_id": "u_other", "starters": ["4984"], "players": ["4984"], "settings": {"wins": 1, "losses": 5, "fpts": 50}},
+            {"roster_id": 6, "owner_id": "u_real", "starters": ["4984"], "players": ["4984"], "settings": {"wins": 6, "losses": 0, "fpts": 120}},
+        ]))
+    return DummyResp(json.dumps({
+        "league_id": "777888999000",
+        "name": "Healed Sleeper Dynasty",
+        "season": "2026",
+        "total_rosters": 12,
+        "status": "in_season",
+        "settings": {"type": 2},
+        "scoring_settings": {"rec": 0.5},
+        "roster_positions": ["QB", "BN"],
+    }))
+
+orig_url = mgr.urllib.request.urlopen
+mgr.urllib.request.urlopen = mock_heal_urlopen
+try:
+    lg = next(l for l in mgr.get_leagues(db_path=db) if l["id"] == "lg_sleeper_heal")
+    prep = mgr.fetch_single_league(lg)
+    persisted = mgr.persist_prepared_sync(prep, db_path=db)
+finally:
+    mgr.urllib.request.urlopen = orig_url
+
+healed = next(l for l in mgr.get_leagues(db_path=db) if l["id"] == "lg_sleeper_heal")
+tv = mgr.get_team_view_data("lg_sleeper_heal", db_path=db)
+
+print(json.dumps({
+    "ok": persisted.get("ok"),
+    "my_team_id": healed.get("my_team_id"),
+    "my_team_source": healed.get("my_team_source"),
+    "stored_username": healed.get("settings", {}).get("username"),
+    "tv_team_id": tv.get("team_id"),
+    "tv_team_name": tv.get("team_name"),
+}))
+`;
+  const res7 = pyRunner(sleeperTeamHealScript);
+  eq(res7.ok, true, 'Sleeper league sync succeeds during team healing');
+  eq(
+    res7.my_team_id,
+    '6',
+    'Sleeper sync resolves platformUserId to actual roster_id 6 instead of poisoned slot 2',
+  );
+  eq(res7.my_team_source, 'platform', 'Healed Sleeper league updates my_team_source to platform');
+  eq(res7.stored_username, 'RealOwner95', 'Poisoned numeric username is replaced with RealOwner95');
+  eq(res7.tv_team_id, '6', 'Team View displays healed roster_id 6');
+  eq(res7.tv_team_name, 'My Real Team', 'Team View displays the user owned team name');
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }

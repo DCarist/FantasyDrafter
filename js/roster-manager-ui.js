@@ -147,7 +147,7 @@ if (typeof window !== 'undefined' && !window.global) {
           </div>
           <div class="sub-header-right">
             <button type="button" class="act" onclick="global.inSeasonManager.seedDemoData()" title="Generate realistic sample leagues with authentic rosters and news">🌱 Seed Demo Leagues</button>
-            <button type="button" class="act primary news-sync-all-btn" onclick="global.refreshActiveManagerView()" title="${s.serverIncompatible ? 'Server predates news sync. Restart Fantasy Drafter, then reload this page.' : s.isNewsSyncing ? 'Portfolio synchronization is in progress...' : 'Sync all monitored league rosters and fetch latest news updates'}" ${s.isNewsSyncing || s.serverIncompatible ? 'disabled' : ''}>${s.isNewsSyncing ? (s.newsSyncPendingScope === 'feeds' ? '🔄 Refreshing Feeds...' : '🔄 Syncing All Rosters & News...') : '🔄 Sync All Rosters & News'}</button>
+            <button type="button" class="act primary news-sync-all-btn" onclick="global.refreshActiveManagerView()" title="${s.serverIncompatible ? 'Server predates news sync. Restart D.R.A.G.O., then reload this page.' : s.isNewsSyncing ? 'Portfolio synchronization is in progress...' : 'Sync all monitored league rosters and fetch latest news updates'}" ${s.isNewsSyncing || s.serverIncompatible ? 'disabled' : ''}>${s.isNewsSyncing ? (s.newsSyncPendingScope === 'feeds' ? '🔄 Refreshing Feeds...' : '🔄 Syncing All Rosters & News...') : '🔄 Sync All Rosters & News'}</button>
           </div>
         </div>
       `;
@@ -702,6 +702,35 @@ if (typeof window !== 'undefined' && !window.global) {
       draftRowsHtml = '<div class="discovered-leagues-list">';
       for (const dl of allDraftLeagues) {
         const isUnsynced = unsynced.some((u) => u.id === dl.id);
+        let draftSt = null;
+        try {
+          if (typeof localStorage !== 'undefined') {
+            const rawDraft = localStorage.getItem(`fantasy_drafter_league_${dl.id}`);
+            if (rawDraft) draftSt = JSON.parse(rawDraft);
+          }
+        } catch (_e) {}
+        const draftSettings = draftSt?.settings || {};
+        const linkedLeague = leagues.find(
+          (lg) =>
+            lg.id === dl.id ||
+            (draftSettings.inSeasonLeagueId && lg.id === draftSettings.inSeasonLeagueId),
+        );
+        const resolvedPlatform = String(
+          linkedLeague?.platform || draftSettings.platform || 'manual',
+        ).toLowerCase();
+        const isLiveProvider = resolvedPlatform === 'sleeper' || resolvedPlatform === 'espn';
+        const targetSyncId = linkedLeague?.id || dl.id;
+        const providerLabel = resolvedPlatform === 'sleeper' ? 'Sleeper' : 'ESPN';
+
+        let rowActionHtml = '';
+        if (isUnsynced) {
+          rowActionHtml = `<button type="button" class="act primary small" onclick="global.pullSingleDraftLeague('${escJs(dl.id)}', this)">📥 Pull into In-Season</button>`;
+        } else if (isLiveProvider) {
+          rowActionHtml = `<button type="button" class="act small" onclick="global.syncManagerLeague('${escJs(targetSyncId)}', this)" title="Sync latest live rosters from ${esc(providerLabel)}">🔄 Sync ${esc(providerLabel)}</button>`;
+        } else {
+          rowActionHtml = `<button type="button" class="act small" onclick="global.syncDraftBoardRoster('${escJs(dl.id)}', this)" title="Re-sync roster snapshot from manual draft board">🔄 Re-sync Draft</button>`;
+        }
+
         draftRowsHtml += `
           <div class="discovered-league-row" style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border)">
             <div>
@@ -709,11 +738,7 @@ if (typeof window !== 'undefined' && !window.global) {
               <div class="meta" style="font-size:11.5px; color:var(--dim)">ID: ${esc(dl.id)}</div>
             </div>
             <div>
-              ${
-                isUnsynced
-                  ? `<button type="button" class="act primary small" onclick="global.pullSingleDraftLeague('${escJs(dl.id)}', this)">📥 Pull into In-Season</button>`
-                  : `<button type="button" class="act small" onclick="global.syncDraftBoardRoster('${escJs(dl.id)}', this)" title="Re-sync roster snapshot from draft board">🔄 Re-sync Roster</button>`
-              }
+              ${rowActionHtml}
             </div>
           </div>
         `;
@@ -725,6 +750,11 @@ if (typeof window !== 'undefined' && !window.global) {
       <div class="manager-sub-header">
         <h2 style="margin:0">🏆 Connected Leagues Dashboard</h2>
         <div style="margin-left:auto; display:flex; gap:8px">
+          ${
+            leagues.length > 0
+              ? `<button type="button" class="act primary" onclick="global.syncAllManagerLeagues(this)" title="Sync latest rosters for all connected leagues">🔄 Refresh All Leagues</button>`
+              : ''
+          }
           ${
             unsynced.length > 0
               ? `<button type="button" class="act primary" onclick="global.pullAllDraftLeagues(this)">📥 Pull Draft Leagues (${unsynced.length})</button>`
@@ -746,7 +776,7 @@ if (typeof window !== 'undefined' && !window.global) {
           <div class="onboarding-tabs">
             <div class="onboarding-section">
               <h4>📋 Pull from Draft Window</h4>
-              <p>Import and sync leagues already configured on your Fantasy Drafter draft board:</p>
+              <p>Import and sync leagues already configured on your D.R.A.G.O. draft board:</p>
               ${draftRowsHtml}
             </div>
 
@@ -807,7 +837,7 @@ if (typeof window !== 'undefined' && !window.global) {
       const notice = s.serverIncompatibleNotice || {};
       const msg =
         notice.message ||
-        'This server predates news sync. Stop/restart Fantasy Drafter, then reload this page.';
+        'This server predates news sync. Stop/restart D.R.A.G.O., then reload this page.';
       const diagnostic = notice.diagnostic || '';
       serverIncompatibleHtml = `
         <div class="news-banner news-incompatible-banner" id="news_server_incompatible_banner">
@@ -1152,7 +1182,7 @@ if (typeof window !== 'undefined' && !window.global) {
       <div class="news-container">
         <div class="news-header-bar">
           <h2>📰 Player News Aggregator</h2>
-          <button type="button" class="act primary news-sync-all-btn" onclick="global.refreshActiveManagerView()" title="${s.serverIncompatible ? 'Server predates news sync. Restart Fantasy Drafter, then reload this page.' : s.isNewsSyncing ? 'Portfolio synchronization is in progress...' : 'Sync all monitored league rosters and fetch latest news updates'}" ${s.isNewsSyncing || s.serverIncompatible ? 'disabled' : ''}>${s.isNewsSyncing ? (s.newsSyncPendingScope === 'feeds' ? '🔄 Refreshing Feeds...' : '🔄 Syncing All Rosters & News...') : '🔄 Sync All Rosters & News'}</button>
+          <button type="button" class="act primary news-sync-all-btn" onclick="global.refreshActiveManagerView()" title="${s.serverIncompatible ? 'Server predates news sync. Restart D.R.A.G.O., then reload this page.' : s.isNewsSyncing ? 'Portfolio synchronization is in progress...' : 'Sync all monitored league rosters and fetch latest news updates'}" ${s.isNewsSyncing || s.serverIncompatible ? 'disabled' : ''}>${s.isNewsSyncing ? (s.newsSyncPendingScope === 'feeds' ? '🔄 Refreshing Feeds...' : '🔄 Syncing All Rosters & News...') : '🔄 Sync All Rosters & News'}</button>
         </div>
         ${serverIncompatibleHtml}
         ${syncFeedbackHtml}
@@ -1612,6 +1642,80 @@ if (typeof window !== 'undefined' && !window.global) {
             syncBtns[i].textContent = origTexts[i] || '🔄 Sync Now';
           }
         }
+      }
+    }
+  };
+
+  global.syncAllManagerLeagues = async (btn) => {
+    const origText = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '🔄 Refreshing All...';
+    }
+    try {
+      const res = await global.inSeasonManager.syncAllLeagues();
+      await global.inSeasonManager.refreshCurrentView();
+      if (res?.ok) {
+        if ((res.total || 0) === 0) {
+          alert('No connected leagues to refresh.');
+        }
+      } else {
+        const failedList = Array.isArray(res?.league_statuses)
+          ? res.league_statuses
+              .filter((st) => !st.ok)
+              .map((st) => `${st.name || st.league_id}: ${st.error || 'Sync failed'}`)
+          : [];
+        const detail =
+          failedList.length > 0
+            ? `\n\nFailed:\n- ${failedList.join('\n- ')}`
+            : res?.error
+              ? `\n\n${res.error}`
+              : '';
+        alert(`Synced ${res?.synced ?? 0} of ${res?.total ?? 0} leagues.${detail}`);
+      }
+    } catch (err) {
+      alert(`Refresh all error: ${err.message}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    }
+  };
+
+  global.syncAllManagerLeagues = async (btn) => {
+    const origText = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '🔄 Refreshing All...';
+    }
+    try {
+      const res = await global.inSeasonManager.syncAllLeagues();
+      await global.inSeasonManager.refreshCurrentView();
+      if (res?.ok) {
+        if ((res.total || 0) === 0) {
+          alert('No connected leagues to refresh.');
+        }
+      } else {
+        const failedList = Array.isArray(res?.league_statuses)
+          ? res.league_statuses
+              .filter((st) => !st.ok)
+              .map((st) => `${st.name || st.league_id}: ${st.error || 'Sync failed'}`)
+          : [];
+        const detail =
+          failedList.length > 0
+            ? `\n\nFailed:\n- ${failedList.join('\n- ')}`
+            : res?.error
+              ? `\n\n${res.error}`
+              : '';
+        alert(`Synced ${res?.synced ?? 0} of ${res?.total ?? 0} leagues.${detail}`);
+      }
+    } catch (err) {
+      alert(`Refresh all error: ${err.message}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
       }
     }
   };
@@ -3018,20 +3122,40 @@ if (typeof window !== 'undefined' && !window.global) {
   };
 
   global.syncDraftBoardRoster = async (leagueId, btn) => {
+    let st = null;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(`fantasy_drafter_league_${leagueId}`);
+        if (raw) st = JSON.parse(raw);
+      }
+    } catch (_e) {}
+    if (leagueId === global.state?.activeLeagueId || (!st && global.state)) {
+      st = global.state;
+    }
+
+    const connectedLeagues = Array.isArray(global.inSeasonState?.leagues)
+      ? global.inSeasonState.leagues
+      : [];
+    const linked = connectedLeagues.find(
+      (lg) =>
+        lg.id === leagueId ||
+        (st?.settings?.inSeasonLeagueId && lg.id === st.settings.inSeasonLeagueId),
+    );
+    const resolvedPlatform = String(
+      linked?.platform || st?.settings?.platform || 'manual',
+    ).toLowerCase();
+    if (resolvedPlatform === 'sleeper' || resolvedPlatform === 'espn') {
+      // Never overwrite a live Sleeper/ESPN league with draft board picks; sync from its platform
+      await global.syncManagerLeague(linked?.id || leagueId, btn);
+      return;
+    }
+
     const origText = btn ? btn.textContent : '';
     if (btn) {
       btn.disabled = true;
       btn.textContent = 'Syncing...';
     }
     try {
-      let st = null;
-      if (typeof localStorage !== 'undefined') {
-        const raw = localStorage.getItem(`fantasy_drafter_league_${leagueId}`);
-        if (raw) st = JSON.parse(raw);
-      }
-      if (leagueId === global.state?.activeLeagueId || (!st && global.state)) {
-        st = global.state;
-      }
       const draftPayload = st
         ? {
             ...st,
@@ -3092,7 +3216,18 @@ if (typeof window !== 'undefined' && !window.global) {
       inSeasonLeague.platform_league_id ||
       '';
     const platformLeagueId = remoteId || currentSettings.platformLeagueId || '';
-    const userIdVal = inSeasonLeague.my_team_id || st.platformUserId || st.platform_user_id || '';
+    const isLikelySmallSlot = (v) => /^\d{1,2}$/.test(String(v || '').trim());
+    const userIdVal =
+      platform === 'sleeper'
+        ? st.platformUserId ||
+          st.platform_user_id ||
+          st.sleeperUsername ||
+          (st.username && !isLikelySmallSlot(st.username) ? st.username : '') ||
+          (inSeasonLeague.my_team_id && !/^\d+$/.test(String(inSeasonLeague.my_team_id).trim())
+            ? inSeasonLeague.my_team_id
+            : '') ||
+          ''
+        : st.platformUserId || st.platform_user_id || inSeasonLeague.my_team_id || '';
 
     // Team count: clamped 2..32
     const rawTeams = inSeasonLeague.team_count || st.teams || st.total_rosters || st.total_teams;

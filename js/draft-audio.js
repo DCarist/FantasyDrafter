@@ -1,4 +1,4 @@
-// 🔔 Web Audio API Synthesizer for Fantasy Drafter Turn Chimes
+// 🔔 Web Audio API Synthesizer for D.R.A.G.O. Turn Chimes
 ((global) => {
   let audioCtx = null;
 

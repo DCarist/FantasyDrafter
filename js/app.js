@@ -1,4 +1,4 @@
-// 🚀 Application Entry Point & Event Wiring for Fantasy Drafter
+// 🚀 Application Entry Point & Event Wiring for D.R.A.G.O.
 ((global) => {
   function bindHeaderControls() {
     const s = global.state.settings;

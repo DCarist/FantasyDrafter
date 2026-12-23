@@ -757,6 +757,76 @@ with tempfile.TemporaryDirectory(prefix="registration-merge-") as merge_dir:
                 {"id": "alias", "name": "Latest Name"}
             ]}).encode()
         )
+        # Sleeper league registration & sync must never clobber roster_id with draft slot or username
+        real_save(
+            "sleeper_own",
+            "sleeper",
+            "Sleeper Dynasty",
+            "2026",
+            {"platformLeagueId": "555666777", "platformUserId": "DougC95", "username": "2", "slot": 2},
+            "6",
+            "platform",
+        )
+        request(
+            "/api/manager/leagues/add",
+            "do_POST",
+            json.dumps({
+                "id": "sleeper_own",
+                "platform": "sleeper",
+                "name": "Sleeper Dynasty",
+                "my_team_id": "DougC95",
+                "settings": {"platformLeagueId": "555666777", "platformUserId": "DougC95", "slot": 2},
+            }).encode(),
+        )
+        request(
+            "/api/manager/leagues/batch-add",
+            "do_POST",
+            json.dumps({
+                "leagues": [
+                    {
+                        "id": "sleeper_own",
+                        "platform": "sleeper",
+                        "name": "Sleeper Dynasty",
+                        "settings": {"platformLeagueId": "555666777", "platformUserId": "DougC95", "slot": 2},
+                    }
+                ]
+            }).encode(),
+        )
+        captured_sleeper_sync = {}
+        def mock_sync_sleeper(clean_id, my_username=None, target_league_id=None, **kw):
+            captured_sleeper_sync["clean_id"] = clean_id
+            captured_sleeper_sync["my_username"] = my_username
+            captured_sleeper_sync["target_league_id"] = target_league_id
+            return {"ok": True, "league_id": target_league_id, "teams_synced": 12}
+        with patch.object(mgr, "sync_sleeper_league", side_effect=mock_sync_sleeper):
+            request(
+                "/api/manager/sync",
+                "do_POST",
+                json.dumps({"league_id": "sleeper_own"}).encode(),
+            )
+        # Guard: manual draft overwrite against a live Sleeper/ESPN league is rejected with 400
+        manual_overwrite_ingest = MagicMock()
+        with patch.object(mgr, "ingest_draft_board_rosters", manual_overwrite_ingest):
+            overwrite_status, _, overwrite_body = request(
+                "/api/manager/sync",
+                "do_POST",
+                json.dumps({
+                    "league_id": "sleeper_own",
+                    "platform": "manual",
+                    "draft_state": {"settings": {"slot": 2}, "log": []},
+                }).encode(),
+            )
+        # Bulk sync_all action reports exact synced/failed counts
+        mock_bulk = MagicMock(return_value=[
+            {"ok": True, "league_id": "sleeper_own", "name": "Sleeper Dynasty", "platform": "sleeper"},
+            {"ok": False, "league_id": "alias", "name": "Latest Name", "platform": "espn", "error": "Cookie expired"},
+        ])
+        with patch.object(mgr, "sync_portfolio_leagues", mock_bulk):
+            bulk_status, _, bulk_body = request(
+                "/api/manager/sync",
+                "do_POST",
+                json.dumps({"action": "sync_all"}).encode(),
+            )
         latest = {league["id"]: league for league in real_leagues()}
     results["registration_merge"] = {
         "alias_status": alias_status,
@@ -766,6 +836,14 @@ with tempfile.TemporaryDirectory(prefix="registration-merge-") as merge_dir:
         "new_team": latest["duplicate"]["my_team_id"],
         "new_name": latest["duplicate"]["name"],
         "existing_credentials": latest["alias"]["settings"],
+        "sleeper_team": latest["sleeper_own"]["my_team_id"],
+        "sleeper_username": latest["sleeper_own"]["settings"].get("username"),
+        "sleeper_sync_user": captured_sleeper_sync.get("my_username"),
+        "overwrite_status": overwrite_status,
+        "overwrite_ok": overwrite_body.get("ok"),
+        "overwrite_ingest_called": manual_overwrite_ingest.call_count,
+        "bulk_status": bulk_status,
+        "bulk_body": bulk_body,
     }
 
 # Startup may return while a provider is held, but the fixture retains ownership
@@ -802,7 +880,10 @@ results["o1_worker"] = {
 
 print(json.dumps(results))
 `;
-const newsRoutesResult = spawnSync('python', ['-c', newsRoutesScript], { encoding: 'utf-8' });
+const newsRoutesResult = spawnSync('python', ['-'], {
+  input: newsRoutesScript,
+  encoding: 'utf-8',
+});
 eq(
   newsRoutesResult.status,
   0,
@@ -1107,6 +1188,37 @@ if (newsRoutesResult.status === 0) {
     { espnSwid: 'LATEST', espnS2: 'NEW_S2' },
     'Later name-only registration cannot restore superseded credentials',
   );
+  eq(
+    r.registration_merge.sleeper_team,
+    '6',
+    'Sleeper add and batch-add preserve numeric roster_id without clobbering by username or draft slot',
+  );
+  eq(
+    r.registration_merge.sleeper_username,
+    'DougC95',
+    'Sleeper registration heals stored username from platformUserId',
+  );
+  eq(
+    r.registration_merge.sleeper_sync_user,
+    'DougC95',
+    'POST /api/manager/sync resolves Sleeper username from platformUserId instead of numeric my_team_id',
+  );
+  eq(
+    r.registration_merge.overwrite_status,
+    400,
+    'POST /api/manager/sync rejects manual draft overwrite on a live Sleeper/ESPN league with 400',
+  );
+  eq(r.registration_merge.overwrite_ok, false, 'Manual overwrite guard returns ok: false');
+  eq(
+    r.registration_merge.overwrite_ingest_called,
+    0,
+    'Manual overwrite guard never calls ingest_draft_board_rosters for live provider leagues',
+  );
+  eq(r.registration_merge.bulk_status, 200, 'POST /api/manager/sync action=sync_all returns 200');
+  eq(r.registration_merge.bulk_body.ok, false, 'Bulk sync reports ok: false when one league fails');
+  eq(r.registration_merge.bulk_body.total, 2, 'Bulk sync reports total league count');
+  eq(r.registration_merge.bulk_body.synced, 1, 'Bulk sync reports exact synced count');
+  eq(r.registration_merge.bulk_body.failed, 1, 'Bulk sync reports exact failed count');
 
   // NFL startup daemon worker
   eq(r.o1_worker.skip_returns_none, true, '--skip-update starts no worker and returns None');

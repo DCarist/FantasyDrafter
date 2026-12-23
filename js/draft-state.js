@@ -1,4 +1,4 @@
-// 📦 Reactive State & Data Container for Fantasy Drafter
+// 📦 Reactive State & Data Container for D.R.A.G.O.
 if (typeof window !== 'undefined' && !window.global) {
   window.global = window;
 }
@@ -1220,7 +1220,7 @@ if (typeof window !== 'undefined' && !window.global) {
           leagues: leaguesMap,
         };
       }
-      filename = `fantasy-drafter-all-leagues-${dateStr}.json`;
+      filename = `drago-all-leagues-${dateStr}.json`;
     } else {
       // Export active league
       const safeName = (state.settings.leagueName || 'league')
@@ -1350,11 +1350,13 @@ if (typeof window !== 'undefined' && !window.global) {
             name: item.name || s.leagueName || 'Imported League',
             platform: platform,
             season: s.season || defSeason,
-            my_team_id: s.platformUserId || String(s.slot || 1),
             settings: s,
           };
           if (platform === 'manual') {
+            entry.my_team_id = s.platformUserId || String(s.slot || 1);
             entry.draft_state = statePayload;
+          } else if (platform !== 'sleeper' && s.platformUserId) {
+            entry.my_team_id = s.platformUserId;
           }
           batchPayload.push(entry);
         }
@@ -1432,11 +1434,13 @@ if (typeof window !== 'undefined' && !window.global) {
           name: name,
           platform: platform,
           season: s.season || defSeason,
-          my_team_id: s.platformUserId || String(s.slot || 1),
           settings: s,
         };
         if (platform === 'manual') {
+          addPayload.my_team_id = s.platformUserId || String(s.slot || 1);
           addPayload.draft_state = normalizedState;
+        } else if (platform !== 'sleeper' && s.platformUserId) {
+          addPayload.my_team_id = s.platformUserId;
         }
         fetch('/api/manager/leagues/add', {
           method: 'POST',
@@ -1462,7 +1466,7 @@ if (typeof window !== 'undefined' && !window.global) {
       if (typeof document !== 'undefined') {
         const titleEl = document.getElementById('leaguetitle');
         if (titleEl) titleEl.textContent = `🏈 ${name}`;
-        document.title = `${name} — Draft Board`;
+        document.title = `${name} — D.R.A.G.O.`;
       }
       if (typeof global.render === 'function') global.render();
       return { ok: true, type: 'single', id: newId, name: name };
@@ -1498,11 +1502,13 @@ if (typeof window !== 'undefined' && !window.global) {
           name: item.name || s.leagueName || 'Draft League',
           platform: platform,
           season: s.season || defSeason,
-          my_team_id: s.platformUserId || String(s.slot || 1),
           settings: s,
         };
         if (platform === 'manual') {
+          entry.my_team_id = s.platformUserId || String(s.slot || 1);
           entry.draft_state = st;
+        } else if (platform !== 'sleeper' && s.platformUserId) {
+          entry.my_team_id = s.platformUserId;
         }
         batchPayload.push(entry);
       }

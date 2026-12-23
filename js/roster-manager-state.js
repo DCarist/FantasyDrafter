@@ -337,7 +337,7 @@ if (typeof window !== 'undefined' && !window.global) {
         inSeasonState.serverIncompatible = true;
         inSeasonState.serverIncompatibleNotice = {
           message:
-            'This server predates news sync. Stop/restart Fantasy Drafter, then reload this page.',
+            'This server predates news sync. Stop/restart D.R.A.G.O., then reload this page.',
           diagnostic: `GET /api/manager/status (HTTP 200, manager_api_version: ${res.manager_api_version !== undefined ? res.manager_api_version : 'missing'})`,
         };
         saveLocalCache();
@@ -352,8 +352,7 @@ if (typeof window !== 'undefined' && !window.global) {
     if (res.status === 404) {
       inSeasonState.serverIncompatible = true;
       inSeasonState.serverIncompatibleNotice = {
-        message:
-          'This server predates news sync. Stop/restart Fantasy Drafter, then reload this page.',
+        message: 'This server predates news sync. Stop/restart D.R.A.G.O., then reload this page.',
         diagnostic: `${res.method || 'GET'} ${res.endpoint || '/api/manager/status'} (HTTP 404)`,
       };
       saveLocalCache();
@@ -604,7 +603,7 @@ if (typeof window !== 'undefined' && !window.global) {
         inSeasonState.serverIncompatible = true;
         inSeasonState.serverIncompatibleNotice = {
           message:
-            'This server predates news sync. Stop/restart Fantasy Drafter, then reload this page.',
+            'This server predates news sync. Stop/restart D.R.A.G.O., then reload this page.',
           diagnostic: `${res.method || 'POST'} ${res.endpoint || '/api/manager/news/refresh'} (HTTP 404)`,
         };
         inSeasonState.newsRefreshError = inSeasonState.serverIncompatibleNotice.message;
@@ -1301,6 +1300,46 @@ if (typeof window !== 'undefined' && !window.global) {
     }
   }
 
+  async function syncAllLeagues(leagueIds = null) {
+    try {
+      const manualDrafts = {};
+      const connectedLeagues = Array.isArray(inSeasonState.leagues) ? inSeasonState.leagues : [];
+      for (const lg of connectedLeagues) {
+        if (String(lg.platform || 'manual').toLowerCase() !== 'manual') continue;
+        let st = null;
+        try {
+          if (typeof localStorage !== 'undefined') {
+            const raw = localStorage.getItem(`fantasy_drafter_league_${lg.id}`);
+            if (raw) st = JSON.parse(raw);
+          }
+        } catch (_e) {}
+        if (!st && global.state && global.state.activeLeagueId === lg.id) {
+          st = global.state;
+        }
+        if (st && typeof st === 'object') {
+          manualDrafts[lg.id] = {
+            ...st,
+            tradedPicks: st.tradedPicks || st.settings?.tradedPicks || {},
+            playerSnapshots: st.playerSnapshots || {},
+          };
+        }
+      }
+      const payload = { action: 'sync_all', manual_drafts: manualDrafts };
+      if (Array.isArray(leagueIds) && leagueIds.length > 0) {
+        payload.league_ids = leagueIds;
+      }
+      const res = await apiRequest('/api/manager/sync', 'POST', payload);
+      if (res && (res.ok || (res.synced || 0) > 0)) {
+        inSeasonState.lastSyncTimestamp = new Date().toISOString();
+        invalidatePlayerDetailsCache();
+        saveLocalCache();
+      }
+      return res || { ok: false, error: 'Bulk sync request failed' };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
   async function fetchCurrentView() {
     const requestSession = viewSessionId;
     const currentView = inSeasonState.currentView;
@@ -1460,15 +1499,17 @@ if (typeof window !== 'undefined' && !window.global) {
           name: s.leagueName || dl.name || 'Draft League',
           platform: s.platform || 'manual',
           season: s.season || defSeason,
-          my_team_id: s.platformUserId || String(s.slot || 1),
           settings: s,
         };
         if (isManual) {
+          leagueItem.my_team_id = s.platformUserId || String(s.slot || 1);
           leagueItem.draft_state = {
             ...st,
             tradedPicks: st.tradedPicks || s.tradedPicks || {},
             playerSnapshots: st.playerSnapshots || {},
           };
+        } else if (s.platform !== 'sleeper' && s.platformUserId) {
+          leagueItem.my_team_id = s.platformUserId;
         }
         batchPayload.push(leagueItem);
       }
@@ -1721,6 +1762,7 @@ if (typeof window !== 'undefined' && !window.global) {
     setView,
     selectLeague,
     syncLeague,
+    syncAllLeagues,
     refreshCurrentView,
     ensureManagerStyles,
     fetchLeagues,

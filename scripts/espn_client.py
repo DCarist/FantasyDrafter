@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resilient ESPN API and Remote HTTP Client for Fantasy Drafter.
+"""Resilient ESPN API and Remote HTTP Client for D.R.A.G.O. Fantasy Assistant.
 
 Handles network requests to ESPN's API gateway (site.api.espn.com) and other data sources.
 Bypasses Akamai Edge 403 Forbidden blocks on wireless/public networks by:

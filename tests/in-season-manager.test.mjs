@@ -5051,7 +5051,9 @@ mgr.init_db(db)
 
 # 1. Controlled metadata loader setup
 mgr._SLEEPER_PLAYERS_CACHE = {
-    "101": {"full_name": "Travis Kelce", "position": "TE", "team": "KC"}
+    "101": {"full_name": "Travis Kelce", "position": "TE", "team": "KC"},
+    "102": {"full_name": "Bench Active", "position": "WR", "team": "KC"},
+    "103": {"full_name": "Linebacker Only", "position": "LB", "team": "BUF"},
 }
 mgr._SLEEPER_CACHE_ID = None
 mgr.load_sleeper_players_cache()
@@ -5155,6 +5157,23 @@ def mock_urlopen_zero_unknown(req, *args, **kwargs):
 with patch.object(mgr.urllib.request, "urlopen", side_effect=mock_urlopen_zero_unknown):
     res_unknown_zero = mgr.sync_nfl_weekly_stats(season=2026, weeks=[1], db_path=db, current_week=2)
 
+# 5. Realistic Sleeper historical week containing dressed non-playing players (gms_active without gp),
+# IDP-only stats without gp, and TEAM_<ABBR> aggregate rows must succeed cleanly:
+w1_realistic_feed = {
+    "101": {"gp": 1.0, "pts_ppr": 22.5, "pts_half_ppr": 19.0, "pts_std": 15.5},
+    "102": {"gms_active": 1.0, "pos_rank_ppr": 999, "pos_rank_half_ppr": 999, "pos_rank_std": 999},
+    "103": {"idp_tkl": 4.0, "pts_idp": 4.0, "tm_off_snp": 62.0},
+    "TEAM_BUF": {"gp": 1.0, "pts_ppr": 126.74},
+}
+with patch.object(mgr.urllib.request, "urlopen", return_value=MockResp(w1_realistic_feed)):
+    res_realistic = mgr.sync_nfl_weekly_stats(season=2026, weeks=[1], db_path=db, current_week=15)
+
+conn = mgr.get_db_connection(db)
+realistic_rows = conn.execute(
+    "SELECT player_id, fantasy_pts_ppr FROM player_game_logs WHERE season=2026 AND week=1 ORDER BY player_id"
+).fetchall()
+conn.close()
+
 print(json.dumps({
     "seed_ok": seed_res.get("ok"),
     "partial_ok": res_partial.get("ok"),
@@ -5170,6 +5189,10 @@ print(json.dumps({
     "mixed_unresolved_failed": res_mixed.get("failed_weeks"),
     "unknown_zero_ok": res_unknown_zero.get("ok"),
     "unknown_zero_refreshed": res_unknown_zero.get("refreshed_weeks"),
+    "realistic_ok": res_realistic.get("ok"),
+    "realistic_refreshed": res_realistic.get("refreshed_weeks"),
+    "realistic_failed": res_realistic.get("failed_weeks"),
+    "realistic_rows": [(r["player_id"], r["fantasy_pts_ppr"]) for r in realistic_rows],
 }))
 `;
   const r2Res = runPythonJson(r2Script, { env: { R2_DB } });
@@ -5214,6 +5237,18 @@ print(json.dumps({
     r2Res.unknown_zero_refreshed,
     [1],
     'R2: Historical week with only unknown nonparticipants completes successfully',
+  );
+  eq(
+    r2Res.realistic_ok,
+    true,
+    'Realistic Sleeper historical week with gms_active/IDP-only missing-gp rows and TEAM_* aggregates succeeds',
+  );
+  eq(r2Res.realistic_refreshed, [1], 'Realistic historical week is marked refreshed');
+  eq(r2Res.realistic_failed, [], 'Realistic historical week has no failed weeks');
+  eq(
+    r2Res.realistic_rows,
+    [['101', 22.5]],
+    'Only confirmed gp>0 player row is persisted from realistic historical week',
   );
 } finally {
   cleanupR2Dir();

@@ -114,7 +114,7 @@ DRAGO is a fast, responsive fantasy football draft board designed for live draft
 - **Node.js 18+** (for running the automated test suite)
 - Google Chrome or Microsoft Edge (for ESPN Live Sync extension)
 
-### 1. Launch Fantasy Drafter
+### 1. Launch D.R.A.G.O.
 You can launch the app using any of the convenient 1-click launchers:
 
 #### Windows 1-Click Launchers
@@ -136,7 +136,7 @@ npm run start:headless
 
 Player News reads your selected teams' rosters across synced leagues. **Sync All Rosters & News** refreshes those rosters and the shared news feeds; the page reports included/excluded leagues, source outcomes, and the last successful feed update. An empty list means no matching headlines were found in the available feeds, not that the players have no news.
 
-After updating `server.py`, stop the running Fantasy Drafter server and restart it using the launcher above, then reload the page. Browser JavaScript can update from disk while an older Python process continues serving outdated API routes. If Player News says the server does not support news sync, restart the existing server rather than clearing the database or repeatedly clicking Sync. A second launch on the same port should report that the port is occupied; it does not replace the running process.
+After updating `server.py`, stop the running D.R.A.G.O. server and restart it using the launcher above, then reload the page. Browser JavaScript can update from disk while an older Python process continues serving outdated API routes. If Player News says the server does not support news sync, restart the existing server rather than clearing the database or repeatedly clicking Sync. A second launch on the same port should report that the port is occupied; it does not replace the running process.
 
 News-sync request IDs and league/feed outcomes appear in the server terminal and `logs/last-run.log`. Port-conflict errors appear in the terminal and must not overwrite the running server's log. Don't include league credentials or private tokens when sharing diagnostics.
 
@@ -153,8 +153,8 @@ Saved ESPN credentials stay in server-side league settings and are stripped from
 1. Open `chrome://extensions` (or `edge://extensions`) in your browser.
 2. Toggle on **Developer mode** in the top-right corner.
 3. Click **Load unpacked** and select the [`extensions/espn-sync`](extensions/espn-sync) folder in this repository.
-4. Open your ESPN Draft Room. The sync pill (**`⚡ Fantasy Drafter: Connected & Synced`**) will appear in the top-left corner of the window.
-5. Fantasy Drafter will automatically detect your league teams, draft slot, and stream all picks in real time.
+4. Open your ESPN Draft Room. The sync pill (**`⚡ D.R.A.G.O.: Connected & Synced`**) will appear in the top-left corner of the window.
+5. D.R.A.G.O. will automatically detect your league teams, draft slot, and stream all picks in real time.
 
 ---
 
@@ -206,7 +206,7 @@ FantasyDrafter/
 
 ## 🧪 Testing
 
-Fantasy Drafter's automated suites cover draft order and scoring, browser state and rendering, platform synchronization, the in-season manager, data ingestion, and HTTP behavior. Tests should assert observable behavior using deterministic fixtures and isolated temporary databases; external APIs are mocked rather than called from the suite.
+D.R.A.G.O.'s automated suites cover draft order and scoring, browser state and rendering, platform synchronization, the in-season manager, data ingestion, and HTTP behavior. Tests should assert observable behavior using deterministic fixtures and isolated temporary databases; external APIs are mocked rather than called from the suite.
 
 Run every suite with `npm test`. Successful suites print one summary line; failures include assertion details. Set `TEST_VERBOSE=1` to print each passing assertion while debugging.
 

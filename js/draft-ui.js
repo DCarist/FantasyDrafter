@@ -1,4 +1,4 @@
-// 🎨 UI Component Renderers and Interactive Modals for Fantasy Drafter
+// 🎨 UI Component Renderers and Interactive Modals for D.R.A.G.O.
 ((global) => {
   const $ = (id) => document.getElementById(id);
   let lastOnClockPickNotified = null;
@@ -11,7 +11,7 @@
     const s = global.state.settings;
     const titleEl = $('leaguetitle');
     if (titleEl) titleEl.textContent = `🏈 ${s.leagueName || 'Your Draft Board'}`;
-    document.title = `${s.leagueName || 'Your Draft Board'} — Superflex Dynasty`;
+    document.title = `${s.leagueName || 'Your Draft Board'} — D.R.A.G.O.`;
     if ($('hdrteams')) $('hdrteams').textContent = s.teams;
 
     // Header slot dropdown
@@ -4581,6 +4581,7 @@
 
     if (typeof fetch !== 'undefined') {
       const isManual = !s.platform || s.platform === 'manual';
+      const isSleeper = s.platform === 'sleeper';
       const settingsPayload = {
         teams: s.teams,
         scoring: s.scoring,
@@ -4591,6 +4592,7 @@
         maxKeepers: s.maxKeepers,
         platformLeagueId: s.platformLeagueId || '',
       };
+      if (s.platformUserId) settingsPayload.platformUserId = s.platformUserId;
       if (suppliedSwid) settingsPayload.espnSwid = suppliedSwid;
       if (suppliedS2) settingsPayload.espnS2 = suppliedS2;
 
@@ -4599,9 +4601,13 @@
         platform: s.platform || 'manual',
         name: s.leagueName,
         season: s.season || defSeason,
-        my_team_id: s.platformUserId || String(s.slot || 1),
         settings: settingsPayload,
       };
+      if (isManual) {
+        payload.my_team_id = s.platformUserId || String(s.slot || 1);
+      } else if (!isSleeper && s.platformUserId) {
+        payload.my_team_id = s.platformUserId;
+      }
 
       if (isManual) {
         payload.draft_state = {

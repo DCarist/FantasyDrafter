@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Quality Checker & Workflow Runner for FantasyDrafter
+ * Quality Checker & Workflow Runner for D.R.A.G.O.
  *
  * Runs code quality tools across all languages used in the repository:
  *   - Biome: JS, HTML, CSS formatting and linting

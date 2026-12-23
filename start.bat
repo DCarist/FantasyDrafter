@@ -1,12 +1,12 @@
 @echo off
 setlocal
-title Fantasy Drafter
+title D.R.A.G.O. Fantasy Assistant
 
 :: Change working directory to the directory where this script is located
 cd /d "%~dp0"
 
 echo ==================================================================
-echo   🏈 Starting Fantasy Drafter...
+echo   🏈 Starting D.R.A.G.O. Fantasy Assistant...
 echo ==================================================================
 
 :: Check for python, py, or python3 on PATH and run the first available.
