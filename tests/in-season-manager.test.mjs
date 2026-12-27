@@ -3441,8 +3441,16 @@ print(json.dumps({
         '4-week IR dynasty reduction is exactly 25% of redraft reduction',
       );
 
-      eq(v.absurd_red_score, 50.0, 'Future absurd date caps redraft penalty at 50% (score 50.0)');
-      eq(v.absurd_dyn_score, 87.5, 'Future absurd date caps dynasty penalty at 12.5% (score 87.5)');
+      eq(
+        v.absurd_red_score,
+        10.0,
+        'Future absurd date applies out-for-season 90% redraft penalty (score 10.0)',
+      );
+      eq(
+        v.absurd_dyn_score,
+        85.0,
+        'Future absurd date caps out-for-season dynasty penalty at 15% (score 85.0)',
+      );
       eq(
         v.mal_red_score,
         95.0,

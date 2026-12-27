@@ -4537,6 +4537,125 @@ eq(
   'syncAllLeagues sends manual_drafts only for manual leagues, never Sleeper or ESPN',
 );
 
+// --- Waivers Hide IR / OUT toggle & persistence ---
+const hideUnavailLc = setupSandboxWithAutoStyles();
+const hideUnavailStore = new Map();
+hideUnavailLc.sb.localStorage.getItem = (k) => hideUnavailStore.get(k) ?? null;
+hideUnavailLc.sb.localStorage.setItem = (k, v) => hideUnavailStore.set(k, String(v));
+vm.runInContext(readFileSync('js/roster-manager-state.js', 'utf8'), hideUnavailLc.sb);
+vm.runInContext(readFileSync('js/roster-manager-ui.js', 'utf8'), hideUnavailLc.sb);
+
+const hideUnavailWaivers = [
+  { name: 'Healthy Starter', pos: 'WR', team: 'BUF', score: 82, rank: 10 },
+  {
+    name: 'Questionable Flex',
+    pos: 'RB',
+    team: 'KC',
+    score: 76,
+    rank: 18,
+    injury: 'Questionable',
+  },
+  {
+    name: 'IR Stash',
+    pos: 'WR',
+    team: 'SF',
+    score: 50,
+    rank: 35,
+    player: { injury: 'IR' },
+  },
+  {
+    name: 'Out Runner',
+    pos: 'RB',
+    team: 'DET',
+    score: 48,
+    rank: 40,
+    injury: 'OUT',
+  },
+  {
+    name: 'PUP Wideout',
+    pos: 'WR',
+    team: 'MIN',
+    score: 40,
+    rank: 52,
+    injury_adjustment: { status: 'PUP', estimatedWeeks: 4, redraftPenalty: 0.2 },
+  },
+  {
+    name: 'Suspended TE',
+    pos: 'TE',
+    team: 'LV',
+    score: 38,
+    rank: 60,
+    injury: 'SUSPENDED',
+  },
+];
+
+const hideUnavailRequests = [];
+hideUnavailLc.sb.fetch = async (url) => {
+  if (url.includes('/api/manager/waivers')) {
+    hideUnavailRequests.push(url);
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        waivers: hideUnavailWaivers,
+      }),
+    };
+  }
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+hideUnavailLc.sb.inSeasonState.currentView = 'waivers';
+hideUnavailLc.sb.inSeasonState.waivers = hideUnavailWaivers;
+hideUnavailLc.sb.renderManagerView();
+
+const hideUnavailView = hideUnavailLc.sb.document.getElementById('manager_views_container');
+assert(
+  hideUnavailView.innerHTML.includes('Hide IR / OUT') &&
+    hideUnavailView.innerHTML.includes('onWaiverHideUnavailableToggle()'),
+  'Waivers & Market renders Hide IR / OUT toggle button',
+);
+assert(
+  hideUnavailView.innerHTML.includes('IR Stash') &&
+    hideUnavailView.innerHTML.includes('Out Runner') &&
+    hideUnavailView.innerHTML.includes('PUP Wideout') &&
+    hideUnavailView.innerHTML.includes('Suspended TE'),
+  'All unavailable rows render when Hide IR / OUT is off',
+);
+
+await hideUnavailLc.sb.onWaiverHideUnavailableToggle();
+eq(
+  hideUnavailLc.sb.inSeasonState.waiverFilters.hideUnavailable,
+  true,
+  'onWaiverHideUnavailableToggle enables hideUnavailable filter state',
+);
+assert(
+  hideUnavailRequests[0]?.includes('hide_unavailable=true'),
+  'onWaiverHideUnavailableToggle sends hide_unavailable=true to /api/manager/waivers',
+);
+assert(
+  hideUnavailView.innerHTML.includes('Healthy Starter') &&
+    hideUnavailView.innerHTML.includes('Questionable Flex'),
+  'Hide IR / OUT keeps healthy and QUESTIONABLE players visible',
+);
+assert(
+  !hideUnavailView.innerHTML.includes('IR Stash') &&
+    !hideUnavailView.innerHTML.includes('Out Runner') &&
+    !hideUnavailView.innerHTML.includes('PUP Wideout') &&
+    !hideUnavailView.innerHTML.includes('Suspended TE'),
+  'Hide IR / OUT filters out IR, OUT, PUP, and SUSPENDED players',
+);
+
+// Verify persisted cache restores hideUnavailable on reload
+const hideUnavailReloadLc = setupSandboxWithAutoStyles();
+hideUnavailReloadLc.sb.localStorage.getItem = (k) => hideUnavailStore.get(k) ?? null;
+hideUnavailReloadLc.sb.localStorage.setItem = (k, v) => hideUnavailStore.set(k, String(v));
+vm.runInContext(readFileSync('js/roster-manager-state.js', 'utf8'), hideUnavailReloadLc.sb);
+eq(
+  hideUnavailReloadLc.sb.inSeasonState.waiverFilters.hideUnavailable,
+  true,
+  'loadLocalCache restores waiverFilters.hideUnavailable from localStorage',
+);
+
 const success = finishSuite('Draft League Setup & In-Season Manager Connection');
 if (!success) {
   process.exit(1);

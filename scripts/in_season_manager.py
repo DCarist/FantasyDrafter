@@ -4688,6 +4688,7 @@ def get_waiver_matrix(
     search: str | None = None,
     watchlist_only: bool = False,
     db_path: str = DB_PATH,
+    hide_unavailable: bool = False,
 ) -> list[dict[str, Any]]:
     """Calculates cross-league waiver wire recommendations and market radar.
 
@@ -4959,6 +4960,8 @@ def get_waiver_matrix(
         rank, score = calculate_player_rank_and_score(p, format_key=format_key, as_of=as_of_val)
         cand_adj = injury_adjustment(p.get("injury"), as_of=as_of_val)
         is_cand_unavailable = is_unavailable_status(p.get("injury"))
+        if hide_unavailable and is_cand_unavailable:
+            continue
         available_in: list[dict[str, Any]] = []
         need_matches: list[dict[str, Any]] = []
 

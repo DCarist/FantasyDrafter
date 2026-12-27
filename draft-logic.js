@@ -379,6 +379,34 @@ function parseIsoCalendarDate(rawDate) {
   };
 }
 
+function getNflRegularSeasonBounds(asOfDate) {
+  let seasonYear;
+  if (asOfDate.month >= 8) {
+    seasonYear = asOfDate.year;
+  } else if (asOfDate.month <= 2) {
+    seasonYear = asOfDate.year - 1;
+  } else {
+    return { week18SundayMs: null, remainingWeeks: 17 };
+  }
+
+  const sept1Dow = new Date(Date.UTC(seasonYear, 8, 1)).getUTCDay();
+  const daysToMon = (8 - sept1Dow) % 7;
+  const laborDayMs = Date.UTC(seasonYear, 8, 1 + daysToMon);
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const week1SundayMs = laborDayMs + 6 * DAY_MS;
+  const week18SundayMs = week1SundayMs + 17 * 7 * DAY_MS;
+
+  if (asOfDate.timeMs > week18SundayMs) {
+    return { week18SundayMs: null, remainingWeeks: 17 };
+  }
+  if (asOfDate.timeMs < week1SundayMs) {
+    return { week18SundayMs, remainingWeeks: 17 };
+  }
+  const daysLeft = Math.round((week18SundayMs - asOfDate.timeMs) / DAY_MS);
+  const remainingWeeks = Math.min(18, Math.max(1, Math.ceil(daysLeft / 7) + 1));
+  return { week18SundayMs, remainingWeeks };
+}
+
 function getInjuryAdjustment(injury, options = {}) {
   let asOfDate;
   if (options && options.asOf != null) {
@@ -402,6 +430,7 @@ function getInjuryAdjustment(injury, options = {}) {
     return {
       status: normStatus,
       estimatedWeeks: 0,
+      outForSeason: false,
       redraftPenalty: 0.0,
       dynastyPenalty: 0.0,
     };
@@ -411,6 +440,7 @@ function getInjuryAdjustment(injury, options = {}) {
     return {
       status: 'QUESTIONABLE',
       estimatedWeeks: 0,
+      outForSeason: false,
       redraftPenalty: 0.02,
       dynastyPenalty: 0.005,
     };
@@ -420,6 +450,7 @@ function getInjuryAdjustment(injury, options = {}) {
     return {
       status: 'DOUBTFUL',
       estimatedWeeks: 0,
+      outForSeason: false,
       redraftPenalty: 0.04,
       dynastyPenalty: 0.01,
     };
@@ -447,12 +478,27 @@ function getInjuryAdjustment(injury, options = {}) {
     }
   }
 
-  const redraftPenalty = Math.min(0.5, estimatedWeeks * 0.05);
-  const dynastyPenalty = redraftPenalty * 0.25;
+  const { week18SundayMs, remainingWeeks } = getNflRegularSeasonBounds(asOfDate);
+  const outForSeason = Boolean(
+    (week18SundayMs != null && calRetDate && calRetDate.timeMs > week18SundayMs) ||
+      estimatedWeeks >= remainingWeeks,
+  );
+  let redraftPenalty;
+  let dynastyPenalty;
+  if (outForSeason) {
+    redraftPenalty = 0.9;
+    dynastyPenalty = 0.15;
+  } else {
+    const missedFraction = estimatedWeeks / remainingWeeks;
+    const rawRedraft = Math.min(0.75, Math.max(estimatedWeeks * 0.05, missedFraction * 0.65));
+    redraftPenalty = Math.round(rawRedraft * 10000) / 10000;
+    dynastyPenalty = Math.min(0.15, Math.round(redraftPenalty * 0.25 * 10000) / 10000);
+  }
 
   return {
     status: normStatus,
     estimatedWeeks,
+    outForSeason,
     redraftPenalty,
     dynastyPenalty,
   };
@@ -588,8 +634,9 @@ function formatPlayerStats(p, settings, activeScore) {
         breakdownStr = `-${redPct}% redraft component`;
       }
 
+      const durationStr = adj.outForSeason ? 'Out for season' : `~${adj.estimatedWeeks}wks`;
       const discountLabel = `Injury Discount (${adj.status})`;
-      const discountVal = `-${effPct.toFixed(1).replace(/\.0$/, '')}% applied (~${adj.estimatedWeeks}wks, ${breakdownStr})`;
+      const discountVal = `-${effPct.toFixed(1).replace(/\.0$/, '')}% applied (${durationStr}, ${breakdownStr})`;
       rawStats.push([discountLabel, discountVal]);
     }
   }
@@ -3327,6 +3374,7 @@ if (typeof module !== 'undefined' && module.exports) {
     CLEAR_STATUSES: CLEAR_STATUSES,
     normalizeInjuryStatus: normalizeInjuryStatus,
     getInjuryAdjustment: getInjuryAdjustment,
+    getNflRegularSeasonBounds: getNflRegularSeasonBounds,
     parseIsoCalendarDate: parseIsoCalendarDate,
     getDynastyRank: getDynastyRank,
     getRedraftRank: getRedraftRank,
@@ -3383,6 +3431,7 @@ if (typeof window !== 'undefined') {
   window.CLEAR_STATUSES = CLEAR_STATUSES;
   window.normalizeInjuryStatus = normalizeInjuryStatus;
   window.getInjuryAdjustment = getInjuryAdjustment;
+  window.getNflRegularSeasonBounds = getNflRegularSeasonBounds;
   window.parseIsoCalendarDate = parseIsoCalendarDate;
   window.computeFormatScore = computeFormatScore;
   window.computeJenksBreaks = computeJenksBreaks;

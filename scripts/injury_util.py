@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 CANONICAL_STATUSES: frozenset[str] = frozenset(
@@ -153,18 +153,44 @@ def _parse_iso_calendar_date(raw_date: Any) -> date | None:
         return None
 
 
+def _nfl_regular_season_bounds(as_of_date: date) -> tuple[date | None, int]:
+    """Return (week18_sunday, remaining_weeks) for the active NFL regular season."""
+    if as_of_date.month >= 8:
+        season_year = as_of_date.year
+    elif as_of_date.month <= 2:
+        season_year = as_of_date.year - 1
+    else:
+        return (None, 17)
+
+    sept1 = date(season_year, 9, 1)
+    days_to_mon = (7 - sept1.weekday()) % 7
+    labor_day = sept1 + timedelta(days=days_to_mon)
+    week1_sunday = labor_day + timedelta(days=6)
+    week18_sunday = week1_sunday + timedelta(days=17 * 7)
+
+    if as_of_date > week18_sunday:
+        return (None, 17)
+    if as_of_date < week1_sunday:
+        return (week18_sunday, 17)
+
+    days_left = (week18_sunday - as_of_date).days
+    remaining_weeks = min(18, max(1, math.ceil(days_left / 7) + 1))
+    return (week18_sunday, remaining_weeks)
+
+
 def injury_adjustment(
     injury: Any,
     *,
     as_of: date | None = None,
 ) -> dict[str, Any]:
-    """Calculate duration-aware rating adjustments for redraft and dynasty.
+    """Calculate season-aware, duration-aware rating adjustments for redraft and dynasty.
 
     Keys returned:
     - status: canonical status string or None
     - estimatedWeeks: integer count of estimated remaining absence weeks
-    - redraftPenalty: float fraction penalty in [0.0, 0.50]
-    - dynastyPenalty: float fraction penalty (redraftPenalty * 0.25)
+    - outForSeason: bool indicating the absence spans the rest of the regular season
+    - redraftPenalty: float fraction penalty in [0.0, 0.90]
+    - dynastyPenalty: float fraction penalty in [0.0, 0.15]
     """
     as_of_date = datetime.now(timezone.utc).date() if as_of is None else as_of
 
@@ -174,6 +200,7 @@ def injury_adjustment(
         return {
             "status": norm_status,
             "estimatedWeeks": 0,
+            "outForSeason": False,
             "redraftPenalty": 0.0,
             "dynastyPenalty": 0.0,
         }
@@ -182,6 +209,7 @@ def injury_adjustment(
         return {
             "status": "QUESTIONABLE",
             "estimatedWeeks": 0,
+            "outForSeason": False,
             "redraftPenalty": 0.02,
             "dynastyPenalty": 0.005,
         }
@@ -190,6 +218,7 @@ def injury_adjustment(
         return {
             "status": "DOUBTFUL",
             "estimatedWeeks": 0,
+            "outForSeason": False,
             "redraftPenalty": 0.04,
             "dynastyPenalty": 0.01,
         }
@@ -210,12 +239,25 @@ def injury_adjustment(
         # Missing, malformed, past, or today -> uncertain status-only assumption
         estimated_weeks = 1 if norm_status in ("OUT", "SUSPENDED") else 4
 
-    redraft_penalty = min(0.50, estimated_weeks * 0.05)
-    dynasty_penalty = redraft_penalty * 0.25
+    week18_sunday, remaining_weeks = _nfl_regular_season_bounds(as_of_date)
+    out_for_season = bool(
+        (week18_sunday is not None and cal_ret_date is not None and cal_ret_date > week18_sunday)
+        or estimated_weeks >= remaining_weeks
+    )
+
+    if out_for_season:
+        redraft_penalty = 0.9
+        dynasty_penalty = 0.15
+    else:
+        missed_fraction = estimated_weeks / remaining_weeks
+        raw_redraft = min(0.75, max(estimated_weeks * 0.05, missed_fraction * 0.65))
+        redraft_penalty = round(raw_redraft, 4)
+        dynasty_penalty = min(0.15, round(redraft_penalty * 0.25, 4))
 
     return {
         "status": norm_status,
         "estimatedWeeks": estimated_weeks,
+        "outForSeason": out_for_season,
         "redraftPenalty": redraft_penalty,
         "dynastyPenalty": dynasty_penalty,
     }

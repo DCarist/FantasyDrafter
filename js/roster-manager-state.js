@@ -43,6 +43,7 @@ if (typeof window !== 'undefined' && !window.global) {
       pos: 'ALL',
       needsOnly: false,
       watchlistOnly: false,
+      hideUnavailable: false,
       search: '',
     },
     watchlist: {},
@@ -140,6 +141,7 @@ if (typeof window !== 'undefined' && !window.global) {
       wf?.pos || 'ALL',
       Boolean(wf?.needsOnly),
       Boolean(wf?.watchlistOnly),
+      Boolean(wf?.hideUnavailable),
       (wf?.search || '').trim(),
     ]);
   }
@@ -176,6 +178,7 @@ if (typeof window !== 'undefined' && !window.global) {
               pos: cached.waiverFilters?.pos || 'ALL',
               needsOnly: Boolean(cached.waiverFilters?.needsOnly),
               watchlistOnly: Boolean(cached.waiverFilters?.watchlistOnly),
+              hideUnavailable: Boolean(cached.waiverFilters?.hideUnavailable),
               search: cached.waiverFilters?.search || '',
             };
             inSeasonState.watchlist =
@@ -957,6 +960,9 @@ if (typeof window !== 'undefined' && !window.global) {
     }
     if (wf.watchlistOnly) {
       params.set('watchlist_only', 'true');
+    }
+    if (wf.hideUnavailable) {
+      params.set('hide_unavailable', 'true');
     }
     if (wf.search?.trim()) {
       params.set('search', wf.search.trim());

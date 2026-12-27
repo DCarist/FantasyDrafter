@@ -1653,7 +1653,13 @@ print(json.dumps({
   eq(specCRes.ir_star_score, 77.6, 'IR score reflects 20% duration penalty');
   eq(
     specCRes.ir_star_adjustment,
-    { status: 'IR', estimatedWeeks: 4, redraftPenalty: 0.2, dynastyPenalty: 0.05 },
+    {
+      status: 'IR',
+      estimatedWeeks: 4,
+      outForSeason: false,
+      redraftPenalty: 0.2,
+      dynastyPenalty: 0.05,
+    },
     'injury_adjustment payload explains displayed rating on waiver row',
   );
 
@@ -1787,6 +1793,122 @@ print(json.dumps({
     staleRes.avail_after_sync,
     ['Actual Free Agent'],
     'Waiver matrix after live provider sync excludes all rostered players even on same day',
+  );
+
+  // G. Week 16 season-aware redraft vs dynasty waiver penalties and hide_unavailable filter
+  const w16Db = join(tempDir, 'week16_waiver_test.db');
+  const w16Script = `
+import datetime, json, os, sys
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+class Week16DateTime(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        dt = datetime.datetime(2026, 12, 27, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        if tz is not None:
+            return dt.astimezone(tz)
+        return dt
+
+datetime.datetime = Week16DateTime
+
+db = ${JSON.stringify(w16Db)}
+mgr.init_db(db)
+
+pool = [
+    {"id": "w16_ofs_ir", "name": "OFS IR Star", "pos": "WR", "team": "KC", "injury": {"status": "IR", "returnDate": "2027-01-16"}, "red_1qb_ppr": 14, "dynSF": 4},
+    {"id": "w16_indef_ir", "name": "Indef IR Star", "pos": "RB", "team": "BUF", "injury": {"status": "IR"}, "red_1qb_ppr": 16, "dynSF": 16},
+    {"id": "w16_out_2wk", "name": "Two Week Out", "pos": "WR", "team": "DAL", "injury": {"status": "OUT", "returnDate": "2027-01-10"}, "red_1qb_ppr": 44, "dynSF": 44},
+    {"id": "w16_ir_1wk", "name": "One Week IR", "pos": "RB", "team": "SF", "injury": {"status": "IR", "returnDate": "2027-01-03"}, "red_1qb_ppr": 47, "dynSF": 47},
+    {"id": "w16_healthy", "name": "Healthy Starter", "pos": "WR", "team": "PHI", "red_1qb_ppr": 75, "dynSF": 75},
+    {"id": "w16_q", "name": "Questionable Guy", "pos": "RB", "team": "MIA", "injury": {"status": "QUESTIONABLE"}, "red_1qb_ppr": 120, "dynSF": 120},
+    {"id": "w16_d", "name": "Doubtful Guy", "pos": "WR", "team": "GB", "injury": {"status": "DOUBTFUL"}, "red_1qb_ppr": 130, "dynSF": 130},
+    {"id": "w16_pup", "name": "PUP Stash", "pos": "TE", "team": "DEN", "injury": {"status": "PUP"}, "red_1qb_ppr": 90, "dynSF": 90},
+    {"id": "w16_susp", "name": "Suspended Guy", "pos": "WR", "team": "LAC", "injury": {"status": "SUSPENDED"}, "red_1qb_ppr": 95, "dynSF": 95},
+]
+pool_path = os.path.join(os.path.dirname(db), "w16_pool.json")
+with open(pool_path, "w", encoding="utf-8") as f:
+    json.dump({"players": pool, "injuriesUpdated": "2026-12-27T12:00:00Z"}, f)
+mgr.PLAYERS_JSON = pool_path
+mgr.invalidate_player_dataset()
+
+mgr.save_league("lg_w16_red", "manual", "W16 Redraft", "2026", {"leagueType": "redraft"}, "t1", db_path=db)
+mgr.save_roster_snapshots("lg_w16_red", [{"team_id": "t1", "starters": [], "bench": []}], snapshot_date="2026-12-27", db_path=db)
+
+mgr.save_league("lg_w16_dyn", "manual", "W16 Dynasty", "2026", {"leagueType": "dynasty", "type": 2}, "t1", db_path=db)
+mgr.save_roster_snapshots("lg_w16_dyn", [{"team_id": "t1", "starters": [], "bench": []}], snapshot_date="2026-12-27", db_path=db)
+
+red_all = mgr.get_waiver_matrix(league_id="lg_w16_red", limit=20, format_key="red_ppr", db_path=db)
+red_avail_only = mgr.get_waiver_matrix(league_id="lg_w16_red", limit=20, format_key="red_ppr", hide_unavailable=True, db_path=db)
+dyn_all = mgr.get_waiver_matrix(league_id="lg_w16_dyn", limit=20, format_key="dyn_sf", db_path=db)
+
+red_by_name = {r["name"]: r for r in red_all}
+dyn_by_name = {r["name"]: r for r in dyn_all}
+
+print(json.dumps({
+    "red_order": [r["name"] for r in red_all],
+    "red_scores": {k: v["score"] for k, v in red_by_name.items()},
+    "red_ofs_adj": red_by_name["OFS IR Star"]["injury_adjustment"],
+    "red_indef_adj": red_by_name["Indef IR Star"]["injury_adjustment"],
+    "red_hide_unavail_names": [r["name"] for r in red_avail_only],
+    "dyn_elite_score": dyn_by_name["OFS IR Star"]["score"],
+    "dyn_elite_adj": dyn_by_name["OFS IR Star"]["injury_adjustment"],
+}))
+`;
+  const w16Res = runPythonJson(w16Script);
+  const w16Order = w16Res.red_order;
+  assert(
+    w16Order.indexOf('Healthy Starter') < w16Order.indexOf('One Week IR'),
+    'Week 16 Redraft: healthy rank #75 sorts above 1-week IR rank #47',
+  );
+  assert(
+    w16Order.indexOf('One Week IR') < w16Order.indexOf('Two Week Out'),
+    'Week 16 Redraft: 1-week IR rank #47 sorts above 2-week OUT rank #44',
+  );
+  assert(
+    w16Order.indexOf('Two Week Out') < w16Order.indexOf('OFS IR Star'),
+    'Week 16 Redraft: 2-week OUT rank #44 sorts above out-for-season IR rank #14',
+  );
+  assert(
+    w16Order.indexOf('OFS IR Star') < w16Order.indexOf('Indef IR Star'),
+    'Week 16 Redraft: out-for-season IR rank #14 sorts above indefinite IR rank #16',
+  );
+  eq(w16Res.red_scores['OFS IR Star'], 9.6, 'Week 16 Redraft: OFS IR rank #14 drops to score 9.6');
+  eq(
+    w16Res.red_scores['Indef IR Star'],
+    9.5,
+    'Week 16 Redraft: indefinite IR rank #16 drops to score 9.5',
+  );
+  eq(
+    w16Res.red_ofs_adj.outForSeason,
+    true,
+    'Week 16 Redraft: OFS IR Star flagged outForSeason=true',
+  );
+  eq(
+    w16Res.red_indef_adj.outForSeason,
+    true,
+    'Week 16 Redraft: Indef IR Star flagged outForSeason=true',
+  );
+  eq(
+    w16Res.dyn_elite_score,
+    84.1,
+    'Week 16 Dynasty: elite out-for-season IR rank #4 retains strong score 84.1',
+  );
+  eq(
+    w16Res.dyn_elite_adj,
+    {
+      status: 'IR',
+      estimatedWeeks: 3,
+      outForSeason: true,
+      redraftPenalty: 0.9,
+      dynastyPenalty: 0.15,
+    },
+    'Week 16 Dynasty: elite out-for-season IR adjustment caps dynasty penalty at 0.15',
+  );
+  eq(
+    w16Res.red_hide_unavail_names,
+    ['Healthy Starter', 'Questionable Guy', 'Doubtful Guy'],
+    'hide_unavailable=True excludes OUT/IR/PUP/SUSPENDED while keeping healthy, Q, and D candidates',
   );
 } finally {
   cleanupTempDir();

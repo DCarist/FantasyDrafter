@@ -422,7 +422,8 @@ if (typeof window !== 'undefined' && !window.global) {
         const isDyn = Boolean(league?.is_dynasty);
         const penaltyPct = Math.round((isDyn ? adj.dynastyPenalty : adj.redraftPenalty) * 100);
         const attenuation = isDyn ? ' (dynasty attenuated)' : '';
-        scoreTitleAttr = ` title="Rating discount: ${esc(adj.status)} (~${adj.estimatedWeeks}wks, -${penaltyPct}%${attenuation})"`;
+        const durationText = adj.outForSeason ? 'Out for season' : `~${adj.estimatedWeeks}wks`;
+        scoreTitleAttr = ` title="Rating discount: ${esc(adj.status)} (${durationText}, -${penaltyPct}%${attenuation})"`;
       }
 
       const finalSlot = slotName || p.slot || p.lineupSlot || pos || 'FLEX';
@@ -499,7 +500,8 @@ if (typeof window !== 'undefined' && !window.global) {
             const isDyn = Boolean(league?.is_dynasty);
             const penaltyPct = Math.round((isDyn ? adj.dynastyPenalty : adj.redraftPenalty) * 100);
             const attenuation = isDyn ? ' (dynasty attenuated)' : '';
-            roomScoreTitleAttr = ` title="Rating discount: ${esc(adj.status)} (~${adj.estimatedWeeks}wks, -${penaltyPct}%${attenuation})"`;
+            const durationText = adj.outForSeason ? 'Out for season' : `~${adj.estimatedWeeks}wks`;
+            roomScoreTitleAttr = ` title="Rating discount: ${esc(adj.status)} (${durationText}, -${penaltyPct}%${attenuation})"`;
           }
           playersHtml += `
             <div class="room-player-item ${isStarter ? 'room-starter' : 'room-bench'}">
@@ -1214,6 +1216,7 @@ if (typeof window !== 'undefined' && !window.global) {
       pos: 'ALL',
       needsOnly: false,
       watchlistOnly: false,
+      hideUnavailable: false,
       search: '',
     };
     const leagues = s.leagues || [];
@@ -1295,6 +1298,19 @@ if (typeof window !== 'undefined' && !window.global) {
         return Boolean(item.is_watchlisted) || watchlist[pNorm] !== undefined;
       });
     }
+    if (wf.hideUnavailable) {
+      const unavailSet = new Set(['OUT', 'IR', 'PUP', 'SUSPENDED']);
+      displayedWaivers = displayedWaivers.filter((item) => {
+        const rawInj = item.injury ?? item.player?.injury ?? item.injury_adjustment?.status;
+        const norm =
+          typeof global.normalizeInjuryStatus === 'function'
+            ? global.normalizeInjuryStatus(rawInj)
+            : typeof rawInj === 'string'
+              ? rawInj.trim().toUpperCase()
+              : null;
+        return !norm || !unavailSet.has(norm);
+      });
+    }
 
     function renderWaiverRowsHtml(rows, wl) {
       let rHtml = '';
@@ -1313,7 +1329,8 @@ if (typeof window !== 'undefined' && !window.global) {
           const isDyn = fmtKey.startsWith('dyn') || fmtKey === 'sf' || fmtKey === '1qb';
           const penaltyPct = Math.round((isDyn ? adj.dynastyPenalty : adj.redraftPenalty) * 100);
           const attenuation = isDyn ? ' (dynasty attenuated)' : '';
-          waiverScoreTitleAttr = ` title="Rating discount: ${esc(adj.status)} (~${adj.estimatedWeeks}wks, -${penaltyPct}%${attenuation})"`;
+          const durationText = adj.outForSeason ? 'Out for season' : `~${adj.estimatedWeeks}wks`;
+          waiverScoreTitleAttr = ` title="Rating discount: ${esc(adj.status)} (${durationText}, -${penaltyPct}%${attenuation})"`;
         }
         const rank = item.rank != null ? `#${item.rank}` : '';
         const normName = global.inSeasonManager.normalizePlayerName(name);
@@ -1422,6 +1439,7 @@ if (typeof window !== 'undefined' && !window.global) {
           <div class="waivers-control-group" style="gap:8px">
             <button type="button" class="waiver-toggle-btn ${wf.needsOnly ? 'active' : ''}" onclick="global.onWaiverNeedsToggle()" title="Show only players matching team needs">🔥 Needs Only</button>
             <button type="button" class="waiver-toggle-btn ${wf.watchlistOnly ? 'active' : ''}" onclick="global.onWaiverWatchlistToggle()" title="Show only watchlisted players">⭐ Watchlist (${watchlistCount})</button>
+            <button type="button" class="waiver-toggle-btn ${wf.hideUnavailable ? 'active' : ''}" onclick="global.onWaiverHideUnavailableToggle()" title="Hide players currently OUT, IR, PUP, or SUSPENDED">🚫 Hide IR / OUT</button>
           </div>
 
           <div class="waivers-control-group" style="margin-left:auto">
@@ -3706,6 +3724,22 @@ if (typeof window !== 'undefined' && !window.global) {
     global.inSeasonState.waiverFilters.watchlistOnly = !cur;
     renderManagerView();
     const request = global.inSeasonManager.fetchWaivers({ watchlistOnly: !cur });
+    const ownerToken = global.inSeasonManager.getWaiverGeneration();
+    await request;
+    if (
+      ownerToken === global.inSeasonManager.getWaiverGeneration() &&
+      global.inSeasonState.currentView === 'waivers'
+    ) {
+      renderManagerView();
+    }
+  };
+
+  global.onWaiverHideUnavailableToggle = async () => {
+    clearTimeout(waiverSearchTimeout);
+    const cur = global.inSeasonState.waiverFilters.hideUnavailable;
+    global.inSeasonState.waiverFilters.hideUnavailable = !cur;
+    renderManagerView();
+    const request = global.inSeasonManager.fetchWaivers({ hideUnavailable: !cur });
     const ownerToken = global.inSeasonManager.getWaiverGeneration();
     await request;
     if (

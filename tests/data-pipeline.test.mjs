@@ -545,6 +545,12 @@ adj_cases = {
     "ir_invalid_calendar_date": iu.injury_adjustment({"status": "IR", "returnDate": "2026-02-30"}, as_of=date(2026, 2, 1)),
     "out_junk_suffix": iu.injury_adjustment({"status": "Out", "returnDate": "2026-10-18junk"}, as_of=as_of_fixed),
     "distant_date": iu.injury_adjustment({"status": "IR", "returnDate": "2027-01-03"}, as_of=as_of_fixed),
+    "w16_ir_past_w18": iu.injury_adjustment({"status": "IR", "returnDate": "2027-01-16"}, as_of=date(2026, 12, 27)),
+    "w16_ir_sentinel": iu.injury_adjustment({"status": "IR", "returnDate": "2027-02-15"}, as_of=date(2026, 12, 27)),
+    "w16_ir_missing": iu.injury_adjustment("IR", as_of=date(2026, 12, 27)),
+    "w16_ir_1wk": iu.injury_adjustment({"status": "IR", "returnDate": "2027-01-03"}, as_of=date(2026, 12, 27)),
+    "w16_out_2wk": iu.injury_adjustment({"status": "OUT", "returnDate": "2027-01-10"}, as_of=date(2026, 12, 27)),
+    "preseason_ir_sentinel": iu.injury_adjustment({"status": "IR", "returnDate": "2027-02-15"}, as_of=date(2026, 8, 20)),
 }
 
 helpers = {
@@ -602,68 +608,200 @@ eq(
 
 eq(
   test8Result.adj.healthy,
-  { status: null, estimatedWeeks: 0, redraftPenalty: 0, dynastyPenalty: 0 },
+  { status: null, estimatedWeeks: 0, outForSeason: false, redraftPenalty: 0, dynastyPenalty: 0 },
   'Healthy adjustment yields 0 penalties',
 );
 eq(
   test8Result.adj.unknown,
-  { status: null, estimatedWeeks: 0, redraftPenalty: 0, dynastyPenalty: 0 },
+  { status: null, estimatedWeeks: 0, outForSeason: false, redraftPenalty: 0, dynastyPenalty: 0 },
   'Unknown adjustment yields 0 penalties',
 );
 eq(
   test8Result.adj.probable,
-  { status: 'PROBABLE', estimatedWeeks: 0, redraftPenalty: 0, dynastyPenalty: 0 },
+  {
+    status: 'PROBABLE',
+    estimatedWeeks: 0,
+    outForSeason: false,
+    redraftPenalty: 0,
+    dynastyPenalty: 0,
+  },
   'Probable yields 0 penalties',
 );
 eq(
   test8Result.adj.questionable,
-  { status: 'QUESTIONABLE', estimatedWeeks: 0, redraftPenalty: 0.02, dynastyPenalty: 0.005 },
+  {
+    status: 'QUESTIONABLE',
+    estimatedWeeks: 0,
+    outForSeason: false,
+    redraftPenalty: 0.02,
+    dynastyPenalty: 0.005,
+  },
   'Questionable yields 0.02 redraft / 0.005 dynasty penalty',
 );
 eq(
   test8Result.adj.doubtful,
-  { status: 'DOUBTFUL', estimatedWeeks: 0, redraftPenalty: 0.04, dynastyPenalty: 0.01 },
+  {
+    status: 'DOUBTFUL',
+    estimatedWeeks: 0,
+    outForSeason: false,
+    redraftPenalty: 0.04,
+    dynastyPenalty: 0.01,
+  },
   'Doubtful yields 0.04 redraft / 0.01 dynasty penalty',
 );
 eq(
   test8Result.adj.out_7days,
-  { status: 'OUT', estimatedWeeks: 1, redraftPenalty: 0.05, dynastyPenalty: 0.0125 },
+  {
+    status: 'OUT',
+    estimatedWeeks: 1,
+    outForSeason: false,
+    redraftPenalty: 0.05,
+    dynastyPenalty: 0.0125,
+  },
   'OUT return 7 days after as_of yields 1 week / 0.05 redraft / 0.0125 dynasty',
 );
 eq(
   test8Result.adj.ir_28days,
-  { status: 'IR', estimatedWeeks: 4, redraftPenalty: 0.2, dynastyPenalty: 0.05 },
+  {
+    status: 'IR',
+    estimatedWeeks: 4,
+    outForSeason: false,
+    redraftPenalty: 0.2,
+    dynastyPenalty: 0.05,
+  },
   'IR return 28 days after as_of yields 4 weeks / 0.20 redraft / 0.05 dynasty',
 );
 eq(
   test8Result.adj.out_missing_date,
-  { status: 'OUT', estimatedWeeks: 1, redraftPenalty: 0.05, dynastyPenalty: 0.0125 },
+  {
+    status: 'OUT',
+    estimatedWeeks: 1,
+    outForSeason: false,
+    redraftPenalty: 0.05,
+    dynastyPenalty: 0.0125,
+  },
   'OUT missing date assumption is 1 week',
 );
 eq(
   test8Result.adj.ir_missing_date,
-  { status: 'IR', estimatedWeeks: 4, redraftPenalty: 0.2, dynastyPenalty: 0.05 },
+  {
+    status: 'IR',
+    estimatedWeeks: 4,
+    outForSeason: false,
+    redraftPenalty: 0.2,
+    dynastyPenalty: 0.05,
+  },
   'IR missing date assumption is 4 weeks',
 );
 eq(
   test8Result.adj.out_past_date,
-  { status: 'OUT', estimatedWeeks: 1, redraftPenalty: 0.05, dynastyPenalty: 0.0125 },
+  {
+    status: 'OUT',
+    estimatedWeeks: 1,
+    outForSeason: false,
+    redraftPenalty: 0.05,
+    dynastyPenalty: 0.0125,
+  },
   'OUT past date falls back to 1 week assumption',
 );
 eq(
   test8Result.adj.ir_invalid_calendar_date,
-  { status: 'IR', estimatedWeeks: 4, redraftPenalty: 0.2, dynastyPenalty: 0.05 },
+  {
+    status: 'IR',
+    estimatedWeeks: 4,
+    outForSeason: false,
+    redraftPenalty: 0.2,
+    dynastyPenalty: 0.05,
+  },
   'IR invalid calendar date (Feb 30) falls back to 4 weeks assumption',
 );
 eq(
   test8Result.adj.out_junk_suffix,
-  { status: 'OUT', estimatedWeeks: 1, redraftPenalty: 0.05, dynastyPenalty: 0.0125 },
+  {
+    status: 'OUT',
+    estimatedWeeks: 1,
+    outForSeason: false,
+    redraftPenalty: 0.05,
+    dynastyPenalty: 0.0125,
+  },
   'OUT junk date suffix falls back to 1 week assumption',
 );
 eq(
   test8Result.adj.distant_date,
-  { status: 'IR', estimatedWeeks: 12, redraftPenalty: 0.5, dynastyPenalty: 0.125 },
-  'Distant date absence caps redraft penalty at 0.50 and dynasty at 0.125',
+  {
+    status: 'IR',
+    estimatedWeeks: 12,
+    outForSeason: false,
+    redraftPenalty: 0.6,
+    dynastyPenalty: 0.15,
+  },
+  'Distant date absence (12 of 14 weeks) yields 0.60 redraft and 0.15 dynasty',
+);
+eq(
+  test8Result.adj.w16_ir_past_w18,
+  {
+    status: 'IR',
+    estimatedWeeks: 3,
+    outForSeason: true,
+    redraftPenalty: 0.9,
+    dynastyPenalty: 0.15,
+  },
+  'Week 16 IR returnDate past Week 18 triggers outForSeason 0.90/0.15 penalties',
+);
+eq(
+  test8Result.adj.w16_ir_sentinel,
+  {
+    status: 'IR',
+    estimatedWeeks: 8,
+    outForSeason: true,
+    redraftPenalty: 0.9,
+    dynastyPenalty: 0.15,
+  },
+  'Week 16 IR season-ending sentinel triggers outForSeason 0.90/0.15 penalties',
+);
+eq(
+  test8Result.adj.w16_ir_missing,
+  {
+    status: 'IR',
+    estimatedWeeks: 4,
+    outForSeason: true,
+    redraftPenalty: 0.9,
+    dynastyPenalty: 0.15,
+  },
+  'Week 16 IR missing returnDate (4 >= 3 remaining) triggers outForSeason 0.90/0.15 penalties',
+);
+eq(
+  test8Result.adj.w16_ir_1wk,
+  {
+    status: 'IR',
+    estimatedWeeks: 1,
+    outForSeason: false,
+    redraftPenalty: 0.2167,
+    dynastyPenalty: 0.0542,
+  },
+  'Week 16 IR 1-week return (1 of 3 remaining) yields 0.2167/0.0542 penalties',
+);
+eq(
+  test8Result.adj.w16_out_2wk,
+  {
+    status: 'OUT',
+    estimatedWeeks: 2,
+    outForSeason: false,
+    redraftPenalty: 0.4333,
+    dynastyPenalty: 0.1083,
+  },
+  'Week 16 OUT 2-week return (2 of 3 remaining) yields 0.4333/0.1083 penalties',
+);
+eq(
+  test8Result.adj.preseason_ir_sentinel,
+  {
+    status: 'IR',
+    estimatedWeeks: 26,
+    outForSeason: true,
+    redraftPenalty: 0.9,
+    dynastyPenalty: 0.15,
+  },
+  'Preseason IR season-ending sentinel triggers outForSeason 0.90/0.15 penalties',
 );
 
 eq(test8Result.helpers.is_healthy_active, true, 'is_healthy_status identifies Active as true');

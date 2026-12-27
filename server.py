@@ -1345,6 +1345,11 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                 search = params.get("search", [None])[0]
                 watchlist_only_str = params.get("watchlist_only", ["false"])[0].lower()
                 watchlist_only = watchlist_only_str in ("true", "1", "yes")
+                hide_unavailable = params.get("hide_unavailable", ["false"])[0].lower() in (
+                    "true",
+                    "1",
+                    "yes",
+                )
 
                 matrix = mgr.get_waiver_matrix(
                     limit=limit,
@@ -1354,6 +1359,7 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                     needs_only=needs_only,
                     search=search,
                     watchlist_only=watchlist_only,
+                    hide_unavailable=hide_unavailable,
                 )
                 self.send_json({"ok": True, "waivers": matrix})
                 return

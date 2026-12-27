@@ -280,14 +280,26 @@ const fixedAsOf = '2026-10-11';
 const healthyAdj = L.getInjuryAdjustment(null, { asOf: fixedAsOf });
 eq(
   healthyAdj,
-  { status: null, estimatedWeeks: 0, redraftPenalty: 0.0, dynastyPenalty: 0.0 },
+  {
+    status: null,
+    estimatedWeeks: 0,
+    outForSeason: false,
+    redraftPenalty: 0.0,
+    dynastyPenalty: 0.0,
+  },
   'Healthy adjustment is 0',
 );
 
 const probAdj = L.getInjuryAdjustment('Probable', { asOf: fixedAsOf });
 eq(
   probAdj,
-  { status: 'PROBABLE', estimatedWeeks: 0, redraftPenalty: 0.0, dynastyPenalty: 0.0 },
+  {
+    status: 'PROBABLE',
+    estimatedWeeks: 0,
+    outForSeason: false,
+    redraftPenalty: 0.0,
+    dynastyPenalty: 0.0,
+  },
   'Probable adjustment is 0',
 );
 
@@ -295,7 +307,13 @@ eq(
 const qAdj = L.getInjuryAdjustment('Questionable', { asOf: fixedAsOf });
 eq(
   qAdj,
-  { status: 'QUESTIONABLE', estimatedWeeks: 0, redraftPenalty: 0.02, dynastyPenalty: 0.005 },
+  {
+    status: 'QUESTIONABLE',
+    estimatedWeeks: 0,
+    outForSeason: false,
+    redraftPenalty: 0.02,
+    dynastyPenalty: 0.005,
+  },
   'Questionable penalty is 2% / 0.5%',
 );
 
@@ -303,7 +321,13 @@ eq(
 const dAdj = L.getInjuryAdjustment('Doubtful', { asOf: fixedAsOf });
 eq(
   dAdj,
-  { status: 'DOUBTFUL', estimatedWeeks: 0, redraftPenalty: 0.04, dynastyPenalty: 0.01 },
+  {
+    status: 'DOUBTFUL',
+    estimatedWeeks: 0,
+    outForSeason: false,
+    redraftPenalty: 0.04,
+    dynastyPenalty: 0.01,
+  },
   'Doubtful penalty is 4% / 1%',
 );
 
@@ -330,22 +354,25 @@ eq(ir4Wk.estimatedWeeks, 4, 'Return 2026-11-08 at 2026-10-11 is exactly 4 weeks'
 eq(ir4Wk.redraftPenalty, 0.2, '4 week absence applies 20% redraft penalty');
 eq(ir4Wk.dynastyPenalty, 0.05, '4 week absence applies 5% dynasty penalty');
 
-// Capping at 50% redraft / 12.5% dynasty
+// Out-for-season distant return date: 90% redraft / 15% dynasty
 const distantAdj = L.getInjuryAdjustment(
   { status: 'IR', returnDate: '2027-10-11' },
   { asOf: fixedAsOf },
 );
-eq(distantAdj.redraftPenalty, 0.5, 'Very distant return date caps at 50% redraft penalty');
-eq(distantAdj.dynastyPenalty, 0.125, 'Very distant return date caps at 12.5% dynasty penalty');
+eq(distantAdj.outForSeason, true, 'Very distant return date flags outForSeason');
+eq(distantAdj.redraftPenalty, 0.9, 'Out-for-season return date applies 90% redraft penalty');
+eq(distantAdj.dynastyPenalty, 0.15, 'Out-for-season return date applies 15% dynasty penalty');
 
 // Calendar invalid dates (rollover like 2026-02-31) rejected -> fallback status assumptions.
-// Using asOf = '2026-01-01' so a broken rollover date (e.g. 2026-03-03, 61 days future) would produce 9 weeks (45%)
-// whereas strict calendar rejection correctly falls back to 1 week (5% OUT) and 4 weeks (20% IR).
-const janAsOf = '2026-01-01';
+// Using asOf = '2026-02-01' (offseason, remainingWeeks = 17) so a broken rollover date (e.g.
+// 2026-03-03, 30 days future) would produce 5 weeks (25%), whereas strict calendar rejection
+// correctly falls back to 1 week (5% OUT) and 4 weeks (20% IR) with outForSeason: false.
+const febAsOf = '2026-02-01';
 const invalidDateOut = L.getInjuryAdjustment(
   { status: 'Out', returnDate: '2026-02-31' },
-  { asOf: janAsOf },
+  { asOf: febAsOf },
 );
+eq(invalidDateOut.outForSeason, false, 'Invalid calendar rollover OUT is not outForSeason');
 eq(
   invalidDateOut.estimatedWeeks,
   1,
@@ -355,8 +382,9 @@ eq(invalidDateOut.redraftPenalty, 0.05, 'Invalid calendar date uses 5% redraft p
 
 const invalidDateIr = L.getInjuryAdjustment(
   { status: 'Injured Reserve', returnDate: '2026-04-31' },
-  { asOf: janAsOf },
+  { asOf: febAsOf },
 );
+eq(invalidDateIr.outForSeason, false, 'Invalid calendar rollover IR is not outForSeason');
 eq(
   invalidDateIr.estimatedWeeks,
   4,
@@ -420,6 +448,86 @@ const explainedPercentages = [...modalDiscount.matchAll(/(-?\d+(?:\.\d+)?)%/g)].
   Number(match[1]),
 );
 eq(explainedPercentages[0], -11, '60% dynasty blend explains the actual 11% rating discount');
+
+// --- 7. Season-Aware Late-Season Penalties (Week 16, 2026-12-27; 3 remaining weeks) ---
+const week16AsOf = '2026-12-27';
+
+// Post-Week-18 return (e.g., A.J. Brown playoff return 2027-01-16) -> outForSeason
+const playoffReturnAdj = L.getInjuryAdjustment(
+  { status: 'IR', returnDate: '2027-01-16' },
+  { asOf: week16AsOf },
+);
+eq(playoffReturnAdj.outForSeason, true, 'Post-Week-18 return flags outForSeason');
+eq(playoffReturnAdj.redraftPenalty, 0.9, 'Post-Week-18 return applies 90% redraft penalty');
+eq(playoffReturnAdj.dynastyPenalty, 0.15, 'Post-Week-18 return applies 15% dynasty penalty');
+
+// Season-ending sentinel (2027-02-15) -> outForSeason
+const seasonEndingAdj = L.getInjuryAdjustment(
+  { status: 'IR', returnDate: '2027-02-15' },
+  { asOf: week16AsOf },
+);
+eq(seasonEndingAdj.outForSeason, true, 'Season-ending sentinel flags outForSeason');
+eq(seasonEndingAdj.redraftPenalty, 0.9, 'Season-ending sentinel applies 90% redraft penalty');
+eq(seasonEndingAdj.dynastyPenalty, 0.15, 'Season-ending sentinel applies 15% dynasty penalty');
+
+// Missing-date IR in Week 16 (4 fallback wks >= 3 remaining) -> outForSeason
+const missingDateIrAdj = L.getInjuryAdjustment({ status: 'IR' }, { asOf: week16AsOf });
+eq(
+  missingDateIrAdj.outForSeason,
+  true,
+  'Missing-date IR in Week 16 flags outForSeason when fallback exceeds remaining weeks',
+);
+eq(missingDateIrAdj.redraftPenalty, 0.9, 'Missing-date IR in Week 16 applies 90% redraft penalty');
+eq(missingDateIrAdj.dynastyPenalty, 0.15, 'Missing-date IR in Week 16 applies 15% dynasty penalty');
+
+// 1 week missed of 3 remaining (2027-01-03) -> 0.2167 redraft / 0.0542 dynasty
+const wk16OneWk = L.getInjuryAdjustment(
+  { status: 'Out', returnDate: '2027-01-03' },
+  { asOf: week16AsOf },
+);
+eq(wk16OneWk.outForSeason, false, '1 wk of 3 remaining is not outForSeason');
+eq(wk16OneWk.estimatedWeeks, 1, '2027-01-03 at 2026-12-27 is 1 week');
+eq(wk16OneWk.redraftPenalty, 0.2167, '1 wk of 3 remaining applies 0.2167 redraft penalty');
+eq(wk16OneWk.dynastyPenalty, 0.0542, '1 wk of 3 remaining applies 0.0542 dynasty penalty');
+
+// 2 weeks missed of 3 remaining (2027-01-10) -> 0.4333 redraft / 0.1083 dynasty
+const wk16TwoWks = L.getInjuryAdjustment(
+  { status: 'Out', returnDate: '2027-01-10' },
+  { asOf: week16AsOf },
+);
+eq(wk16TwoWks.outForSeason, false, '2 wks of 3 remaining is not outForSeason');
+eq(wk16TwoWks.estimatedWeeks, 2, '2027-01-10 at 2026-12-27 is 2 weeks');
+eq(wk16TwoWks.redraftPenalty, 0.4333, '2 wks of 3 remaining applies 0.4333 redraft penalty');
+eq(wk16TwoWks.dynastyPenalty, 0.1083, '2 wks of 3 remaining applies 0.1083 dynasty penalty');
+
+// formatPlayerStats displays "Out for season" for an out-for-season player
+const ofsPlayer = {
+  pos: 'WR',
+  dyn1QB: 12,
+  red_1qb_ppr: 12,
+  injury: { status: 'IR', returnDate: '2027-01-16' },
+};
+const ofsStats = L.formatPlayerStats(
+  ofsPlayer,
+  { leagueType: 'redraft', qbFormat: '1qb', scoring: 'ppr', blend: 0, asOf: week16AsOf },
+  L.computeFormatScore(ofsPlayer, {
+    qbFormat: '1qb',
+    scoring: 'ppr',
+    blend: 0,
+    asOf: week16AsOf,
+  }),
+);
+const ofsDiscountEntry = ofsStats.find(([label]) => String(label).startsWith('Injury Discount'));
+assert(ofsDiscountEntry != null, 'formatPlayerStats includes Injury Discount entry for OFS player');
+assert(
+  String(ofsDiscountEntry[1]).includes('Out for season'),
+  'formatPlayerStats renders "Out for season" instead of week count',
+);
+assert(
+  !String(ofsDiscountEntry[1]).includes('wks'),
+  'formatPlayerStats omits "~Nwks" text when outForSeason is true',
+);
+
 const success = finishSuite('NFL Injury Reports & UI Integration');
 if (!success) {
   process.exit(1);

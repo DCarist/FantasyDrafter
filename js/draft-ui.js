@@ -826,7 +826,8 @@
             compDesc = `-${redPct}% redraft component`;
           }
 
-          scoreTitle = ` title="Injury discount: ${adj.status} (~${adj.estimatedWeeks}wks), -${effPct.toFixed(1).replace(/\.0$/, '')}% applied (${compDesc})"`;
+          const durationStr = adj.outForSeason ? 'Out for season' : `~${adj.estimatedWeeks}wks`;
+          scoreTitle = ` title="Injury discount: ${adj.status} (${durationStr}), -${effPct.toFixed(1).replace(/\.0$/, '')}% applied (${compDesc})"`;
         }
       }
 

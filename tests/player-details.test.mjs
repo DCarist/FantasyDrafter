@@ -1334,6 +1334,47 @@ print(json.dumps({
     );
     assert(tooltip.includes(`-${penalty}%`), `${name} rating explains the format-specific penalty`);
   }
+
+  for (const [name, format, expectedText] of [
+    ['Season-Ending Redraft', 'red_ppr', '-90%'],
+    ['Season-Ending Dynasty', 'dyn_sf', '-15% (dynasty attenuated)'],
+  ]) {
+    context.inSeasonState.currentView = 'waivers';
+    context.inSeasonState.waiverFilters = {
+      format,
+      pos: 'ALL',
+      search: '',
+      needsOnly: false,
+      watchlistOnly: false,
+      hideUnavailable: false,
+    };
+    context.inSeasonState.waivers = [
+      {
+        name,
+        score: 10,
+        format_key: format,
+        injury_adjustment: {
+          status: 'IR',
+          estimatedWeeks: 8,
+          outForSeason: true,
+          redraftPenalty: 0.9,
+          dynastyPenalty: 0.15,
+        },
+      },
+    ];
+    context.renderManagerView();
+    const html = elements.manager_views_container.innerHTML;
+    const row =
+      [...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].find((match) =>
+        match[1].includes(`<b>${name}</b>`),
+      )?.[1] || '';
+    const tooltip = row.match(/<td class="num" title="([^"]+)">/)?.[1] || '';
+    assert(
+      tooltip.includes('IR') && tooltip.includes('Out for season'),
+      `${name} rating tooltip displays Out for season`,
+    );
+    assert(tooltip.includes(expectedText), `${name} rating tooltip displays ${expectedText}`);
+  }
   context.inSeasonState.currentView = previousView;
   context.inSeasonState.waivers = previousWaivers;
   context.inSeasonState.waiverFilters = previousFilters;
