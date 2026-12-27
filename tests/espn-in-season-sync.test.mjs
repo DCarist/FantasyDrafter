@@ -188,11 +188,7 @@ print(json.dumps({
   eq(res3.teams_synced, 12, 'Synced all 12 teams in ESPN league');
   assert(res3.my_team_matched, 'Matched user team by SWID to team 3');
   eq(res3.my_team_owner, 'FixtureOwner', 'User owner matched to FixtureOwner');
-  eq(
-    res3.my_team_name,
-    'Fixture Squad 3',
-    'User team name matches Fixture Squad 3',
-  );
+  eq(res3.my_team_name, 'Fixture Squad 3', 'User team name matches Fixture Squad 3');
   eq(res3.starters_count, 2, 'Both fixture starters persisted');
   eq(res3.bench_count, 1, 'Lineup slot 20 persists as bench');
   eq(res3.starter_names, ['Josh Allen', 'Baltimore Ravens'], 'QB and D/ST starter names normalize');

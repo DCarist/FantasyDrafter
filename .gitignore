@@ -14,6 +14,10 @@ ehthumbs.db
 Desktop.ini
 .DS_Store
 
+# Environment and local secrets
+.env
+.env.*
+
 # Logs
 *.log
 logs/
