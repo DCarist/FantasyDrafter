@@ -92,6 +92,7 @@ _OWNED_INDEX_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 _PROJECTIONS_CACHE_LOCK = threading.Lock()
 _PROJECTION_GENERATION: int = 0
 _PROJECTIONS_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
+_ESPN_DST_PROJECTIONS_CACHE: dict[tuple[str, str, int, str], dict[str, Any]] = {}
 _NFL_STATE_CACHE: dict[str, Any] = {}
 
 
@@ -105,6 +106,7 @@ class _InFlightOp:
 
 _IN_FLIGHT_STATE: _InFlightOp | None = None
 _IN_FLIGHT_PROJECTIONS: dict[tuple[str, int], _InFlightOp] = {}
+_IN_FLIGHT_ESPN_DST_PROJECTIONS: dict[tuple[str, str, int, str], _InFlightOp] = {}
 
 
 @dataclass
@@ -648,9 +650,11 @@ def clear_projection_cache() -> None:
     with _PROJECTIONS_CACHE_LOCK:
         _PROJECTION_GENERATION += 1
         _PROJECTIONS_CACHE.clear()
+        _ESPN_DST_PROJECTIONS_CACHE.clear()
         _NFL_STATE_CACHE.clear()
         _IN_FLIGHT_STATE = None
         _IN_FLIGHT_PROJECTIONS.clear()
+        _IN_FLIGHT_ESPN_DST_PROJECTIONS.clear()
 
 
 def resolve_sleeper_player_id(player: dict[str, Any], platform: str = "sleeper") -> str | None:
@@ -1115,6 +1119,183 @@ def _fetch_projections_data(state_season: str, state_week: int, state_gen: int) 
                     }
                 owner_op.event.set()
         return ctx
+
+
+def _extract_espn_weekly_projections(stats_list: Any, season: str | int) -> dict[str, float]:
+    """Extracts ESPN league-scored weekly projections keyed by '{season}:{week}'.
+
+    Reads ESPN player.stats entries where statSourceId == 1 (projected),
+    statSplitTypeId == 1 (single scoring period), and scoringPeriodId is in 1..18.
+    """
+    if not isinstance(stats_list, list):
+        return {}
+    season_str = str(season).strip()
+    out: dict[str, float] = {}
+    for entry in stats_list:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("seasonId") or "").strip() != season_str:
+            continue
+        if entry.get("statSourceId") != 1 or entry.get("statSplitTypeId") != 1:
+            continue
+        raw_week = entry.get("scoringPeriodId")
+        if isinstance(raw_week, bool) or not isinstance(raw_week, int) or not (1 <= raw_week <= 18):
+            continue
+        raw_total = entry.get("appliedTotal")
+        if raw_total is None or isinstance(raw_total, bool):
+            continue
+        try:
+            total_f = float(raw_total)
+        except (ValueError, TypeError):
+            continue
+        if not math.isfinite(total_f):
+            continue
+        out[f"{season_str}:{raw_week}"] = round(total_f, 2)
+    return out
+
+
+def _fetch_espn_league_dst_projections(
+    league: dict[str, Any] | None,
+    season: str | int,
+    week: int | None,
+) -> dict[str, float]:
+    """Fetches ESPN native league-scored weekly D/ST projections for a specific league/week.
+
+    Uses single-flight deduplication and a 30-minute TTL cache (60s on failure),
+    cleared via clear_projection_cache(). Returns lookup keys by ESPN player ID,
+    'name:<normalized_name>', and 'team:<NFL_TEAM>'.
+    """
+    if not isinstance(league, dict) or week is None:
+        return {}
+    if isinstance(week, bool) or not isinstance(week, int) or not (1 <= week <= 18):
+        return {}
+    if str(league.get("platform") or "").lower() != "espn":
+        return {}
+
+    raw_settings = league.get("settings")
+    settings: dict[str, Any] = raw_settings if isinstance(raw_settings, dict) else {}
+    remote_raw = (
+        settings.get("platformLeagueId")
+        or settings.get("remote_league_id")
+        or league.get("remote_league_id")
+        or ""
+    )
+    clean_id = extract_espn_league_id(str(remote_raw))
+    if not clean_id or not clean_id.isdigit():
+        return {}
+
+    season_str = str(season).strip()
+    cookie_parts = []
+    swid = settings.get("espnSwid") or settings.get("swid")
+    espn_s2 = settings.get("espnS2")
+    if swid:
+        clean_swid = str(swid).strip()
+        if not clean_swid.startswith("{"):
+            clean_swid = f"{{{clean_swid}}}"
+        cookie_parts.append(f"SWID={clean_swid}")
+    if espn_s2:
+        cookie_parts.append(f"espn_s2={str(espn_s2).strip()}")
+    cookie_header = "; ".join(cookie_parts) if cookie_parts else None
+    auth_hash = hashlib.sha256((cookie_header or "").encode("utf-8")).hexdigest()[:16]
+    cache_key = (clean_id, season_str, week, auth_hash)
+
+    while True:
+        now_ts = time.time()
+        with _PROJECTIONS_CACHE_LOCK:
+            if cache_key in _ESPN_DST_PROJECTIONS_CACHE:
+                cached = _ESPN_DST_PROJECTIONS_CACHE[cache_key]
+                ttl = 1800 if cached.get("status") == "ready" else 60
+                if (
+                    cached.get("generation") == _PROJECTION_GENERATION
+                    and (now_ts - cached.get("timestamp", 0)) < ttl
+                ):
+                    return dict(cached.get("projections") or {})
+
+            if cache_key in _IN_FLIGHT_ESPN_DST_PROJECTIONS:
+                join_op = _IN_FLIGHT_ESPN_DST_PROJECTIONS[cache_key]
+                is_owner = False
+            else:
+                owner_op = _InFlightOp(key=cache_key, generation=_PROJECTION_GENERATION)
+                _IN_FLIGHT_ESPN_DST_PROJECTIONS[cache_key] = owner_op
+                is_owner = True
+                current_gen = _PROJECTION_GENERATION
+
+        if not is_owner:
+            join_op.event.wait()
+            with _PROJECTIONS_CACHE_LOCK:
+                if join_op.generation == _PROJECTION_GENERATION and join_op.result is not None:
+                    return dict(join_op.result)
+            continue
+
+        projs: dict[str, float] = {}
+        status = "unavailable"
+        try:
+            try:
+                from scripts import espn_client as ec
+            except ImportError:
+                import espn_client as ec  # type: ignore[no-redef]
+
+            url = (
+                f"https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/{season_str}"
+                f"/segments/0/leagues/{clean_id}?view=mRoster&scoringPeriodId={week}"
+            )
+            raw_text = ec.fetch_espn_text(url, timeout=10, cookie=cookie_header)
+            if raw_text:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict):
+                    week_key = f"{season_str}:{week}"
+                    for team in parsed.get("teams") or []:
+                        if not isinstance(team, dict):
+                            continue
+                        entries = (team.get("roster") or {}).get("entries") or []
+                        for entry in entries:
+                            if not isinstance(entry, dict):
+                                continue
+                            pl = (entry.get("playerPoolEntry") or {}).get("player") or {}
+                            if not isinstance(pl, dict):
+                                continue
+                            pos_id = pl.get("defaultPositionId")
+                            full_name = str(pl.get("fullName") or "").strip()
+                            if (
+                                pos_id != 16
+                                and not full_name.upper().endswith("D/ST")
+                                and not full_name.upper().endswith("DST")
+                            ):
+                                continue
+                            weekly_map = _extract_espn_weekly_projections(
+                                pl.get("stats"), season_str
+                            )
+                            if week_key not in weekly_map:
+                                continue
+                            pts_val = weekly_map[week_key]
+                            pid = str(pl.get("id") or entry.get("playerId") or "").strip()
+                            if pid:
+                                projs[pid] = pts_val
+                            def_name = resolve_defense_name(full_name) or full_name
+                            if def_name:
+                                projs[f"name:{normalize_name(def_name)}"] = pts_val
+                            pro_team_str = ESPN_PRO_TEAM_MAP.get(pl.get("proTeamId"), "")
+                            if pro_team_str and pro_team_str != "FA":
+                                projs[f"team:{pro_team_str}"] = pts_val
+                    if projs:
+                        status = "ready"
+        except Exception:
+            projs = {}
+            status = "unavailable"
+        finally:
+            with _PROJECTIONS_CACHE_LOCK:
+                owner_op.result = projs
+                if _IN_FLIGHT_ESPN_DST_PROJECTIONS.get(cache_key) is owner_op:
+                    del _IN_FLIGHT_ESPN_DST_PROJECTIONS[cache_key]
+                if owner_op.generation == _PROJECTION_GENERATION:
+                    _ESPN_DST_PROJECTIONS_CACHE[cache_key] = {
+                        "timestamp": time.time(),
+                        "projections": projs,
+                        "status": status,
+                        "generation": current_gen,
+                    }
+                owner_op.event.set()
+        return dict(projs)
 
 
 def get_weekly_projection_context(league: dict[str, Any] | None) -> dict[str, Any]:
@@ -4281,6 +4462,17 @@ def clear_player_news_summaries(db_path: str = DB_PATH) -> int:
 # ==============================================================================
 
 
+def clear_waiver_snapshots(league_id: str, db_path: str = DB_PATH) -> None:
+    """Removes stale explicit waiver snapshots for a league (e.g. after live provider sync)."""
+    init_db(db_path)
+    conn = get_db_connection(db_path)
+    try:
+        with conn:
+            conn.execute("DELETE FROM waiver_snapshots WHERE league_id = ?", (league_id,))
+    finally:
+        conn.close()
+
+
 def save_waiver_snapshot(
     league_id: str,
     available_players: list[dict[str, Any] | str],
@@ -4556,26 +4748,32 @@ def get_waiver_matrix(
                         if name:
                             owned_names.add(normalize_name(name))
 
-            # Check for explicit waiver snapshot
+            # Check for explicit waiver snapshot — ignore any snapshot older than latest rosters
+            latest_roster_date = max(
+                (str(r.get("snapshot_date") or "") for r in rosters),
+                default="",
+            )
             cur = conn.execute(
                 """
-                SELECT available_players_json FROM waiver_snapshots
-                WHERE league_id = ? ORDER BY snapshot_date DESC LIMIT 1
+                SELECT snapshot_date, available_players_json FROM waiver_snapshots
+                WHERE league_id = ? ORDER BY snapshot_date DESC, refreshed_at DESC LIMIT 1
             """,
                 (lid,),
             )
             row = cur.fetchone()
             explicit_fa = None
             if row and row["available_players_json"]:
-                try:
-                    raw_list = json.loads(row["available_players_json"])
-                    if isinstance(raw_list, list) and len(raw_list) > 0:
-                        explicit_fa = {
-                            normalize_name(x.get("name") if isinstance(x, dict) else str(x))
-                            for x in raw_list
-                        }
-                except Exception:
-                    pass
+                waiver_date = str(row["snapshot_date"] or "")
+                if not latest_roster_date or waiver_date >= latest_roster_date:
+                    try:
+                        raw_list = json.loads(row["available_players_json"])
+                        if isinstance(raw_list, list) and len(raw_list) > 0:
+                            explicit_fa = {
+                                normalize_name(x.get("name") if isinstance(x, dict) else str(x))
+                                for x in raw_list
+                            }
+                    except Exception:
+                        pass
 
             # Construct direct platform claim deep links
             settings = lg.get("settings", {})
@@ -5007,6 +5205,50 @@ def get_team_view_data(
         db_path=db_path,
     )
 
+    espn_dst_projs_loaded = False
+    espn_dst_projs: dict[str, float] = {}
+
+    def _resolve_espn_native_dst_bounds(p: dict[str, Any]) -> tuple[float, float, float] | None:
+        nonlocal espn_dst_projs_loaded, espn_dst_projs
+        if platform != "espn" or proj_week is None:
+            return None
+        week_key = f"{proj_season}:{proj_week}"
+        # 1. Check weekly projections already captured during the league's ESPN roster sync
+        raw_saved = p.get("espn_weekly_projections")
+        if isinstance(raw_saved, dict) and week_key in raw_saved:
+            val = raw_saved[week_key]
+            if val is not None and not isinstance(val, bool):
+                try:
+                    num = float(val)
+                    if math.isfinite(num):
+                        r = round(num, 2)
+                        return (r, r, r)
+                except (ValueError, TypeError):
+                    pass
+
+        # 2. Lazily fetch live ESPN native D/ST projections for this league/week (cached 30 min)
+        if not espn_dst_projs_loaded:
+            espn_dst_projs_loaded = True
+            espn_dst_projs = _fetch_espn_league_dst_projections(cur_league, proj_season, proj_week)
+
+        if not espn_dst_projs:
+            return None
+
+        pid = str(p.get("id") or "").strip()
+        p_name = str(p.get("name") or "").strip()
+        p_team = str(p.get("team") or "").upper().strip()
+        resolved_def = resolve_defense_name(p_name) if p_name else None
+        for lookup_key in (
+            pid,
+            f"name:{normalize_name(p_name)}" if p_name else "",
+            f"name:{normalize_name(resolved_def)}" if resolved_def else "",
+            f"team:{p_team}" if p_team and p_team not in ("FA", "NONE") else "",
+        ):
+            if lookup_key and lookup_key in espn_dst_projs:
+                r = round(float(espn_dst_projs[lookup_key]), 2)
+                return (r, r, r)
+        return None
+
     def evaluate_player_context(p: dict[str, Any]) -> dict[str, Any]:
         p_team = str(p.get("team") or "").upper()
         p_pos = str(p.get("pos") or "").upper()
@@ -5026,17 +5268,29 @@ def get_team_view_data(
         is_dst = p_pos in ("DEF", "DST", "D/ST")
 
         if is_dst:
-            if proj_ctx.get("status") == "ready":
+            if (
+                proj_ctx.get("status") == "ready"
+                and not is_bye
+                and p_team not in ("", "FA", "NONE")
+            ):
                 if proj_row and isinstance(proj_row.get("stats"), dict):
                     bounds, issue = _score_dst_projection(proj_row["stats"], cur_league)
                     if bounds is None:
-                        defense_issue = issue
-                elif not is_bye and p_team not in ("", "FA", "NONE"):
-                    defense_issue = {
-                        "reason": "MISSING_STAT",
-                        "rule": None,
-                        "stat": "projection",
-                    }
+                        native_bounds = _resolve_espn_native_dst_bounds(p)
+                        if native_bounds is not None:
+                            bounds = native_bounds
+                        else:
+                            defense_issue = issue
+                else:
+                    native_bounds = _resolve_espn_native_dst_bounds(p)
+                    if native_bounds is not None:
+                        bounds = native_bounds
+                    else:
+                        defense_issue = {
+                            "reason": "MISSING_STAT",
+                            "rule": None,
+                            "stat": "projection",
+                        }
         else:
             if proj_row and isinstance(proj_row.get("stats"), dict):
                 bounds = score_weekly_projection(proj_row["stats"], cur_league, p_pos)
@@ -6499,7 +6753,7 @@ def fetch_espn_league(
             pro_team_str = ESPN_PRO_TEAM_MAP.get(pro_team_id, "FA")
 
             # Player resolution
-            resolved = None
+            resolved: dict[str, Any] | None = None
             if (
                 pos_str == "DST"
                 or full_name.upper().endswith("D/ST")
@@ -6539,6 +6793,10 @@ def fetch_espn_league(
 
             slot_label = ESPN_LINEUP_SLOT_MAP.get(slot_id, "FLEX")
             resolved["lineupSlotId"] = slot_id
+            if str(resolved.get("pos") or "").upper() == "DST" or pos_id == 16:
+                espn_weekly_projs = _extract_espn_weekly_projections(pl.get("stats"), actual_season)
+                if espn_weekly_projs:
+                    resolved["espn_weekly_projections"] = espn_weekly_projs
 
             if slot_id == 20:
                 resolved["slot"] = "BENCH"
@@ -6823,6 +7081,7 @@ def persist_prepared_sync(
             db_path=db_path,
         )
         save_roster_snapshots(prepared.league_id, prepared.roster_rows or [], db_path=db_path)
+        clear_waiver_snapshots(prepared.league_id, db_path=db_path)
         return {
             "ok": True,
             "league_id": prepared.league_id,
@@ -6907,6 +7166,7 @@ def persist_prepared_sync(
             db_path=db_path,
         )
         save_roster_snapshots(prepared.league_id, prepared.roster_rows or [], db_path=db_path)
+        clear_waiver_snapshots(prepared.league_id, db_path=db_path)
         return {
             "ok": True,
             "league_id": prepared.league_id,

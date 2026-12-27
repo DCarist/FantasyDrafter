@@ -1705,6 +1705,89 @@ print(json.dumps({
     ],
     'Injured starters with long-form Injured Reserve and lowercase out recognized as canonical IR and OUT',
   );
+
+  // F. Stale waiver_snapshots older than latest roster_snapshots are ignored, and live sync clears them
+  const staleWaiverDb = join(tempDir, 'stale_waiver_test.db');
+  const staleWaiverScript = `
+import json, os, sys
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+
+db = ${JSON.stringify(staleWaiverDb)}
+mgr.init_db(db)
+
+pool = [
+    {"id": "p_gibbs", "name": "Jahmyr Gibbs", "pos": "RB", "team": "DET", "redraft": 1.0, "dynSF": 5.0},
+    {"id": "p_chase", "name": "Ja'Marr Chase", "pos": "WR", "team": "CIN", "redraft": 2.0, "dynSF": 2.0},
+    {"id": "p_fa", "name": "Actual Free Agent", "pos": "WR", "team": "MIA", "redraft": 180.0, "dynSF": 180.0},
+]
+fixture_players_path = os.path.join(os.path.dirname(db), "stale_waiver_players.json")
+with open(fixture_players_path, "w", encoding="utf-8") as f:
+    json.dump({"players": pool}, f)
+mgr.PLAYERS_JSON = fixture_players_path
+mgr.invalidate_player_dataset()
+
+# League 1: ESPN league with stale older waiver_snapshot (2026-12-20) and newer roster_snapshots (2026-12-22)
+mgr.save_league("lg_espn_stale", "espn", "ESPN Redraft", "2026", {"leagueType": "redraft"}, "1", "platform", db_path=db)
+mgr.save_waiver_snapshot("lg_espn_stale", pool, snapshot_date="2026-12-20", db_path=db)
+mgr.save_roster_snapshots(
+    "lg_espn_stale",
+    [
+        {"team_id": "1", "starters": [{"name": "Jahmyr Gibbs", "pos": "RB", "team": "DET"}], "bench": []},
+        {"team_id": "2", "starters": [{"name": "Ja'Marr Chase", "pos": "WR", "team": "CIN"}], "bench": []},
+    ],
+    snapshot_date="2026-12-22",
+    db_path=db,
+)
+matrix_after_newer_rosters = mgr.get_waiver_matrix(league_id="lg_espn_stale", format_key="red_1qb", db_path=db)
+avail_names_after_newer_rosters = [w["name"] for w in matrix_after_newer_rosters]
+
+# League 2: Same-day stale waiver_snapshot cleared automatically when live provider sync persists
+mgr.save_league("lg_sleeper_clear", "sleeper", "Sleeper Dynasty", "2026", {"leagueType": "dynasty", "type": 2}, "1", "platform", db_path=db)
+mgr.save_waiver_snapshot("lg_sleeper_clear", pool, db_path=db)
+prep = mgr.PreparedLeagueSync(
+    league_id="lg_sleeper_clear",
+    name="Sleeper Dynasty",
+    platform="sleeper",
+    season="2026",
+    discriminator="sleeper",
+    ok=True,
+    settings={"platformLeagueId": "999111", "type": 2},
+    roster_rows=[
+        {"team_id": "1", "owner_name": "Owner1", "team_name": "Team 1", "starters": [{"name": "Jahmyr Gibbs", "pos": "RB", "team": "DET"}], "bench": [], "taxi": [], "ir": [], "wins": 5, "losses": 1, "points": 500.0},
+        {"team_id": "2", "owner_name": "Owner2", "team_name": "Team 2", "starters": [{"name": "Ja'Marr Chase", "pos": "WR", "team": "CIN"}], "bench": [], "taxi": [], "ir": [], "wins": 4, "losses": 2, "points": 450.0},
+    ],
+    matching_roster_ids=["1"],
+)
+mgr.persist_prepared_sync(prep, db_path=db)
+conn = mgr.get_db_connection(db)
+remaining_waiver_rows = conn.execute("SELECT COUNT(*) as c FROM waiver_snapshots WHERE league_id='lg_sleeper_clear'").fetchone()["c"]
+conn.close()
+matrix_after_sync = mgr.get_waiver_matrix(league_id="lg_sleeper_clear", format_key="dyn_sf", db_path=db)
+avail_names_after_sync = [w["name"] for w in matrix_after_sync]
+
+print(json.dumps({
+    "avail_after_newer": avail_names_after_newer_rosters,
+    "remaining_waiver_rows": remaining_waiver_rows,
+    "avail_after_sync": avail_names_after_sync,
+}))
+`;
+  const staleRes = runPythonJson(staleWaiverScript);
+  eq(
+    staleRes.avail_after_newer,
+    ['Actual Free Agent'],
+    'Stale older waiver_snapshots do not mark rostered players available when newer roster_snapshots exist',
+  );
+  eq(
+    staleRes.remaining_waiver_rows,
+    0,
+    'Live provider sync clears stale waiver_snapshots rows for the synced league',
+  );
+  eq(
+    staleRes.avail_after_sync,
+    ['Actual Free Agent'],
+    'Waiver matrix after live provider sync excludes all rostered players even on same day',
+  );
 } finally {
   cleanupTempDir();
 }

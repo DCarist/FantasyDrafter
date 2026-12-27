@@ -1578,34 +1578,6 @@ class SyncRelayHandler(http.server.SimpleHTTPRequestHandler):
                     )
                     return
 
-                if action == "sync_all" or body.get("sync_all"):
-                    all_leagues = mgr.get_leagues()
-                    req_ids = body.get("league_ids")
-                    if isinstance(req_ids, list) and len(req_ids) > 0:
-                        id_set = {str(x) for x in req_ids}
-                        target_leagues = [
-                            lg for lg in all_leagues if str(lg.get("id", "")) in id_set
-                        ]
-                    else:
-                        target_leagues = all_leagues
-                    raw_manual_drafts = body.get("manual_drafts")
-                    manual_drafts = raw_manual_drafts if isinstance(raw_manual_drafts, dict) else {}
-                    statuses = mgr.sync_portfolio_leagues(
-                        target_leagues, manual_drafts=manual_drafts
-                    )
-                    synced_cnt = sum(1 for st in statuses if st.get("ok"))
-                    failed_cnt = len(statuses) - synced_cnt
-                    self.send_json(
-                        {
-                            "ok": failed_cnt == 0,
-                            "total": len(statuses),
-                            "synced": synced_cnt,
-                            "failed": failed_cnt,
-                            "league_statuses": statuses,
-                        }
-                    )
-                    return
-
                 target_league_id = body.get("league_id")
                 remote_id = str(body.get("remote_league_id") or "")
                 platform = body.get("platform")

@@ -544,10 +544,12 @@ with tempfile.TemporaryDirectory(prefix="test-static-") as s_dir:
     s_thread.start()
     s_base = f"http://127.0.0.1:{s_http.server_port}"
 
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
     def real_static_req(path, method="GET"):
         req = urllib.request.Request(s_base + path, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with opener.open(req, timeout=5) as resp:
                 return resp.status, resp.read().decode("utf-8")
         except urllib.error.HTTPError as err:
             return err.code, err.read().decode("utf-8")
@@ -2218,6 +2220,7 @@ with tempfile.TemporaryDirectory(prefix="dossier-http-") as directory:
     with (
         patch.object(mgr, "get_player_details", functools.partial(real_details, db_path=db)),
         patch.object(mgr, "refresh_nfl_data", return_value=mock_refresh_dossier),
+        patch.object(mgr, "sync_nfl_schedules", return_value={"ok": True, "refreshed": False}),
         patch.object(mgr.datetime, "datetime", FixedDateTime),
         patch("server.log_event"),
     ):
@@ -2230,9 +2233,10 @@ with tempfile.TemporaryDirectory(prefix="dossier-http-") as directory:
                 urllib.request.Request(base + "?name=Portfolio%20Runner", headers={"Host": f"127.0.0.1:{http.server_port}", "Origin": f"http://127.0.0.1:{http.server_port}"}),
                 urllib.request.Request(base, data=json.dumps({"name": "Portfolio Runner"}).encode(), headers={"Content-Type": "application/json", "Host": f"127.0.0.1:{http.server_port}", "Origin": f"http://127.0.0.1:{http.server_port}"}),
             ]
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             responses = []
             for request in requests:
-                with urllib.request.urlopen(request, timeout=5) as response:
+                with opener.open(request, timeout=5) as response:
                     responses.append(json.load(response))
             print(json.dumps(responses))
         finally:

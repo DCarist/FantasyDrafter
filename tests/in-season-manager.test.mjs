@@ -6086,6 +6086,577 @@ print(json.dumps({
     },
     '41: Absent defense projection reports MISSING_STAT with stat=projection',
   );
+
+  // 42: ESPN native league-scored weekly D/ST projections (synced snapshot + cached live fallback + explicit 0)
+  const espnNativeDstScript = `
+import json, os, sys
+from unittest.mock import patch
+sys.path.insert(0, os.path.abspath('.'))
+from scripts import in_season_manager as mgr
+from scripts import espn_client as ec
+
+db = os.environ["ESPN_NATIVE_DB"]
+mgr.init_db(db)
+mgr.clear_projection_cache()
+
+fixture_players = os.path.join(os.path.dirname(db), "espn_native_players.json")
+with open(fixture_players, "w", encoding="utf-8") as f:
+    json.dump({
+        "players": [
+            {"id": "kc_dst", "name": "Kansas City Chiefs", "pos": "DST", "team": "KC", "redraft": 100.0},
+            {"id": "bal_dst", "name": "Baltimore Ravens", "pos": "DST", "team": "BAL", "redraft": 110.0},
+            {"id": "mia_dst", "name": "Miami Dolphins", "pos": "DST", "team": "MIA", "redraft": 120.0},
+            {"id": "lar_dst", "name": "Los Angeles Rams", "pos": "DST", "team": "LAR", "redraft": 130.0},
+            {"id": "qb1", "name": "Patrick Mahomes", "pos": "QB", "team": "KC", "redraft": 20.0},
+        ]
+    }, f)
+mgr.PLAYERS_JSON = fixture_players
+mgr.invalidate_player_dataset()
+
+mgr._SLEEPER_PLAYERS_CACHE = {
+    "mahomes": {"full_name": "Patrick Mahomes", "position": "QB", "team": "KC"},
+}
+mgr._SLEEPER_CACHE_ID = None
+
+class MockResp:
+    def __init__(self, payload):
+        self.payload = json.dumps(payload).encode("utf-8")
+    def read(self):
+        return self.payload
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        pass
+
+def mock_sleeper_urlopen(req, timeout=10):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "/state/nfl" in url:
+        return MockResp({"season": "2026", "season_type": "regular", "week": 16})
+    if "/projections/nfl/2026/16" in url:
+        return MockResp([
+            {"player_id": "mahomes", "season": "2026", "season_type": "regular", "week": 16, "stats": {"pass_yd": 250.0, "pass_td": 2.0, "pass_int": 0.0, "rush_yd": 10.0, "rush_td": 0.0}},
+            {"player_id": "KC", "season": "2026", "season_type": "regular", "week": 16, "stats": {"pts_std": 7.0, "sack": 2.0}},
+            {"player_id": "BAL", "season": "2026", "season_type": "regular", "week": 16, "stats": {"pts_std": 8.0, "sack": 3.0}},
+            {"player_id": "MIA", "season": "2026", "season_type": "regular", "week": 16, "stats": {"pts_std": 0.0}},
+        ])
+    raise OSError(f"Unexpected URL: {url}")
+
+espn_rules_with_89 = {
+    "scoring_settings": {
+        "scoringItems": [
+            {"statId": 3, "points": 0.04, "pointsOverrides": {}},
+            {"statId": 4, "points": 4.0, "pointsOverrides": {}},
+            {"statId": 20, "points": -2.0, "pointsOverrides": {}},
+            {"statId": 24, "points": 0.1, "pointsOverrides": {}},
+            {"statId": 25, "points": 6.0, "pointsOverrides": {}},
+            {"statId": 89, "points": 0.0, "pointsOverrides": {"16": 5.0}},
+            {"statId": 99, "points": 0.0, "pointsOverrides": {"16": 1.0}},
+        ]
+    }
+}
+
+# A. Roster already carries synced espn_weekly_projections -> zero ESPN network calls, exact swap & no warnings
+mgr.save_league("lg_espn_synced_dst", "espn", "Synced ESPN", "2026", espn_rules_with_89, "1", "platform", db_path=db)
+mgr.save_roster_snapshots(
+    "lg_espn_synced_dst",
+    [{
+        "team_id": "1",
+        "owner_name": "Owner",
+        "team_name": "My Team",
+        "starters": [
+            {"id": "mahomes", "name": "Patrick Mahomes", "pos": "QB", "team": "KC", "slot": "QB"},
+            {"id": "-16012", "name": "Kansas City Chiefs", "pos": "DST", "team": "KC", "slot": "DST",
+             "espn_weekly_projections": {"2025:16": 25.0, "2026:16": 5.5}},
+        ],
+        "bench": [
+            {"id": "-16033", "name": "Baltimore Ravens", "pos": "DST", "team": "BAL", "slot": "BENCH",
+             "espn_weekly_projections": {"2026:16": 9.2}},
+        ],
+        "taxi": [],
+        "ir": [],
+    }],
+    snapshot_date="2026-12-22",
+    db_path=db,
+)
+
+espn_fetch_calls = []
+def mock_espn_fetch(url, timeout=10, cookie=None):
+    espn_fetch_calls.append(url)
+    return json.dumps({
+        "scoringPeriodId": 16,
+        "teams": [{
+            "id": 1,
+            "roster": {
+                "entries": [
+                    {
+                        "lineupSlotId": 16,
+                        "playerId": -16012,
+                        "playerPoolEntry": {
+                            "player": {
+                                "id": -16012,
+                                "fullName": "Chiefs D/ST",
+                                "defaultPositionId": 16,
+                                "proTeamId": 12,
+                                "stats": [
+                                    {"seasonId": 2026, "scoringPeriodId": 16, "statSourceId": 0, "statSplitTypeId": 1, "appliedTotal": 99.0},
+                                    {"seasonId": 2026, "scoringPeriodId": 0, "statSourceId": 1, "statSplitTypeId": 0, "appliedTotal": 140.0},
+                                    {"seasonId": 2026, "scoringPeriodId": 16, "statSourceId": 1, "statSplitTypeId": 1, "appliedTotal": 4.2},
+                                ],
+                            }
+                        },
+                    },
+                    {
+                        "lineupSlotId": 20,
+                        "playerId": -16033,
+                        "playerPoolEntry": {
+                            "player": {
+                                "id": -16033,
+                                "fullName": "Ravens D/ST",
+                                "defaultPositionId": 16,
+                                "proTeamId": 33,
+                                "stats": [
+                                    {"seasonId": 2026, "scoringPeriodId": 16, "statSourceId": 1, "statSplitTypeId": 1, "appliedTotal": 8.7},
+                                ],
+                            }
+                        },
+                    },
+                ]
+            },
+        }],
+    })
+
+with (
+    patch.object(mgr.urllib.request, "urlopen", side_effect=mock_sleeper_urlopen),
+    patch.object(ec, "fetch_espn_text", side_effect=mock_espn_fetch),
+):
+    tv_synced = mgr.get_team_view_data("lg_espn_synced_dst", db_path=db)
+    synced_espn_calls = len(espn_fetch_calls)
+
+    # B. Roster lacks synced espn_weekly_projections, league has numeric platformLeagueId -> fetches once & caches
+    espn_rules_remote = dict(espn_rules_with_89)
+    espn_rules_remote["platformLeagueId"] = "12345678"
+    mgr.save_league("lg_espn_ondemand_dst", "espn", "OnDemand ESPN", "2026", espn_rules_remote, "1", "platform", db_path=db)
+    mgr.save_roster_snapshots(
+        "lg_espn_ondemand_dst",
+        [{
+            "team_id": "1",
+            "owner_name": "Owner",
+            "team_name": "My Team",
+            "starters": [
+                {"id": "mahomes", "name": "Patrick Mahomes", "pos": "QB", "team": "KC", "slot": "QB"},
+                {"id": "-16012", "name": "Kansas City Chiefs", "pos": "DST", "team": "KC", "slot": "DST"},
+            ],
+            "bench": [
+                {"id": "-16033", "name": "Baltimore Ravens", "pos": "DST", "team": "BAL", "slot": "BENCH"},
+            ],
+            "taxi": [],
+            "ir": [],
+        }],
+        snapshot_date="2026-12-22",
+        db_path=db,
+    )
+    tv_ondemand_1 = mgr.get_team_view_data("lg_espn_ondemand_dst", db_path=db)
+    calls_after_1 = len(espn_fetch_calls)
+    tv_ondemand_2 = mgr.get_team_view_data("lg_espn_ondemand_dst", db_path=db)
+    calls_after_2 = len(espn_fetch_calls)
+    mgr.clear_projection_cache()
+    tv_ondemand_3 = mgr.get_team_view_data("lg_espn_ondemand_dst", db_path=db)
+    calls_after_3 = len(espn_fetch_calls)
+
+    # C. Explicit 0.0 native ESPN projection stays exact 0.0 without diagnostic
+    mgr.save_league("lg_espn_zero_dst", "espn", "Zero ESPN", "2026", espn_rules_with_89, "1", "platform", db_path=db)
+    mgr.save_roster_snapshots(
+        "lg_espn_zero_dst",
+        [{
+            "team_id": "1",
+            "owner_name": "Owner",
+            "team_name": "My Team",
+            "starters": [
+                {"id": "-16012", "name": "Kansas City Chiefs", "pos": "DST", "team": "KC", "slot": "DST",
+                 "espn_weekly_projections": {"2026:16": 0.0}},
+            ],
+            "bench": [],
+            "taxi": [],
+            "ir": [],
+        }],
+        snapshot_date="2026-12-22",
+        db_path=db,
+    )
+    tv_zero = mgr.get_team_view_data("lg_espn_zero_dst", db_path=db)
+
+    # D. fetch_espn_league extracts espn_weekly_projections on D/ST entries
+    prep_espn = mgr.fetch_espn_league("12345678", season="2026")
+    extracted_dst_projs = None
+    if prep_espn.ok and prep_espn.roster_rows:
+        kc_item = next((p for p in prep_espn.roster_rows[0]["starters"] if p.get("pos") == "DST"), None)
+        extracted_dst_projs = kc_item.get("espn_weekly_projections") if kc_item else None
+
+    # E. Auth-scoped cache key & completion timestamp (private league cookie update bypasses 60s unavailable cache)
+    mgr.clear_projection_cache()
+    auth_clock = [1000.0]
+    auth_espn_calls = []
+
+    def mock_auth_espn_fetch(url, timeout=10, cookie=None):
+        auth_espn_calls.append({"url": url, "cookie": cookie})
+        if not cookie:
+            auth_clock[0] = 1010.0
+            return None
+        auth_clock[0] = 1025.0
+        return json.dumps({
+            "scoringPeriodId": 16,
+            "teams": [{
+                "id": 1,
+                "roster": {
+                    "entries": [
+                        {
+                            "lineupSlotId": 16,
+                            "playerId": -16012,
+                            "playerPoolEntry": {
+                                "player": {
+                                    "id": -16012,
+                                    "fullName": "Chiefs D/ST",
+                                    "defaultPositionId": 16,
+                                    "proTeamId": 12,
+                                    "stats": [
+                                        {"seasonId": 2026, "scoringPeriodId": 16, "statSourceId": 1, "statSplitTypeId": 1, "appliedTotal": 6.4},
+                                    ],
+                                }
+                            },
+                        }
+                    ]
+                },
+            }],
+        })
+
+    auth_settings_no_cookie = dict(espn_rules_with_89)
+    auth_settings_no_cookie["platformLeagueId"] = "55667788"
+    mgr.save_league("lg_espn_auth_dst", "espn", "Auth ESPN", "2026", auth_settings_no_cookie, "1", "platform", db_path=db)
+    mgr.save_roster_snapshots(
+        "lg_espn_auth_dst",
+        [{
+            "team_id": "1",
+            "owner_name": "Owner",
+            "team_name": "My Team",
+            "starters": [
+                {"id": "mahomes", "name": "Patrick Mahomes", "pos": "QB", "team": "KC", "slot": "QB"},
+                {"id": "-16012", "name": "Kansas City Chiefs", "pos": "DST", "team": "KC", "slot": "DST"},
+            ],
+            "bench": [],
+            "taxi": [],
+            "ir": [],
+        }],
+        snapshot_date="2026-12-22",
+        db_path=db,
+    )
+
+    with (
+        patch.object(mgr.time, "time", side_effect=lambda: auth_clock[0]),
+        patch.object(ec, "fetch_espn_text", side_effect=mock_auth_espn_fetch),
+    ):
+        tv_auth_1 = mgr.get_team_view_data("lg_espn_auth_dst", db_path=db)
+        auth_cache_ts_1 = [
+            v.get("timestamp")
+            for k, v in mgr._ESPN_DST_PROJECTIONS_CACHE.items()
+            if k[0] == "55667788"
+        ]
+        # Immediately update cookies without calling clear_projection_cache()
+        auth_settings_with_cookie = dict(auth_settings_no_cookie)
+        auth_settings_with_cookie["espnSwid"] = "TEST-SWID"
+        auth_settings_with_cookie["espnS2"] = "TEST_S2_TOKEN"
+        mgr.save_league("lg_espn_auth_dst", "espn", "Auth ESPN", "2026", auth_settings_with_cookie, "1", "platform", db_path=db)
+        tv_auth_2 = mgr.get_team_view_data("lg_espn_auth_dst", db_path=db)
+        auth_cache_ts_2 = sorted(
+            v.get("timestamp")
+            for k, v in mgr._ESPN_DST_PROJECTIONS_CACHE.items()
+            if k[0] == "55667788"
+        )
+        tv_auth_3 = mgr.get_team_view_data("lg_espn_auth_dst", db_path=db)
+    mgr.clear_projection_cache()
+
+    # F. BYE defense with a Sleeper proj_row present makes zero ESPN HTTP calls & emits zero diagnostics
+    bye_espn_calls = []
+
+    def mock_bye_espn_fetch(url, timeout=10, cookie=None):
+        bye_espn_calls.append(url)
+        return None
+
+    bye_settings = dict(espn_rules_with_89)
+    bye_settings["platformLeagueId"] = "99887766"
+    mgr.save_league("lg_espn_bye_dst", "espn", "Bye ESPN", "2026", bye_settings, "1", "platform", db_path=db)
+    mgr.save_roster_snapshots(
+        "lg_espn_bye_dst",
+        [{
+            "team_id": "1",
+            "owner_name": "Owner",
+            "team_name": "My Team",
+            "starters": [
+                {"id": "mahomes", "name": "Patrick Mahomes", "pos": "QB", "team": "KC", "slot": "QB"},
+                {"id": "mia_dst", "name": "Miami Dolphins", "pos": "DST", "team": "MIA", "bye": 16, "slot": "DST"},
+            ],
+            "bench": [],
+            "taxi": [],
+            "ir": [],
+        }],
+        snapshot_date="2026-12-22",
+        db_path=db,
+    )
+    with patch.object(ec, "fetch_espn_text", side_effect=mock_bye_espn_fetch):
+        tv_bye = mgr.get_team_view_data("lg_espn_bye_dst", db_path=db)
+
+    # G. Unnormalized defense name fallback ("Rams D/ST", id="legacy_rams", team="LA" vs ESPN proTeamId 14 -> "LAR")
+    def mock_rams_espn_fetch(url, timeout=10, cookie=None):
+        return json.dumps({
+            "scoringPeriodId": 16,
+            "teams": [{
+                "id": 1,
+                "roster": {
+                    "entries": [
+                        {
+                            "lineupSlotId": 16,
+                            "playerId": -16014,
+                            "playerPoolEntry": {
+                                "player": {
+                                    "id": -16014,
+                                    "fullName": "Rams D/ST",
+                                    "defaultPositionId": 16,
+                                    "proTeamId": 14,
+                                    "stats": [
+                                        {"seasonId": 2026, "scoringPeriodId": 16, "statSourceId": 1, "statSplitTypeId": 1, "appliedTotal": 7.3},
+                                    ],
+                                }
+                            },
+                        }
+                    ]
+                },
+            }],
+        })
+
+    rams_settings = dict(espn_rules_with_89)
+    rams_settings["platformLeagueId"] = "44332211"
+    mgr.save_league("lg_espn_rams_dst", "espn", "Rams ESPN", "2026", rams_settings, "1", "platform", db_path=db)
+    mgr.save_roster_snapshots(
+        "lg_espn_rams_dst",
+        [{
+            "team_id": "1",
+            "owner_name": "Owner",
+            "team_name": "My Team",
+            "starters": [
+                {"id": "mahomes", "name": "Patrick Mahomes", "pos": "QB", "team": "KC", "slot": "QB"},
+                {"id": "legacy_rams", "name": "Rams D/ST", "pos": "DST", "team": "LA", "slot": "DST"},
+            ],
+            "bench": [
+                {"id": "-16033", "name": "Baltimore Ravens", "pos": "DST", "team": "BAL", "slot": "BENCH",
+                 "espn_weekly_projections": {"2026:16": 9.8}},
+            ],
+            "taxi": [],
+            "ir": [],
+        }],
+        snapshot_date="2026-12-22",
+        db_path=db,
+    )
+    with patch.object(ec, "fetch_espn_text", side_effect=mock_rams_espn_fetch):
+        tv_rams = mgr.get_team_view_data("lg_espn_rams_dst", db_path=db)
+
+synced_swap = next((a for a in tv_synced.get("start_sit_advice", []) if a.get("starter_slot") == "DST"), None)
+ondemand_swap = next((a for a in tv_ondemand_1.get("start_sit_advice", []) if a.get("starter_slot") == "DST"), None)
+rams_swap = next((a for a in tv_rams.get("start_sit_advice", []) if a.get("starter_slot") == "DST"), None)
+
+print(json.dumps({
+    "synced_status": tv_synced.get("recommendation_context", {}).get("status"),
+    "synced_issues": tv_synced.get("recommendation_context", {}).get("defense_projection_issues"),
+    "synced_swap": {
+        "starter": synced_swap.get("starter_player"),
+        "bench": synced_swap.get("bench_player"),
+        "starter_points": synced_swap.get("starter_points"),
+        "bench_points": synced_swap.get("bench_points"),
+        "gain": synced_swap.get("guaranteed_gain"),
+    } if synced_swap else None,
+    "synced_espn_calls": synced_espn_calls,
+    "ondemand_status": tv_ondemand_1.get("recommendation_context", {}).get("status"),
+    "ondemand_issues": tv_ondemand_1.get("recommendation_context", {}).get("defense_projection_issues"),
+    "ondemand_swap": {
+        "starter": ondemand_swap.get("starter_player"),
+        "bench": ondemand_swap.get("bench_player"),
+        "starter_points": ondemand_swap.get("starter_points"),
+        "bench_points": ondemand_swap.get("bench_points"),
+        "gain": ondemand_swap.get("guaranteed_gain"),
+    } if ondemand_swap else None,
+    "calls_after_1": calls_after_1,
+    "calls_after_2": calls_after_2,
+    "calls_after_3": calls_after_3,
+    "zero_status": tv_zero.get("recommendation_context", {}).get("status"),
+    "zero_issues": tv_zero.get("recommendation_context", {}).get("defense_projection_issues"),
+    "extracted_dst_projs": extracted_dst_projs,
+    "auth_status_1": tv_auth_1.get("recommendation_context", {}).get("status"),
+    "auth_status_2": tv_auth_2.get("recommendation_context", {}).get("status"),
+    "auth_issues_2": tv_auth_2.get("recommendation_context", {}).get("defense_projection_issues"),
+    "auth_status_3": tv_auth_3.get("recommendation_context", {}).get("status"),
+    "auth_call_count": len(auth_espn_calls),
+    "auth_cookies": [c["cookie"] for c in auth_espn_calls],
+    "auth_cache_ts_1": auth_cache_ts_1,
+    "auth_cache_ts_2": auth_cache_ts_2,
+    "bye_status": tv_bye.get("recommendation_context", {}).get("status"),
+    "bye_issues": tv_bye.get("recommendation_context", {}).get("defense_projection_issues"),
+    "bye_espn_calls": len(bye_espn_calls),
+    "rams_status": tv_rams.get("recommendation_context", {}).get("status"),
+    "rams_issues": tv_rams.get("recommendation_context", {}).get("defense_projection_issues"),
+    "rams_swap": {
+        "starter": rams_swap.get("starter_player"),
+        "bench": rams_swap.get("bench_player"),
+        "starter_points": rams_swap.get("starter_points"),
+        "bench_points": rams_swap.get("bench_points"),
+        "gain": rams_swap.get("guaranteed_gain"),
+    } if rams_swap else None,
+}))
+`;
+  const espnNativeRes = runPythonJson(espnNativeDstScript, {
+    env: { ESPN_NATIVE_DB: join(defFixture.dir, 'espn_native_dst.db') },
+  });
+  eq(
+    espnNativeRes.synced_status,
+    'ready',
+    '42: ESPN league with rule 89 and synced native D/ST projections resolves ready',
+  );
+  eq(
+    espnNativeRes.synced_issues,
+    [],
+    '42: ESPN league with synced native D/ST projections emits zero defense_projection_issues',
+  );
+  eq(
+    espnNativeRes.synced_espn_calls,
+    0,
+    '42: Synced espn_weekly_projections requires zero extra ESPN HTTP requests',
+  );
+  eq(
+    espnNativeRes.synced_swap,
+    {
+      starter: 'Kansas City Chiefs',
+      bench: 'Baltimore Ravens',
+      starter_points: { lower: 5.5, upper: 5.5 },
+      bench_points: { lower: 9.2, upper: 9.2 },
+      gain: 3.7,
+    },
+    '42: Synced ESPN native D/ST projections drive exact DST swap (ignoring stale 2025:16 entry)',
+  );
+  eq(
+    espnNativeRes.ondemand_status,
+    'ready',
+    '42: On-demand ESPN native D/ST projection fetch resolves ready for rule 89 league',
+  );
+  eq(
+    espnNativeRes.ondemand_issues,
+    [],
+    '42: On-demand ESPN native D/ST projection fetch clears UNSUPPORTED_RULE 89 warning',
+  );
+  eq(
+    espnNativeRes.ondemand_swap,
+    {
+      starter: 'Kansas City Chiefs',
+      bench: 'Baltimore Ravens',
+      starter_points: { lower: 4.2, upper: 4.2 },
+      bench_points: { lower: 8.7, upper: 8.7 },
+      gain: 4.5,
+    },
+    '42: On-demand ESPN mRoster projections use only statSourceId=1 & statSplitTypeId=1 for exact swap',
+  );
+  eq(espnNativeRes.calls_after_1, 1, '42: First on-demand Team View fetches ESPN projections once');
+  eq(espnNativeRes.calls_after_2, 1, '42: Second on-demand Team View reuses 30-min ESPN cache');
+  eq(
+    espnNativeRes.calls_after_3,
+    2,
+    '42: clear_projection_cache invalidates cached ESPN D/ST projections',
+  );
+  eq(
+    espnNativeRes.zero_status,
+    'ready',
+    '42: Explicit 0.0 native ESPN D/ST projection stays ready',
+  );
+  eq(
+    espnNativeRes.zero_issues,
+    [],
+    '42: Explicit 0.0 native ESPN D/ST projection emits zero diagnostic issues',
+  );
+  eq(
+    espnNativeRes.extracted_dst_projs,
+    { '2026:16': 4.2 },
+    '42: fetch_espn_league extracts only statSourceId=1 & statSplitTypeId=1 weekly projections',
+  );
+  eq(
+    espnNativeRes.auth_status_1,
+    'partial',
+    '42: Unauthenticated private ESPN league caches unavailable result as partial',
+  );
+  eq(
+    espnNativeRes.auth_status_2,
+    'ready',
+    '42: Updating ESPN cookies immediately bypasses unauthenticated unavailable cache and resolves ready',
+  );
+  eq(
+    espnNativeRes.auth_issues_2,
+    [],
+    '42: Authenticated retry emits zero defense_projection_issues',
+  );
+  eq(
+    espnNativeRes.auth_status_3,
+    'ready',
+    '42: Subsequent authenticated Team View remains ready from auth-scoped cache',
+  );
+  eq(
+    espnNativeRes.auth_call_count,
+    2,
+    '42: Auth update triggers one new authenticated fetch and subsequent call hits cache',
+  );
+  eq(
+    espnNativeRes.auth_cookies,
+    [null, 'SWID={TEST-SWID}; espn_s2=TEST_S2_TOKEN'],
+    '42: First call sends no cookie and second call sends updated SWID/espn_s2 cookies',
+  );
+  eq(
+    espnNativeRes.auth_cache_ts_1,
+    [1010.0],
+    '42: Unavailable ESPN D/ST cache entry records completion timestamp rather than pre-request time',
+  );
+  eq(
+    espnNativeRes.auth_cache_ts_2,
+    [1010.0, 1025.0],
+    '42: Separate auth-scoped cache entries coexist and stamp completion times',
+  );
+  eq(
+    espnNativeRes.bye_status,
+    'ready',
+    '42: ESPN league with rule 89 and BYE defense stays ready even with Sleeper proj_row present',
+  );
+  eq(
+    espnNativeRes.bye_issues,
+    [],
+    '42: BYE defense with Sleeper proj_row emits zero defense_projection_issues',
+  );
+  eq(
+    espnNativeRes.bye_espn_calls,
+    0,
+    '42: BYE defense with Sleeper proj_row triggers zero ESPN HTTP requests',
+  );
+  eq(
+    espnNativeRes.rams_status,
+    'ready',
+    '42: Unnormalized defense name ("Rams D/ST") resolves native ESPN projection via resolve_defense_name fallback',
+  );
+  eq(
+    espnNativeRes.rams_issues,
+    [],
+    '42: Unnormalized defense name fallback emits zero defense_projection_issues',
+  );
+  eq(
+    espnNativeRes.rams_swap,
+    {
+      starter: 'Rams D/ST',
+      bench: 'Baltimore Ravens',
+      starter_points: { lower: 7.3, upper: 7.3 },
+      bench_points: { lower: 9.8, upper: 9.8 },
+      gain: 2.5,
+    },
+    '42: Unnormalized "Rams D/ST" (id/team mismatch) resolves exact 7.3 native projection for DST swap',
+  );
 } finally {
   defFixture.cleanup();
 }

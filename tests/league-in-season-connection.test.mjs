@@ -552,6 +552,30 @@ assert(
   'Mismatched league does not show previous league defense issues',
 );
 
+// Diagnostic with whitespace-only player falls back to default label
+uiSandbox.inSeasonState.isServerOnline = true;
+uiSandbox.inSeasonState.activeLeagueId = 'lg_sleeper_100';
+uiSandbox.inSeasonState.rosterData.recommendation_context = {
+  week: 3,
+  source: 'Sleeper',
+  status: 'ready',
+  fetched_at: '2026-09-24T12:00:00Z',
+  defense_projection_issues: [
+    {
+      player: '   ',
+      reason: 'UNSUPPORTED_RULE',
+      rule: 'custom_rule',
+      stat: null,
+    },
+  ],
+};
+uiSandbox.renderManagerView();
+defHtml = managerView.innerHTML;
+assert(
+  defHtml.includes('<b>Defense / Special Teams</b>:'),
+  'Whitespace-only defense issue player falls back to Defense / Special Teams label',
+);
+
 // 3c. Player News View & Portfolio Aggregator Integration Tests
 // ----------------------------------------------------------------------------
 // Load client state script into uiSandbox to bind inSeasonManager
@@ -3970,6 +3994,60 @@ eq(r4Lc.sb.state.settings.rosterSlots?.te, 1, 'Native Sleeper TE slot count is 1
 eq(r4Lc.sb.state.settings.rosterSlots?.flex, 1, 'Native Sleeper FLEX slot count is 1');
 eq(r4Lc.sb.state.settings.rosterSlots?.bench, 3, 'Native Sleeper bench slot count is 3');
 eq(r4Lc.sb.state.settings.teams, 10, 'Native Sleeper total_rosters maps to teams 10');
+
+// Sleeper setup prefill ignores small roster slots (1..32) across candidate fields
+// while preserving numeric usernames outside 1..32 (e.g., '0', '99', Sleeper user_id).
+const prefillSleeperUser = (settingsOverride, myTeamId = '') => {
+  const lc = createLifecycleSandbox();
+  lc.sb.inSeasonState.leagues = [
+    {
+      id: 'lg_sl_prefill',
+      platform: 'sleeper',
+      name: 'Sleeper Slot Check',
+      season: '2026',
+      remote_id: 'sl_rem_999',
+      my_team_id: myTeamId,
+      settings: { platformLeagueId: 'sl_rem_999', ...settingsOverride },
+    },
+  ];
+  lc.sb.getLeagueList = () => [];
+  lc.sb.createNewLeague = (name) => {
+    lc.sb.state = { settings: { leagueName: name, platformUserId: '' } };
+    return { ok: true, id: 'draft_sl_prefill' };
+  };
+  lc.sb.openLeagueSetupForManager('lg_sl_prefill');
+  return lc.sb.state.settings.platformUserId;
+};
+eq(
+  prefillSleeperUser({
+    platformUserId: '2',
+    platform_user_id: '32',
+    sleeperUsername: '16',
+    username: 'real_sleeper_user',
+  }),
+  'real_sleeper_user',
+  'Sleeper setup prefill skips small roster slots (1-32) and selects real fallback username',
+);
+eq(
+  prefillSleeperUser({ platformUserId: '1', username: '32' }, '5'),
+  '',
+  'Sleeper setup prefill returns empty string when all candidates are small roster slots',
+);
+eq(
+  prefillSleeperUser({ platformUserId: '99' }),
+  '99',
+  'Sleeper setup prefill preserves numeric username above 32',
+);
+eq(
+  prefillSleeperUser({ platformUserId: '0' }),
+  '0',
+  'Sleeper setup prefill preserves numeric username 0 outside 1-32 range',
+);
+eq(
+  prefillSleeperUser({ username: '123456789' }),
+  '123456789',
+  'Sleeper setup prefill preserves numeric Sleeper user_id strings',
+);
 
 // Native ESPN Schema: lineupSlotCounts and scoringItems statId 53 = 0.0
 const r4EspnLc = createLifecycleSandbox();

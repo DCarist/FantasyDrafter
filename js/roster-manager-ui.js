@@ -331,7 +331,7 @@ if (typeof window !== 'undefined' && !window.global) {
         ? recCtx.defense_projection_issues
         : [];
       for (const issue of defenseIssues) {
-        const player = issue.player || 'Defense / Special Teams';
+        const player = String(issue.player || '').trim() || 'Defense / Special Teams';
         const reason = issue.reason || 'UNSUPPORTED_RULE';
         const ruleStr = issue.rule != null ? String(issue.rule) : null;
         const statStr = issue.stat != null ? String(issue.stat) : null;
@@ -1642,43 +1642,6 @@ if (typeof window !== 'undefined' && !window.global) {
             syncBtns[i].textContent = origTexts[i] || '🔄 Sync Now';
           }
         }
-      }
-    }
-  };
-
-  global.syncAllManagerLeagues = async (btn) => {
-    const origText = btn ? btn.textContent : '';
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = '🔄 Refreshing All...';
-    }
-    try {
-      const res = await global.inSeasonManager.syncAllLeagues();
-      await global.inSeasonManager.refreshCurrentView();
-      if (res?.ok) {
-        if ((res.total || 0) === 0) {
-          alert('No connected leagues to refresh.');
-        }
-      } else {
-        const failedList = Array.isArray(res?.league_statuses)
-          ? res.league_statuses
-              .filter((st) => !st.ok)
-              .map((st) => `${st.name || st.league_id}: ${st.error || 'Sync failed'}`)
-          : [];
-        const detail =
-          failedList.length > 0
-            ? `\n\nFailed:\n- ${failedList.join('\n- ')}`
-            : res?.error
-              ? `\n\n${res.error}`
-              : '';
-        alert(`Synced ${res?.synced ?? 0} of ${res?.total ?? 0} leagues.${detail}`);
-      }
-    } catch (err) {
-      alert(`Refresh all error: ${err.message}`);
-    } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = origText;
       }
     }
   };
@@ -3216,13 +3179,22 @@ if (typeof window !== 'undefined' && !window.global) {
       inSeasonLeague.platform_league_id ||
       '';
     const platformLeagueId = remoteId || currentSettings.platformLeagueId || '';
-    const isLikelySmallSlot = (v) => /^\d{1,2}$/.test(String(v || '').trim());
+    const isLikelySmallSlot = (v) => {
+      const trimmed = String(v ?? '').trim();
+      if (!/^\d+$/.test(trimmed)) return false;
+      const num = Number(trimmed);
+      return num >= 1 && num <= 32;
+    };
+    const pickSleeperUser = (v) => {
+      const trimmed = String(v ?? '').trim();
+      return trimmed && !isLikelySmallSlot(trimmed) ? trimmed : '';
+    };
     const userIdVal =
       platform === 'sleeper'
-        ? st.platformUserId ||
-          st.platform_user_id ||
-          st.sleeperUsername ||
-          (st.username && !isLikelySmallSlot(st.username) ? st.username : '') ||
+        ? pickSleeperUser(st.platformUserId) ||
+          pickSleeperUser(st.platform_user_id) ||
+          pickSleeperUser(st.sleeperUsername) ||
+          pickSleeperUser(st.username) ||
           (inSeasonLeague.my_team_id && !/^\d+$/.test(String(inSeasonLeague.my_team_id).trim())
             ? inSeasonLeague.my_team_id
             : '') ||
